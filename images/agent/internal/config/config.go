@@ -117,9 +117,8 @@ type Config struct {
 }
 
 // DefaultMetricsBindAddress keeps the endpoint on loopback when the chart says
-// nothing: the kube-rbac-proxy of the same pod is what publishes it. The fleet-wide
-// fallback is the wildcard ":8080", which would both answer unauthenticated on the
-// pod IP and collide with the proxy, since the two carry the same port number.
+// nothing. The fleet-wide fallback is the wildcard ":8080", which would answer
+// unauthenticated on the pod IP.
 //
 // Exported so that a test asserts against the value this package actually uses
 // rather than against the library default it deliberately overrides.
@@ -143,9 +142,7 @@ func NewConfig() (*Config, error) {
 	cfg.MachineID = machID
 
 	// METRICS_BIND_ADDRESS, the name every module in the fleet reads, instead of the
-	// METRICS_PORT this one used to read. The old default was :4202, the port
-	// kube-rbac-proxy listens on in the same pod, so an agent started without the env
-	// set would have fought the proxy for it; the shared default is :8080.
+	// METRICS_PORT this one used to read.
 	cfg.MetricsBindAddress = monitoring.BindAddressFromEnvOr(DefaultMetricsBindAddress)
 
 	cfg.HealthProbeBindAddress = os.Getenv(DefaultHealthProbeBindAddressEnvName)

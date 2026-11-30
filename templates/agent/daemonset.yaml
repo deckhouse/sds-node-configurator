@@ -38,7 +38,6 @@ spec:
       maxAllowed:
         cpu: 2000m
         memory: 2Gi
-    {{- include "helm_lib_vpa_kube_rbac_proxy_resources" . | nindent 4 }}
 {{- end }}
 
 {{- if not .Values.sdsNodeConfigurator.disableDs }}
@@ -205,15 +204,16 @@ spec:
         env:
           - name: HEALTH_PROBE_BIND_ADDRESS
             value: 127.0.0.1:4228
-          # Read by every binary in the fleet under this name; the agent used to read
-          # METRICS_PORT. kube-rbac-proxy in this same pod is what publishes it.
-          #
-          # The pod is hostNetwork, so this is the NODE's loopback: the endpoint is
-          # unreachable from off the node but stays open, unauthenticated, to anything
-          # in the node's network namespace. Fine for these metrics, not a place to put
-          # anything else.
+          - name: POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
           - name: METRICS_BIND_ADDRESS
-            value: 127.0.0.1:9000
+            value: "$(POD_IP):4202"
+          - name: METRICS_AUTHORIZATION_NAMESPACE
+            value: d8-{{ .Chart.Name }}
+          - name: METRICS_AUTHORIZATION_DAEMONSET
+            value: sds-node-configurator
           - name: NODE_NAME
             valueFrom:
               fieldRef:
@@ -243,6 +243,9 @@ spec:
             - ALL
           seccompProfile:
             type: RuntimeDefault
+        ports:
+        - containerPort: 4202
+          name: https-metrics
         volumeMounts:
         - mountPath: /dev/
           name: host-device-dir
@@ -270,57 +273,6 @@ spec:
             {{- include "helm_lib_module_ephemeral_storage_only_logs" . | nindent 14 }}
 {{- if not (include "helm_lib_api_version_exists" (list . "autoscaling.k8s.io/v1/VerticalPodAutoscaler")) }}
             {{- include "sds_node_configurator_agent_resources" . | nindent 14 }}
-{{- end }}
-      - name: kube-rbac-proxy
-        {{- include "helm_lib_module_container_security_context_pss_restricted_flexible" dict | nindent 8 }}
-        image: {{ include "helm_lib_module_common_image" (list . "kubeRbacProxy") }}
-        args:
-        - "--secure-listen-address=$(KUBE_RBAC_PROXY_LISTEN_ADDRESS):4202"
-        - "--v=2"
-        - "--logtostderr=true"
-        - "--stale-cache-interval=1h30m"
-        - "--livez-path=/livez"
-        ports:
-        - containerPort: 4202
-          name: https-metrics
-        livenessProbe:
-          httpGet:
-            path: /livez
-            port: 4202
-            scheme: HTTPS
-        readinessProbe:
-          httpGet:
-            path: /livez
-            port: 4202
-            scheme: HTTPS
-        env:
-        - name: KUBE_RBAC_PROXY_LISTEN_ADDRESS
-          valueFrom:
-            fieldRef:
-              fieldPath: status.podIP
-        - name: KUBE_RBAC_PROXY_CONFIG
-          value: |
-            # The path both probes of this container hit, and the one lib-helm's
-            # kube-rbac-proxy block excludes. /healthz and /readyz were listed here
-            # and are requested by nothing.
-            excludePaths:
-            - /livez
-            upstreams:
-            - upstream: http://127.0.0.1:9000/metrics
-              path: /metrics
-              authorization:
-                resourceAttributes:
-                  namespace: d8-{{ .Chart.Name }}
-                  apiGroup: apps
-                  apiVersion: v1
-                  resource: daemonsets
-                  subresource: prometheus-metrics
-                  name: sds-node-configurator
-        resources:
-          requests:
-            {{- include "helm_lib_module_ephemeral_storage_only_logs" . | nindent 14 }}
-{{- if not (include "helm_lib_api_version_exists" (list . "autoscaling.k8s.io/v1/VerticalPodAutoscaler")) }}
-            {{- include "helm_lib_container_kube_rbac_proxy_resources" . | nindent 14 }}
 {{- end }}
       volumes:
       - hostPath:

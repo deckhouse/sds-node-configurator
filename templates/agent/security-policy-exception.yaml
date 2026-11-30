@@ -59,7 +59,7 @@ spec:
         protocol: TCP
         metadata:
           description: |
-            Port 4202 of kube-rbac-proxy, bound on the node because the Pod runs in the host network. It serves the agent metrics to Prometheus.
+            Port 4202 of the sds-node-configurator-agent container, bound on the node because the Pod runs in the host network. The agent serves its metrics to Prometheus on it over HTTPS and authorizes every scrape itself.
   volumes:
     types:
       allowedValues:

@@ -23,3 +23,6 @@ highlights: []
 fixes:
   - "The logs of the `controller` container and of the `sds-node-configurator-agent` container no longer show `[controller-runtime] log.SetLogger(...) was never called; logs will not be displayed` with a stack trace. The messages of the controller-runtime cache and of the Kubernetes client inside the controller and the agent, such as `Failed to watch` when they cannot list a resource, were dropped; they are now written to their logs in the same format as their other messages."
   - "The `webhooks` container no longer drops the internal messages of controller-runtime and of the Kubernetes client, such as API warnings, and writes them to its log in the same format as its other messages."
+
+improvements:
+  - "The `sds-node-configurator` DaemonSet no longer runs a `kube-rbac-proxy` container on every node: the `sds-node-configurator-agent` container serves its metrics over HTTPS on the same node port 4202 (`https-metrics`) and checks each scrape itself with a TokenReview and a SubjectAccessReview of `daemonsets/prometheus-metrics`, as the proxy did. The metrics, the PodMonitor and the access rights of Prometheus do not change. The agent Pods are recreated on every node when the module is updated."

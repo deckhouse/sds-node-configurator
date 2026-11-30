@@ -49,6 +49,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/controller/llv_extender"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/controller/lvg"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/kubutils"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/metricsauth"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/scanner"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolalloc"
@@ -139,7 +140,7 @@ func run() int {
 	managerOpts := manager.Options{
 		Scheme:                 scheme,
 		Logger:                 baseLog.GetLogger(),
-		Metrics:                server.Options{BindAddress: cfgParams.MetricsBindAddress},
+		Metrics:                metricsauth.Apply(server.Options{BindAddress: cfgParams.MetricsBindAddress}, metricsauth.TargetFromEnv()),
 		HealthProbeBindAddress: cfgParams.HealthProbeBindAddress,
 		Cache: crcache.Options{
 			DefaultTransform: crcache.TransformStripManagedFields(),
