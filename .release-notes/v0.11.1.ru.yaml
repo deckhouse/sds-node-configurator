@@ -1,0 +1,17 @@
+date: "2026-11-30"
+
+summary: "В DaemonSet `sds-node-configurator` на каждом узле больше нет контейнера `kube-rbac-proxy`, а логи контроллера, агента и вебхуков больше не теряют сообщения controller-runtime и клиента Kubernetes."
+
+highlights:
+  - "Контейнер `sds-node-configurator-agent` сам отдаёт метрики по HTTPS на том же порту узла 4202 и проверяет каждый запрос Prometheus так же, как это делал `kube-rbac-proxy`, поэтому на каждом узле на один контейнер меньше; метрики, PodMonitor и права Prometheus не меняются."
+  - "В логах контейнеров `controller` и `sds-node-configurator-agent` больше нет предупреждения `log.SetLogger(...) was never called` со стеком вызовов, а сообщения вроде `Failed to watch` попадают в них в том же формате, что и остальные их сообщения."
+
+improvements:
+  - "В DaemonSet `sds-node-configurator` на каждом узле больше нет контейнера `kube-rbac-proxy`: контейнер `sds-node-configurator-agent` сам отдаёт метрики по HTTPS на том же порту узла 4202 (`https-metrics`) и проверяет каждый запрос Prometheus через TokenReview и SubjectAccessReview к `daemonsets/prometheus-metrics`, как это делал прокси. Метрики, PodMonitor и права Prometheus не меняются."
+
+fixes:
+  - "В логах контейнеров `controller` и `sds-node-configurator-agent` больше не появляется сообщение `[controller-runtime] log.SetLogger(...) was never called; logs will not be displayed` со стеком вызовов. Сообщения кеша controller-runtime и клиента Kubernetes внутри контроллера и агента, например `Failed to watch`, когда они не могут получить список ресурсов, раньше отбрасывались; теперь они пишутся в их логи в том же формате, что и остальные их сообщения."
+  - "Контейнер `webhooks` больше не отбрасывает внутренние сообщения controller-runtime и клиента Kubernetes, например предупреждения API, а пишет их в свой лог в том же формате, что и остальные его сообщения."
+
+upgrade_notes:
+  - "При обновлении модуля поды `sds-node-configurator` пересоздаются на всех узлах: из их шаблона пропадает контейнер `kube-rbac-proxy`."
