@@ -22,13 +22,14 @@ module sds-node-configurator-codegen-tools
 // newer Go version go1.26 (application built with go1.25)"). api/go.mod is on
 // go 1.26.
 go 1.27.4
+
 tool (
 	github.com/deckhouse/deckhouse/pkg/crd-enricher/cmd/crd-enricher
 	sigs.k8s.io/controller-tools/cmd/controller-gen
 )
 
 require (
-	github.com/deckhouse/deckhouse/pkg/crd-enricher v0.0.3-0.20260825165152-c9d98f54c23d // indirect
+	github.com/deckhouse/deckhouse/pkg/crd-enricher v0.0.3-0.20261128060633-c8b5143faf8b // indirect
 	github.com/fatih/color v1.18.0 // indirect
 	github.com/fxamacker/cbor/v2 v2.7.0 // indirect
 	github.com/go-logr/logr v1.4.2 // indirect
