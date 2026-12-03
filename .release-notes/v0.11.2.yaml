@@ -1,0 +1,9 @@
+date: "2026-12-03"
+
+summary: "The module is released again on Deckhouse 1.72 and 1.73 with the `admission-policy-engine` module enabled."
+
+highlights:
+  - "On Deckhouse 1.72 and 1.73 with `admission-policy-engine` enabled, the module release no longer fails with `no matches for kind SecurityPolicyException`."
+
+fixes:
+  - "The module release failed on Deckhouse 1.72 and 1.73 with the `admission-policy-engine` module enabled: the module rendered the `SecurityPolicyException` of the `sds-node-configurator` DaemonSet, while its `deckhouse.io/v1alpha1` CRD ships with `admission-policy-engine` only since Deckhouse 1.74, and the release stopped with `no matches for kind SecurityPolicyException`. The `SecurityPolicyException` and the label of the agent Pods that refers to it are now rendered only when the `SecurityPolicyException` API exists in the cluster."

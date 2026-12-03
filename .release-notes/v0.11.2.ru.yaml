@@ -1,0 +1,9 @@
+date: "2026-12-03"
+
+summary: "Модуль снова выпускается на Deckhouse 1.72 и 1.73 с включённым модулем `admission-policy-engine`."
+
+highlights:
+  - "На Deckhouse 1.72 и 1.73 с включённым `admission-policy-engine` релиз модуля больше не падает с ошибкой `no matches for kind SecurityPolicyException`."
+
+fixes:
+  - "Релиз модуля падал на Deckhouse 1.72 и 1.73 с включённым модулем `admission-policy-engine`: модуль рендерил `SecurityPolicyException` для DaemonSet `sds-node-configurator`, а CRD `deckhouse.io/v1alpha1` для него поставляется с `admission-policy-engine` только начиная с Deckhouse 1.74, и релиз останавливался с ошибкой `no matches for kind SecurityPolicyException`. Теперь `SecurityPolicyException` и ссылающаяся на него метка подов агента рендерятся, только если API `SecurityPolicyException` есть в кластере."
