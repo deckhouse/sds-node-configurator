@@ -1,12 +1,13 @@
 module github.com/deckhouse/sds-node-configurator/api
 
 go 1.27.4
-require k8s.io/apimachinery v0.33.0
+
+require k8s.io/apimachinery v0.33.13
 
 require (
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/fxamacker/cbor/v2 v2.7.0 // indirect
-	github.com/go-logr/logr v1.4.2 // indirect
+	github.com/go-logr/logr v1.4.3 // indirect
 	github.com/gogo/protobuf v1.3.2 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
 	github.com/kr/pretty v0.3.1 // indirect
