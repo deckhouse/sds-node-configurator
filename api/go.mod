@@ -1,6 +1,6 @@
 module github.com/deckhouse/sds-node-configurator/api
 
-go 1.27.4
+go 1.27.5
 
 require k8s.io/apimachinery v0.33.13
 
