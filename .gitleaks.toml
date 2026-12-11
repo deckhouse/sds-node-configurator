@@ -1,6 +1,5 @@
-# Module allowlist (incl. xxhash.h false positive); CI composes it with the centralized Deckhouse gitleaks config
+# Module allowlist; CI composes it with the centralized Deckhouse gitleaks config
 [allowlist]
 paths = [
   '''(?:^|/)images/.*\.patch$''',
-  '''src/sds-node-configurator__agent/util-linux/include/xxhash\.h$''',
 ]

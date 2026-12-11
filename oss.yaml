@@ -1,6 +1,1 @@
-- name: util-linux
-  link: https://github.com/util-linux/util-linux
-  description: A collection of essential Linux utilities.
-  license: GPL-2.0
-  id: util_linux
-  version: 2.39.3
+[]
