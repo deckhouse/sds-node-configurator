@@ -6,6 +6,10 @@ properties:
     type: object
     default: {}
     properties:
+      snapshotsEnabled:
+        type: boolean
+        default: true
+        enum: [true]
       pythonVersions:
         type: array
         default: []

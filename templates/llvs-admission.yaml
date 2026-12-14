@@ -1,0 +1,49 @@
+{{- /* .werf/choose-edition.yaml selects the schema using the Go build tag. */ -}}
+{{- $snapshotsEnabled := ((.Values.sdsNodeConfigurator).internal).snapshotsEnabled -}}
+{{- if not (kindIs "bool" $snapshotsEnabled) -}}
+  {{- fail "sdsNodeConfigurator.internal.snapshotsEnabled must be set by the module edition's values schema" -}}
+{{- end -}}
+{{- $name := printf "d8-%s-llvs-validation" .Chart.Name -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  {{- include "helm_lib_module_labels" (list .) | nindent 2 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["storage.deckhouse.io"]
+        apiVersions: ["v1alpha1"]
+        {{- if $snapshotsEnabled }}
+        operations: ["CREATE"]
+        {{- else }}
+        operations: ["*"]
+        {{- end }}
+        resources: ["lvmlogicalvolumesnapshots"]
+        scope: Cluster
+  validations:
+    {{- if $snapshotsEnabled }}
+    - expression: >-
+        (has(object.spec.actualSnapshotNameOnTheNode) && object.spec.actualSnapshotNameOnTheNode != '') ||
+        (size(object.metadata.name) <= 127 &&
+        !object.metadata.name.startsWith('snapshot') && !object.metadata.name.startsWith('pvmove'))
+      messageExpression: >-
+        'spec.actualSnapshotNameOnTheNode is empty, so the snapshot would be named after the LVMLogicalVolumeSnapshot, and LVM ' +
+        (size(object.metadata.name) > 127
+        ? 'does not accept names longer than 127 characters; set spec.actualSnapshotNameOnTheNode'
+        : 'reserves names that start with ' + (object.metadata.name.startsWith('snapshot') ? 'snapshot' : 'pvmove') +
+          '; set spec.actualSnapshotNameOnTheNode or choose another name')
+    {{- else }}
+    - expression: "false"
+      message: LVMLogicalVolumeSnapshot is not available in this Deckhouse edition.
+    {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  {{- include "helm_lib_module_labels" (list .) | nindent 2 }}
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]

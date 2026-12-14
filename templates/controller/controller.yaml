@@ -42,16 +42,6 @@
 }}
 {{ include "helm_lib_module_webhook_service" (list . $serviceConfig) }}
 
-{{- /* ValidatingWebhookConfiguration for LVMLogicalVolumeSnapshots */ -}}
-{{- $llvsWebhookConfig := dict
-  "name" "llvs-validation"
-  "webhookName" "llvs-validation"
-  "valuesKey" "sdsNodeConfigurator"
-  "path" "/llvs-validate"
-  "rules" (list (dict "apiGroups" (list "storage.deckhouse.io") "apiVersions" (list "v1alpha1") "operations" (list "*") "resources" (list "lvmlogicalvolumesnapshots") "scope" "Cluster"))
-}}
-{{ include "helm_lib_module_validating_webhook_configuration" (list . $llvsWebhookConfig) }}
-
 {{- /* ValidatingWebhookConfiguration for LVMVolumeGroups: rejects a second resource for a Volume Group of a node */ -}}
 {{- $lvgWebhookConfig := dict
   "name" "lvg-validation"

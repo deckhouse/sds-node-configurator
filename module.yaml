@@ -6,5 +6,6 @@ descriptions:
   en: "Manages block devices and LVM on cluster nodes."
   ru: "Управляет блочными устройствами и LVM на узлах кластера."
 requirements:
-  deckhouse: ">= 1.72"
+  deckhouse: ">= 1.74"
+  kubernetes: ">= 1.30"
 namespace: "d8-sds-node-configurator"

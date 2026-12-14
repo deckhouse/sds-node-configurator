@@ -44,6 +44,11 @@ func Handlers(log logger.Logger, cl client.Reader) (map[string]http.Handler, err
 		return nil, fmt.Errorf("creating the LVMVolumeGroup validator: %w", err)
 	}
 	return map[string]http.Handler{
+		// Kept for one transition release: during a Helm upgrade the webhook
+		// Deployment updates before the old ValidatingWebhookConfiguration (which
+		// defaults failurePolicy to Fail) is deleted, so in-flight requests would
+		// 404 and be denied without this route. The VWC is now replaced by a
+		// ValidatingAdmissionPolicy; this route can be dropped in a later release.
 		"/llvs-validate": llvs,
 		"/lvg-validate":  lvg,
 	}, nil
