@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/deckhouse/sds-common-lib v0.26.0
 	github.com/deckhouse/sds-node-configurator/api v0.0.0-00010101000000-000000000000
-	k8s.io/apimachinery v0.37.3
+	k8s.io/apimachinery v0.37.4
 	sigs.k8s.io/controller-runtime v0.25.3
 )
 
