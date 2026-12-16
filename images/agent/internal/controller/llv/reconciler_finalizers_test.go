@@ -136,7 +136,7 @@ func TestReconcileLLVDeleteFuncRequeuesWhenTheWaitCannotBeReported(t *testing.T)
 			return errors.New("the API server is unavailable")
 		},
 	})
-	r := NewReconciler(cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), utils.NewCommands(), nil, ReconcilerConfig{ThinPools: &thinpoolalloc.Locks{}})
+	r := NewReconciler(cl, cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), utils.NewCommands(), nil, ReconcilerConfig{ThinPools: &thinpoolalloc.Locks{}})
 
 	lvg := &v1alpha1.LVMVolumeGroup{Spec: v1alpha1.LVMVolumeGroupSpec{ActualVGNameOnTheNode: "test-vg"}}
 

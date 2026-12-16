@@ -32,7 +32,10 @@ import (
 )
 
 type LVGClient struct {
-	cl                              client.Client
+	cl client.Client
+	// apiReader is what a status write reads the object from before it
+	// mutates it. See updateStatus.
+	apiReader                       client.Reader
 	log                             logger.Logger
 	currentNodeName, controllerName string
 	metrics                         *monitoring.Metrics
@@ -41,6 +44,7 @@ type LVGClient struct {
 
 func NewLVGClient(
 	cl client.Client,
+	apiReader client.Reader,
 	log logger.Logger,
 	metrics *monitoring.Metrics,
 	currentNodeName string,
@@ -49,6 +53,7 @@ func NewLVGClient(
 ) *LVGClient {
 	return &LVGClient{
 		cl:              cl,
+		apiReader:       apiReader,
 		log:             log,
 		metrics:         metrics,
 		currentNodeName: currentNodeName,
@@ -99,12 +104,32 @@ func (lvgCl *LVGClient) UpdateLVGConditionIfNeeded(
 	// mirrored onto the caller's object below.
 	var written *v1alpha1.LVMVolumeGroup
 
-	err := conditions.UpdateStatus(ctx, lvgCl.cl, lvg, func(fresh *v1alpha1.LVMVolumeGroup) {
+	// VGConfigurationApplied is the verdict on a spec, so it carries the
+	// generation of the spec the caller acted on rather than the one read back:
+	// the spec can change while the agent applies the previous one, and stamping
+	// the verdict with the newer generation would report it applied. The other
+	// conditions describe the node as it is now and keep the generation read
+	// back.
+	observed := lvg.Generation
+
+	err := updateStatus(ctx, lvgCl.apiReader, lvgCl.cl, lvg, func(fresh *v1alpha1.LVMVolumeGroup) {
 		written = fresh
+		gen := fresh.Generation
+		// A caller holding an object that never came from the API server has no
+		// generation to report; the one read back is then the only one there is.
+		if conType == internal.TypeVGConfigurationApplied && observed != 0 {
+			gen = observed
+			// A verdict on an older spec arriving late — the discoverer writes this
+			// condition too and is not serialized with the reconciler — must not
+			// replace the verdict on a newer one.
+			if current := conditions.Get(fresh.Status.Conditions, conType); current != nil && current.ObservedGeneration > gen {
+				return
+			}
+		}
 		conditions.Set(&fresh.Status.Conditions, v1.Condition{
 			Type:               conType,
 			Status:             status,
-			ObservedGeneration: fresh.Generation,
+			ObservedGeneration: gen,
 			Reason:             reason,
 			Message:            message,
 		})

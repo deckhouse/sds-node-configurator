@@ -172,8 +172,10 @@ func TestLLVExtenderPercentSizeVolumeIsNotExtended(t *testing.T) {
 		},
 	}
 
+	cl := test_utils.NewFakeClient(&v1alpha1.LVMLogicalVolume{}, &v1alpha1.LVMVolumeGroup{})
 	r := NewReconciler(
-		test_utils.NewFakeClient(&v1alpha1.LVMLogicalVolume{}, &v1alpha1.LVMVolumeGroup{}),
+		cl,
+		cl,
 		logger.NewNop(),
 		monitoring.GetMetrics(""),
 		cache.New(),
@@ -254,8 +256,10 @@ func TestLLVExtenderClearsAStaleFailure(t *testing.T) {
 		},
 	}
 
+	cl := test_utils.NewFakeClient(&v1alpha1.LVMLogicalVolume{}, &v1alpha1.LVMVolumeGroup{})
 	r := NewReconciler(
-		test_utils.NewFakeClient(&v1alpha1.LVMLogicalVolume{}, &v1alpha1.LVMVolumeGroup{}),
+		cl,
+		cl,
 		logger.NewNop(),
 		monitoring.GetMetrics(""),
 		cache.New(),
@@ -432,8 +436,10 @@ func TestLLVExtenderComparesGrowthWithFreeSpace(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			mockCmds := mock_utils.NewMockCommands(ctrl)
 
+			cl := test_utils.NewFakeClient(&v1alpha1.LVMLogicalVolume{}, &v1alpha1.LVMVolumeGroup{})
 			r := NewReconciler(
-				test_utils.NewFakeClient(&v1alpha1.LVMLogicalVolume{}, &v1alpha1.LVMVolumeGroup{}),
+				cl,
+				cl,
 				logger.NewNop(),
 				monitoring.GetMetrics(""),
 				cache.New(),
@@ -518,8 +524,10 @@ func TestLLVExtenderComparesGrowthWithFreeSpace(t *testing.T) {
 }
 
 func setupExtenderReconciler() *Reconciler {
+	cl := test_utils.NewFakeClient(&v1alpha1.LVMVolumeGroup{}, &v1alpha1.LVMLogicalVolume{})
 	r := NewReconciler(
-		test_utils.NewFakeClient(&v1alpha1.LVMVolumeGroup{}, &v1alpha1.LVMLogicalVolume{}),
+		cl,
+		cl,
 		logger.NewNop(),
 		monitoring.GetMetrics(""),
 		cache.New(),

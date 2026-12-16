@@ -228,6 +228,7 @@ func decideLVGReadyAndPhase(lvg *v1alpha1.LVMVolumeGroup) lvgVerdict {
 func updateLVGReadyConditionAndPhase(
 	ctx context.Context,
 	cl client.Client,
+	apiReader client.Reader,
 	recorder conditions.EventRecorder,
 	lvg *v1alpha1.LVMVolumeGroup,
 ) (lvgVerdict, error) {
@@ -236,7 +237,7 @@ func updateLVGReadyConditionAndPhase(
 		decided lvgVerdict
 	)
 
-	err := conditions.UpdateStatus(ctx, cl, lvg, func(fresh *v1alpha1.LVMVolumeGroup) {
+	err := updateStatus(ctx, apiReader, cl, lvg, func(fresh *v1alpha1.LVMVolumeGroup) {
 		written = fresh
 		decided = decideLVGReadyAndPhase(fresh)
 

@@ -346,6 +346,7 @@ func run() int {
 		log,
 		llv.NewReconciler(
 			mgr.GetClient(),
+			mgr.GetAPIReader(),
 			log,
 			metrics,
 			sdsCache,
@@ -364,6 +365,7 @@ func run() int {
 		log,
 		llv_extender.NewReconciler(
 			mgr.GetClient(),
+			mgr.GetAPIReader(),
 			log,
 			metrics,
 			sdsCache,

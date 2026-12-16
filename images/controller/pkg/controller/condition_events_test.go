@@ -86,7 +86,7 @@ func TestLVGReadyRecordsTransitions(t *testing.T) {
 
 	for _, s := range steps {
 		setStages(s.stages...)
-		_, err := updateLVGReadyConditionAndPhase(ctx, cl, rec, lvg)
+		_, err := updateLVGReadyConditionAndPhase(ctx, cl, cl, rec, lvg)
 		require.NoError(t, err, s.name)
 		assert.Equal(t, s.want, drainEvents(fake), s.name)
 	}
@@ -118,7 +118,7 @@ func TestLVGSetReadyRecordsTransitions(t *testing.T) {
 	}
 
 	for _, s := range steps {
-		require.NoError(t, updateLVMVolumeGroupSetPhaseIfNeeded(ctx, cl, rec, logger.NewNop(), lvgSet, s.phase, s.reason), s.name)
+		require.NoError(t, updateLVMVolumeGroupSetPhaseIfNeeded(ctx, cl, cl, rec, logger.NewNop(), lvgSet, s.phase, s.reason), s.name)
 		assert.Equal(t, s.want, drainEvents(fake), s.name)
 	}
 }

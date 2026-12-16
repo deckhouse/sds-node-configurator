@@ -66,7 +66,7 @@ var _ = Describe("condition Events", func() {
 
 	It("records the LVMLogicalVolume becoming Ready, failing and recovering, and nothing in between", func() {
 		cl := test_utils.NewFakeClient(&v1alpha1.LVMLogicalVolume{})
-		llvCl := repository.NewLLVClient(cl, logger.NewNop(), rec)
+		llvCl := repository.NewLLVClient(cl, cl, logger.NewNop(), rec)
 		llv := &v1alpha1.LVMLogicalVolume{ObjectMeta: metav1.ObjectMeta{Name: "test-llv"}}
 		Expect(cl.Create(ctx, llv)).To(Succeed())
 
@@ -105,7 +105,7 @@ var _ = Describe("condition Events", func() {
 
 	It("records the moves of the conditions the agent owns on an LVMVolumeGroup", func() {
 		cl := test_utils.NewFakeClient(&v1alpha1.LVMVolumeGroup{})
-		lvgCl := repository.NewLVGClient(cl, logger.NewNop(), monitoring.GetMetrics(""), "node-1", "test", rec)
+		lvgCl := repository.NewLVGClient(cl, cl, logger.NewNop(), monitoring.GetMetrics(""), "node-1", "test", rec)
 		lvg := &v1alpha1.LVMVolumeGroup{ObjectMeta: metav1.ObjectMeta{Name: "test-lvg"}}
 		Expect(cl.Create(ctx, lvg)).To(Succeed())
 

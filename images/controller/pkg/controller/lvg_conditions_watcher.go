@@ -112,6 +112,7 @@ func RunLVGConditionsWatcher(
 ) error {
 	log = log.Named(SdsLVGConditionsWatcherCtrlName)
 	cl := mgr.GetClient()
+	apiReader := mgr.GetAPIReader()
 	recorder := newEventRecorder(mgr, SdsLVGConditionsWatcherCtrlName)
 
 	c, err := controller.New(SdsLVGConditionsWatcherCtrlName, mgr, controller.Options{
@@ -132,7 +133,7 @@ func RunLVGConditionsWatcher(
 				return reconcile.Result{}, nil
 			}
 
-			shouldRequeue, err := reconcileLVGConditions(ctx, cl, recorder, log, lvg)
+			shouldRequeue, err := reconcileLVGConditions(ctx, cl, apiReader, recorder, log, lvg)
 			if err != nil {
 				log.Error(fmt.Sprintf("unable to reconcile the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
 			}
@@ -186,7 +187,7 @@ func RunLVGConditionsWatcher(
 	return nil
 }
 
-func reconcileLVGConditions(ctx context.Context, cl client.Client, recorder conditions.EventRecorder, log logger.Logger, lvg *v1alpha1.LVMVolumeGroup) (bool, error) {
+func reconcileLVGConditions(ctx context.Context, cl client.Client, apiReader client.Reader, recorder conditions.EventRecorder, log logger.Logger, lvg *v1alpha1.LVMVolumeGroup) (bool, error) {
 	log.Debug(fmt.Sprintf("starts the reconciliation for the LVMVolumeGroup %s", lvg.Name))
 
 	if lvg.Status.Conditions == nil {
@@ -194,7 +195,7 @@ func reconcileLVGConditions(ctx context.Context, cl client.Client, recorder cond
 		return true, nil
 	}
 
-	verdict, err := updateLVGReadyConditionAndPhase(ctx, cl, recorder, lvg)
+	verdict, err := updateLVGReadyConditionAndPhase(ctx, cl, apiReader, recorder, lvg)
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to update the condition %s and the phase of the LVMVolumeGroup %s", internal.TypeReady, lvg.Name), logger.Err(err))
 		return true, err

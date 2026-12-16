@@ -181,9 +181,14 @@ func GetLVMVolumeGroups(ctx context.Context, cl client.Reader, metrics monitorin
 // LVMVolumeGroup, so a write built from the copy the caller happens to hold loses
 // the race often enough to be routine.
 //
-// On success, lvg.Status and lvg.ResourceVersion are replaced with server-side values.
-// Callers must not hold unsaved in-memory Status modifications before calling this.
-func updateLVGConditionIfNeeded(ctx context.Context, cl client.Client, log logger.Logger, lvg *v1alpha1.LVMVolumeGroup, status metav1.ConditionStatus, conType, reason, message string) error {
+// When it writes, lvg.Status and lvg.ResourceVersion are replaced with
+// server-side values; when the cached lvg already carries the condition, lvg is
+// left as it is. Callers must not hold unsaved in-memory Status modifications
+// before calling this.
+//
+// It is for the conditions the infrastructure watcher owns (NodeReady,
+// AgentReady): it trusts the cached lvg to skip a write, see below.
+func updateLVGConditionIfNeeded(ctx context.Context, cl client.Client, apiReader client.Reader, log logger.Logger, lvg *v1alpha1.LVMVolumeGroup, status metav1.ConditionStatus, conType, reason, message string) error {
 	log.Debug(fmt.Sprintf("set the condition type %s status %s reason %s message %s on the LVMVolumeGroup %s", conType, status, reason, message, lvg.Name))
 
 	// Callers pass raw error text, while the schema caps the message at 32768.
@@ -193,11 +198,23 @@ func updateLVGConditionIfNeeded(ctx context.Context, cl client.Client, log logge
 	// truncate: it is a thin wrapper over meta.SetStatusCondition.
 	message = conditions.TruncateMessage(message)
 
+	// The infrastructure watcher passes over every group every scan interval, so
+	// reading each of them from the API server on a pass that changes nothing
+	// would put a steady load on it that grows with the cluster. Trusting the
+	// cache to skip is safe for these conditions and only for them: this watcher
+	// is their only writer and comes back on its own, so a cache that lags shows
+	// at worst a state this watcher wrote itself, and the first pass after the
+	// cache catches up corrects it.
+	if c := conditions.Get(lvg.Status.Conditions, conType); c != nil &&
+		c.Status == status && c.Reason == reason && c.Message == message && c.ObservedGeneration == lvg.Generation {
+		return nil
+	}
+
 	// The state UpdateStatus read and wrote, kept so the server-side values can be
 	// mirrored onto the caller's object below.
 	var written *v1alpha1.LVMVolumeGroup
 
-	err := conditions.UpdateStatus(ctx, cl, lvg, func(fresh *v1alpha1.LVMVolumeGroup) {
+	err := updateStatus(ctx, apiReader, cl, lvg, func(fresh *v1alpha1.LVMVolumeGroup) {
 		written = fresh
 		conditions.Set(&fresh.Status.Conditions, metav1.Condition{
 			Type:               conType,

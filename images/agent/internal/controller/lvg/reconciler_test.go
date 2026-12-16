@@ -1290,7 +1290,9 @@ func TestLVMVolumeGroupWatcherCtrl(t *testing.T) {
 
 		t.Run("condition_vg_configuration_applied_is_updating_returns_false", func(t *testing.T) {
 			r := setupReconciler()
+			// Only the status moves: the agent's own condition writes.
 			oldLVG := &v1alpha1.LVMVolumeGroup{}
+			oldLVG.Spec.Local.NodeName = testNode
 			newLVG := &v1alpha1.LVMVolumeGroup{}
 			newLVG.Name = "test-name"
 			newLVG.Spec.Local.NodeName = testNode
@@ -1306,7 +1308,9 @@ func TestLVMVolumeGroupWatcherCtrl(t *testing.T) {
 
 		t.Run("condition_vg_configuration_applied_is_creating_returns_false", func(t *testing.T) {
 			r := setupReconciler()
+			// Only the status moves: the agent's own condition writes.
 			oldLVG := &v1alpha1.LVMVolumeGroup{}
+			oldLVG.Spec.Local.NodeName = testNode
 			newLVG := &v1alpha1.LVMVolumeGroup{}
 			newLVG.Name = "test-name"
 			newLVG.Spec.Local.NodeName = testNode
@@ -1319,6 +1323,33 @@ func TestLVMVolumeGroupWatcherCtrl(t *testing.T) {
 			newLVG.Labels = map[string]string{internal.LVGMetadataNameLabelKey: newLVG.Name}
 			assert.False(t, r.shouldLVGWatcherReconcileUpdateEvent(oldLVG, newLVG))
 		})
+
+		// A spec changed, or the controller's trigger set, while the previous
+		// spec is being applied is new work: dropping it left the group reporting
+		// the old spec as applied with nothing to come back for the new one.
+		for _, reason := range []string{internal.ReasonUpdating, internal.ReasonCreating} {
+			inProgress := []v1.Condition{{Type: internal.TypeVGConfigurationApplied, Reason: reason}}
+
+			t.Run("spec_changed_while_"+reason+"_returns_true", func(t *testing.T) {
+				r := setupReconciler()
+				oldLVG := &v1alpha1.LVMVolumeGroup{}
+				oldLVG.Spec.Local.NodeName = testNode
+				oldLVG.Status.Conditions = inProgress
+				newLVG := oldLVG.DeepCopy()
+				newLVG.Spec.ThinPools = []v1alpha1.LVMVolumeGroupThinPoolSpec{{Name: "tp", Size: "100%"}}
+				assert.True(t, r.shouldLVGWatcherReconcileUpdateEvent(oldLVG, newLVG))
+			})
+
+			t.Run("update_trigger_while_"+reason+"_returns_true", func(t *testing.T) {
+				r := setupReconciler()
+				oldLVG := &v1alpha1.LVMVolumeGroup{}
+				oldLVG.Spec.Local.NodeName = testNode
+				oldLVG.Status.Conditions = inProgress
+				newLVG := oldLVG.DeepCopy()
+				newLVG.Labels = map[string]string{internal.LVGUpdateTriggerLabel: "true"}
+				assert.True(t, r.shouldLVGWatcherReconcileUpdateEvent(oldLVG, newLVG))
+			})
+		}
 
 		t.Run("label_is_not_the_same_returns_true", func(t *testing.T) {
 			r := setupReconciler()

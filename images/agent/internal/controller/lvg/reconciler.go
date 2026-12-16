@@ -211,6 +211,7 @@ func NewReconciler(
 		log: log.Named(ReconcilerName),
 		lvgCl: repository.NewLVGClient(
 			cl,
+			bdAPIReader,
 			log,
 			metrics,
 			cfg.NodeName,
@@ -1197,6 +1198,23 @@ func (r *Reconciler) shouldLVGWatcherReconcileUpdateEvent(oldLVG, newLVG *v1alph
 		return true
 	}
 
+	// A new spec and the controller's update trigger are requests for work, and
+	// they are let through whatever the state of the previous one. The reconcile in
+	// progress writes its verdict with the generation it applied, so dropping a
+	// newer spec here would leave it unapplied with nothing to come back for it:
+	// the agent's own status writes that follow do not change the spec. The
+	// workqueue does not run two reconciles of one group at once; the event is
+	// handled once the current one returns.
+	if _, exist := newLVG.Labels[internal.LVGUpdateTriggerLabel]; exist {
+		log.Debug(fmt.Sprintf("update event should be reconciled as the LVMVolumeGroup %s has the label %s", newLVG.Name, internal.LVGUpdateTriggerLabel))
+		return true
+	}
+
+	if !reflect.DeepEqual(oldLVG.Spec, newLVG.Spec) {
+		log.Debug(fmt.Sprintf("update event should be reconciled as the LVMVolumeGroup %s configuration has been changed", newLVG.Name))
+		return true
+	}
+
 	for _, c := range newLVG.Status.Conditions {
 		if c.Type == internal.TypeVGConfigurationApplied {
 			if c.Reason == internal.ReasonUpdating || c.Reason == internal.ReasonCreating {
@@ -1206,18 +1224,8 @@ func (r *Reconciler) shouldLVGWatcherReconcileUpdateEvent(oldLVG, newLVG *v1alph
 		}
 	}
 
-	if _, exist := newLVG.Labels[internal.LVGUpdateTriggerLabel]; exist {
-		log.Debug(fmt.Sprintf("update event should be reconciled as the LVMVolumeGroup %s has the label %s", newLVG.Name, internal.LVGUpdateTriggerLabel))
-		return true
-	}
-
 	if r.shouldUpdateLVGLabels(newLVG, internal.LVGMetadataNameLabelKey, newLVG.Name) {
 		log.Debug(fmt.Sprintf("update event should be reconciled as the LVMVolumeGroup's %s labels have been changed", newLVG.Name))
-		return true
-	}
-
-	if !reflect.DeepEqual(oldLVG.Spec, newLVG.Spec) {
-		log.Debug(fmt.Sprintf("update event should be reconciled as the LVMVolumeGroup %s configuration has been changed", newLVG.Name))
 		return true
 	}
 

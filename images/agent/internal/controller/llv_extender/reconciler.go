@@ -60,6 +60,7 @@ type ReconcilerConfig struct {
 
 func NewReconciler(
 	cl client.Client,
+	apiReader client.Reader,
 	log logger.Logger,
 	metrics *monitoring.Metrics,
 	sdsCache *cache.Cache,
@@ -75,13 +76,14 @@ func NewReconciler(
 		log: log.Named(ReconcilerName),
 		lvgCl: repository.NewLVGClient(
 			cl,
+			apiReader,
 			log,
 			metrics,
 			cfg.NodeName,
 			ReconcilerName,
 			recorder,
 		),
-		llvCl:     repository.NewLLVClient(cl, log, recorder),
+		llvCl:     repository.NewLLVClient(cl, apiReader, log, recorder),
 		metrics:   metrics,
 		sdsCache:  sdsCache,
 		cfg:       cfg,

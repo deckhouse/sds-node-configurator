@@ -113,7 +113,7 @@ func newThinPoolEnv(t *testing.T) *thinPoolEnv {
 	mockCmds := mock_utils.NewMockCommands(ctrl)
 	locks := &thinpoolalloc.Locks{}
 	cl := test_utils.NewFakeClient(&v1alpha1.LVMLogicalVolume{}, &v1alpha1.LVMVolumeGroup{})
-	r := NewReconciler(cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), mockCmds, nil, ReconcilerConfig{NodeName: testNodeName, ThinPools: locks}).(*Reconciler)
+	r := NewReconciler(cl, cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), mockCmds, nil, ReconcilerConfig{NodeName: testNodeName, ThinPools: locks}).(*Reconciler)
 
 	pool := &fakePool{lvs: map[string]internal.LVData{}}
 	pool.lvs[poolName] = internal.LVData{LVName: poolName, VGName: poolVG, LVAttr: "twi-aotz--", LVSize: resource.MustParse("1Gi")}
@@ -306,6 +306,6 @@ func bytesOf(size string) int64 {
 
 func TestNewReconcilerRequiresTheSharedThinPoolLocks(t *testing.T) {
 	assert.Panics(t, func() {
-		NewReconciler(test_utils.NewFakeClient(), logger.NewNop(), monitoring.GetMetrics(""), cache.New(), nil, nil, ReconcilerConfig{})
+		NewReconciler(test_utils.NewFakeClient(), nil, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), nil, nil, ReconcilerConfig{})
 	})
 }

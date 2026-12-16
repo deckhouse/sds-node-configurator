@@ -329,7 +329,7 @@ func TestLVMVolumeGroupDiscoverReconcile_KeepsTheCachedViewWhenTheReReadNamesLes
 	// missing node label takes.
 	apiReader := test_utils.NewFakeClient()
 
-	d := bdRaceDiscoverer(t, cl, UncachedReader{Reader: apiReader}, sdsCache)
+	d := bdRaceDiscoverer(t, cl, UncachedReader{Reader: apiWithBlockDevices{Reader: cl, bds: apiReader}}, sdsCache)
 	d.commands.(*mock_utils.MockCommands).EXPECT().GetLoopBackingFile(gomock.Any(), gomock.Any()).
 		Return("losetup -O BACK-FILE", internal.LoopBackingFile{}, nil).AnyTimes()
 
@@ -448,7 +448,7 @@ func TestLVMVolumeGroupDiscoverReconcile_ReReadsBlockDevicesFromTheAPIServer(t *
 	apiReader := test_utils.NewFakeClient()
 	require.NoError(t, apiReader.Create(ctx, bdRaceBlockDevice(true)))
 
-	d := bdRaceDiscoverer(t, cl, UncachedReader{Reader: apiReader}, bdRaceCache(t))
+	d := bdRaceDiscoverer(t, cl, UncachedReader{Reader: apiWithBlockDevices{Reader: cl, bds: apiReader}}, bdRaceCache(t))
 
 	assert.False(t, d.LVMVolumeGroupDiscoverReconcile(ctx),
 		"the fresh read completes the device set, so there is nothing left to retry")
@@ -511,6 +511,29 @@ type countingReader struct {
 func (r *countingReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
 	r.lists++
 
+	return r.Reader.List(ctx, list, opts...)
+}
+
+// apiWithBlockDevices stands for an API server that differs from the cache only
+// in its BlockDevices: those are read from bds, everything else — the
+// LVMVolumeGroup whose status the pass writes — from the embedded reader, the
+// store the test writes to.
+type apiWithBlockDevices struct {
+	client.Reader
+	bds client.Reader
+}
+
+func (r apiWithBlockDevices) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*v1alpha1.BlockDevice); ok {
+		return r.bds.Get(ctx, key, obj, opts...)
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+func (r apiWithBlockDevices) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*v1alpha1.BlockDeviceList); ok {
+		return r.bds.List(ctx, list, opts...)
+	}
 	return r.Reader.List(ctx, list, opts...)
 }
 

@@ -243,7 +243,7 @@ func reconcileLVMVolumeGroupSet(ctx context.Context, cl client.Client, lvgReader
 	// also reconciled on every change of its LVMVolumeGroups, and those passes
 	// must not take it out of Created and back.
 	if lvgSet.Status.Phase == "" || lvgSet.Status.ObservedGeneration != lvgSet.Generation {
-		err := updateLVMVolumeGroupSetPhaseIfNeeded(ctx, cl, recorder, log, lvgSet, v1alpha1.PhasePending, reasonWorkInProgress)
+		err := updateLVMVolumeGroupSetPhaseIfNeeded(ctx, cl, lvgReader, recorder, log, lvgSet, v1alpha1.PhasePending, reasonWorkInProgress)
 		if err != nil {
 			return false, err
 		}
@@ -267,12 +267,12 @@ func reconcileLVMVolumeGroupSet(ctx context.Context, cl client.Client, lvgReader
 		if err != nil {
 			return false, err
 		}
-		err = updateLVMVolumeGroupSetLVGsIfNeeded(ctx, cl, log, lvgSet, lvgs, nodes)
+		err = updateLVMVolumeGroupSetLVGsIfNeeded(ctx, cl, lvgReader, log, lvgSet, lvgs, nodes)
 		if err != nil {
 			return false, err
 		}
 
-		err = updateLVMVolumeGroupSetPhaseIfNeeded(ctx, cl, recorder, log, lvgSet, phaseNotCreated, reason)
+		err = updateLVMVolumeGroupSetPhaseIfNeeded(ctx, cl, lvgReader, recorder, log, lvgSet, phaseNotCreated, reason)
 		if err != nil {
 			return false, err
 		}
@@ -285,7 +285,7 @@ func reconcileLVMVolumeGroupSet(ctx context.Context, cl client.Client, lvgReader
 	err = provideLVMVolumeGroupsBySet(ctx, cl, lvgReader, log, metrics, lvgSet, nodes)
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to provide LVMVolumeGroups by LVMVolumeGroupSet %s", lvgSet.Name), logger.Err(err))
-		updErr := updateLVMVolumeGroupSetPhaseIfNeeded(ctx, cl, recorder, log, lvgSet, phaseNotCreated, err.Error())
+		updErr := updateLVMVolumeGroupSetPhaseIfNeeded(ctx, cl, lvgReader, recorder, log, lvgSet, phaseNotCreated, err.Error())
 		if updErr != nil {
 			return false, updErr
 		}
@@ -293,7 +293,7 @@ func reconcileLVMVolumeGroupSet(ctx context.Context, cl client.Client, lvgReader
 	}
 	log.Debug(fmt.Sprintf("successfully provided LVMVolumeGroups by the LVMVolumeGroupSet %s", lvgSet.Name))
 
-	err = updateLVMVolumeGroupSetPhaseIfNeeded(ctx, cl, recorder, log, lvgSet, phaseCreated, "")
+	err = updateLVMVolumeGroupSetPhaseIfNeeded(ctx, cl, lvgReader, recorder, log, lvgSet, phaseCreated, "")
 	if err != nil {
 		return false, err
 	}
@@ -362,7 +362,7 @@ func provideLVMVolumeGroupsPerNode(ctx context.Context, cl client.Client, lvgRea
 	}
 
 	log.Debug(fmt.Sprintf("tries to update the LVMVolumeGroupSet %s status by its LVMVolumeGroups", lvgSet.Name))
-	err = updateLVMVolumeGroupSetLVGsIfNeeded(ctx, cl, log, lvgSet, currentLVGs, nodes)
+	err = updateLVMVolumeGroupSetLVGsIfNeeded(ctx, cl, lvgReader, log, lvgSet, currentLVGs, nodes)
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to update the LVMVolumeGroupSet %s status", lvgSet.Name), logger.Err(err))
 		return err
@@ -402,7 +402,7 @@ func updateLVMVolumeGroupByConfiguredFromSet(ctx context.Context, cl client.Clie
 
 // updateLVMVolumeGroupSetLVGsIfNeeded records in the status the LVMVolumeGroups
 // of the set as they are now. lvgs are all the LVMVolumeGroups of the cluster.
-func updateLVMVolumeGroupSetLVGsIfNeeded(ctx context.Context, cl client.Client, log logger.Logger, lvgSet *v1alpha1.LVMVolumeGroupSet, lvgs map[string]v1alpha1.LVMVolumeGroup, nodes map[string]v1.Node) error {
+func updateLVMVolumeGroupSetLVGsIfNeeded(ctx context.Context, cl client.Client, apiReader client.Reader, log logger.Logger, lvgSet *v1alpha1.LVMVolumeGroupSet, lvgs map[string]v1alpha1.LVMVolumeGroup, nodes map[string]v1.Node) error {
 	clusterNodes := &v1.NodeList{}
 	if err := cl.List(ctx, clusterNodes); err != nil {
 		return fmt.Errorf("listing the nodes: %w", err)
@@ -416,7 +416,7 @@ func updateLVMVolumeGroupSetLVGsIfNeeded(ctx context.Context, cl client.Client, 
 	// mirrored onto the caller's object below.
 	var written *v1alpha1.LVMVolumeGroupSet
 
-	err := conditions.UpdateStatus(ctx, cl, lvgSet, func(fresh *v1alpha1.LVMVolumeGroupSet) {
+	err := updateStatus(ctx, apiReader, cl, lvgSet, func(fresh *v1alpha1.LVMVolumeGroupSet) {
 		written = fresh
 		setLVMVolumeGroupSetLVGs(fresh, lvgs, nodes, existing)
 	})
@@ -600,14 +600,14 @@ func readyConditionForSetPhase(generation int64, phase, reason string) metav1.Co
 // updateLVMVolumeGroupSetPhaseIfNeeded writes the phase of the set together with
 // the Ready condition that goes with it. A write that moves Ready records an
 // Event on the set through recorder, which may be nil.
-func updateLVMVolumeGroupSetPhaseIfNeeded(ctx context.Context, cl client.Client, recorder conditions.EventRecorder, log logger.Logger, lvgSet *v1alpha1.LVMVolumeGroupSet, phase, reason string) error {
+func updateLVMVolumeGroupSetPhaseIfNeeded(ctx context.Context, cl client.Client, apiReader client.Reader, recorder conditions.EventRecorder, log logger.Logger, lvgSet *v1alpha1.LVMVolumeGroupSet, phase, reason string) error {
 	log.Debug(fmt.Sprintf("tries to update the LVMVolumeGroupSet %s status phase to %s and reason to %s", lvgSet.Name, phase, reason))
 
 	// The state UpdateStatus read and wrote, kept so the server-side values can be
 	// mirrored onto the caller's object below.
 	var written *v1alpha1.LVMVolumeGroupSet
 
-	err := conditions.UpdateStatus(ctx, cl, lvgSet, func(fresh *v1alpha1.LVMVolumeGroupSet) {
+	err := updateStatus(ctx, apiReader, cl, lvgSet, func(fresh *v1alpha1.LVMVolumeGroupSet) {
 		written = fresh
 		fresh.Status.Phase = phase
 		fresh.Status.Reason = reason

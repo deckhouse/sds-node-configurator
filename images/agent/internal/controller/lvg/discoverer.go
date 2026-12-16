@@ -186,6 +186,9 @@ type DiscovererConfig struct {
 // runs, and silently gives up the one guarantee bdAPICl exists for; naming it
 // makes every caller say which of the two it means. See Discoverer.bdAPICl.
 //
+// It is also what the LVMVolumeGroup status writes read the group from before
+// they mutate it, for the same reason: see repository.updateStatus.
+//
 // A test that does not exercise the stale-cache path may wrap the same client it
 // passes as cl.
 type UncachedReader struct {
@@ -205,7 +208,7 @@ func NewDiscoverer(
 	return &Discoverer{
 		cl:       cl,
 		log:      log.Named(DiscovererName),
-		lvgCl:    repository.NewLVGClient(cl, log, metrics, cfg.NodeName, DiscovererName, recorder),
+		lvgCl:    repository.NewLVGClient(cl, bdAPIReader, log, metrics, cfg.NodeName, DiscovererName, recorder),
 		bdCl:     repository.NewBDClient(cl, metrics),
 		bdAPICl:  repository.NewBDClient(bdAPIReader, metrics),
 		metrics:  metrics,

@@ -119,7 +119,7 @@ func newThinPoolRaceEnv(t *testing.T, allocationLimit string, existing map[strin
 
 	mockCmds := mock_utils.NewMockCommands(ctrl)
 	cl := test_utils.NewFakeClient(&v1alpha1.LVMLogicalVolume{})
-	r := NewReconciler(cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), mockCmds, nil, ReconcilerConfig{ThinPools: &thinpoolalloc.Locks{}})
+	r := NewReconciler(cl, cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), mockCmds, nil, ReconcilerConfig{ThinPools: &thinpoolalloc.Locks{}})
 
 	actualSize := resource.MustParse("1Gi")
 	pool := &fakeThinPool{lvs: map[string]int64{}, poolSize: actualSize.Value()}
@@ -542,6 +542,6 @@ func TestReconcileLLVCreateFunc_FailedPoolListingCreatesNothing(t *testing.T) {
 
 func TestNewReconcilerRequiresTheSharedThinPoolLocks(t *testing.T) {
 	assert.Panics(t, func() {
-		NewReconciler(test_utils.NewFakeClient(), logger.NewNop(), monitoring.GetMetrics(""), cache.New(), nil, nil, ReconcilerConfig{})
+		NewReconciler(test_utils.NewFakeClient(), nil, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), nil, nil, ReconcilerConfig{})
 	})
 }

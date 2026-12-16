@@ -33,20 +33,25 @@ import (
 // LLVClient writes the status of LVMLogicalVolumes. A write that moves Ready
 // records an Event on the volume through recorder, which may be nil.
 type LLVClient struct {
-	cl       client.Client
-	log      logger.Logger
-	recorder conditions.EventRecorder
+	cl client.Client
+	// apiReader is what a status write reads the object from before it
+	// mutates it. See updateStatus.
+	apiReader client.Reader
+	log       logger.Logger
+	recorder  conditions.EventRecorder
 }
 
 func NewLLVClient(
 	cl client.Client,
+	apiReader client.Reader,
 	log logger.Logger,
 	recorder conditions.EventRecorder,
 ) *LLVClient {
 	return &LLVClient{
-		cl:       cl,
-		log:      log,
-		recorder: recorder,
+		cl:        cl,
+		apiReader: apiReader,
+		log:       log,
+		recorder:  recorder,
 	}
 }
 
@@ -64,7 +69,7 @@ func (llvCl *LLVClient) UpdatePhaseIfNeeded(
 	// mirrored onto the caller's object below.
 	var written *v1alpha1.LVMLogicalVolume
 
-	err := conditions.UpdateStatus(ctx, llvCl.cl, llv, func(fresh *v1alpha1.LVMLogicalVolume) {
+	err := updateStatus(ctx, llvCl.apiReader, llvCl.cl, llv, func(fresh *v1alpha1.LVMLogicalVolume) {
 		written = fresh
 		if fresh.Status == nil {
 			fresh.Status = new(v1alpha1.LVMLogicalVolumeStatus)
@@ -104,7 +109,7 @@ func (llvCl *LLVClient) UpdatePhaseToCreatedIfNeeded(
 	// mirrored onto the caller's object below.
 	var written *v1alpha1.LVMLogicalVolume
 
-	err := conditions.UpdateStatus(ctx, llvCl.cl, llv, func(fresh *v1alpha1.LVMLogicalVolume) {
+	err := updateStatus(ctx, llvCl.apiReader, llvCl.cl, llv, func(fresh *v1alpha1.LVMLogicalVolume) {
 		written = fresh
 		// Status is a pointer and is absent until something writes it. The
 		// comparison this replaces dereferenced it unconditionally.
@@ -147,7 +152,7 @@ func (llvCl *LLVClient) UpdateLocationIfNeeded(
 
 	var written *v1alpha1.LVMLogicalVolume
 
-	err := conditions.UpdateStatus(ctx, llvCl.cl, llv, func(fresh *v1alpha1.LVMLogicalVolume) {
+	err := updateStatus(ctx, llvCl.apiReader, llvCl.cl, llv, func(fresh *v1alpha1.LVMLogicalVolume) {
 		written = fresh
 		if fresh.Status == nil {
 			fresh.Status = new(v1alpha1.LVMLogicalVolumeStatus)
@@ -199,7 +204,7 @@ func (llvCl *LLVClient) SetDeletingIfNeeded(
 		changed bool
 	)
 
-	err := conditions.UpdateStatus(ctx, llvCl.cl, llv, func(fresh *v1alpha1.LVMLogicalVolume) {
+	err := updateStatus(ctx, llvCl.apiReader, llvCl.cl, llv, func(fresh *v1alpha1.LVMLogicalVolume) {
 		written = fresh
 		if fresh.Status == nil {
 			fresh.Status = new(v1alpha1.LVMLogicalVolumeStatus)

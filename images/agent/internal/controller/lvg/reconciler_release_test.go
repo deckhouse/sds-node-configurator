@@ -76,7 +76,7 @@ func newReleaseFixture(t *testing.T, enabled bool) *releaseFixture {
 	f := &releaseFixture{
 		mc:  mc,
 		api: api,
-		r: NewReconciler(cl, UncachedReader{Reader: api}, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), mc, nil,
+		r: NewReconciler(cl, UncachedReader{Reader: apiWithBlockDevices{Reader: cl, bds: api}}, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), mc, nil,
 			ReconcilerConfig{NodeName: "test_node", CmdDeadlineDuration: 30 * time.Second, VolumeGroupScanInterval: 5 * time.Second}),
 		now: time.Unix(1_000_000, 0),
 		lvg: &v1alpha1.LVMVolumeGroup{

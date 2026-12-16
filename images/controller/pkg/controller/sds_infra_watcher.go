@@ -59,6 +59,7 @@ func RunSdsInfraWatcher(
 
 		log.Info("starts the work")
 		cl := mgr.GetClient()
+		apiReader := mgr.GetAPIReader()
 
 		for {
 			select {
@@ -101,7 +102,7 @@ func RunSdsInfraWatcher(
 				log.Warn(fmt.Sprintf("some LVMVolumeGroups use missing nodes: %v. Turn those LVMVolumeGroups condition NodeReady to False", missedNodes))
 				lvgsWithMissedNodes := findLVMVolumeGroupsByNodeNames(lvgs, missedNodes)
 				for _, lvg := range lvgsWithMissedNodes {
-					err = updateLVGConditionIfNeeded(ctx, cl, log, &lvg, metav1.ConditionFalse, nodeReadyType, "MissingNode", "unable to find the used nodes")
+					err = updateLVGConditionIfNeeded(ctx, cl, apiReader, log, &lvg, metav1.ConditionFalse, nodeReadyType, "MissingNode", "unable to find the used nodes")
 					if err != nil {
 						log.Error(fmt.Sprintf("unable to add a condition to the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
 						continue
@@ -119,7 +120,7 @@ func RunSdsInfraWatcher(
 				log.Warn(fmt.Sprintf("some LVMVolumeGroup nodes are not Ready: %v. Turn those LVMVolumeGroups condition NodeReady to False", notReadyNodes))
 				lvgsNotReady := findLVMVolumeGroupsByNodeNames(lvgs, notReadyNodes)
 				for _, lvg := range lvgsNotReady {
-					err = updateLVGConditionIfNeeded(ctx, cl, log, &lvg, metav1.ConditionFalse, nodeReadyType, "NodeNotReady", "some of used nodes is not ready")
+					err = updateLVGConditionIfNeeded(ctx, cl, apiReader, log, &lvg, metav1.ConditionFalse, nodeReadyType, "NodeNotReady", "some of used nodes is not ready")
 					if err != nil {
 						log.Error(fmt.Sprintf("unable to add a condition to the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
 						continue
@@ -175,7 +176,7 @@ func RunSdsInfraWatcher(
 			// Update status for LVGs that are not in problem nodes
 			for _, lvg := range lvgsToUpdate {
 				log.Debug(fmt.Sprintf("tries to update the LVMVolumeGroup %s condition %s to True", lvg.Name, nodeReadyType))
-				err = updateLVGConditionIfNeeded(ctx, cl, log, &lvg, metav1.ConditionTrue, nodeReadyType, "NodesReady", "selected nodes were found in the cluster and have Ready state")
+				err = updateLVGConditionIfNeeded(ctx, cl, apiReader, log, &lvg, metav1.ConditionTrue, nodeReadyType, "NodesReady", "selected nodes were found in the cluster and have Ready state")
 				if err != nil {
 					log.Error(fmt.Sprintf("unable to add a condition to the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
 					continue
@@ -197,7 +198,7 @@ func RunSdsInfraWatcher(
 
 				for _, lvg := range lvgs {
 					log.Debug(fmt.Sprintf("tries to update the LVMVolumeGroup %s condition %s to status False due to a missing agent's pod", lvg.Name, agentReadyType))
-					err = updateLVGConditionIfNeeded(ctx, cl, log, &lvg, metav1.ConditionFalse, agentReadyType, "NoPod", "unable to find any agent's pod")
+					err = updateLVGConditionIfNeeded(ctx, cl, apiReader, log, &lvg, metav1.ConditionFalse, agentReadyType, "NoPod", "unable to find any agent's pod")
 					if err != nil {
 						log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", agentReadyType, lvg.Name), logger.Err(err))
 						continue
@@ -222,7 +223,7 @@ func RunSdsInfraWatcher(
 				lvgsWithoutPod := findLVMVolumeGroupsByNodeNames(lvgs, unmanagedNodes)
 				for _, lvg := range lvgsWithoutPod {
 					log.Debug(fmt.Sprintf("tries to add a condition %s status False due the LVMVolumeGroup %s node is not managed by a sds-node-configurator agent's pod", agentReadyType, lvg.Name))
-					err = updateLVGConditionIfNeeded(ctx, cl, log, &lvg, metav1.ConditionFalse, agentReadyType, "PodNotFound", "unable to find an agent's pod")
+					err = updateLVGConditionIfNeeded(ctx, cl, apiReader, log, &lvg, metav1.ConditionFalse, agentReadyType, "PodNotFound", "unable to find an agent's pod")
 					if err != nil {
 						log.Error(fmt.Sprintf("unable to add a condition to the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
 						continue
@@ -248,7 +249,7 @@ func RunSdsInfraWatcher(
 				lvgsNotReady := findLVMVolumeGroupsByNodeNames(lvgs, nodeNames)
 				for _, lvg := range lvgsNotReady {
 					log.Warn(fmt.Sprintf("the LVMVolumeGroup %s is managed by not Ready pod, turns the condition %s to False", lvg.Name, agentReadyType))
-					err = updateLVGConditionIfNeeded(ctx, cl, log, &lvg, metav1.ConditionFalse, agentReadyType, "PodNotReady", "the pod is not Ready")
+					err = updateLVGConditionIfNeeded(ctx, cl, apiReader, log, &lvg, metav1.ConditionFalse, agentReadyType, "PodNotReady", "the pod is not Ready")
 					if err != nil {
 						log.Error(fmt.Sprintf("unable to add a condition to the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
 						continue
@@ -307,7 +308,7 @@ func RunSdsInfraWatcher(
 			if len(lvgsWithActivePods) > 0 {
 				log.Info("found LVGs with active sds-node-configurator agent's pods")
 				for _, lvg := range lvgsWithActivePods {
-					err = updateLVGConditionIfNeeded(ctx, cl, log, &lvg, metav1.ConditionTrue, agentReadyType, "PodReady", "pod is ready to manage the resource")
+					err = updateLVGConditionIfNeeded(ctx, cl, apiReader, log, &lvg, metav1.ConditionTrue, agentReadyType, "PodReady", "pod is ready to manage the resource")
 					if err != nil {
 						log.Error(fmt.Sprintf("unable to add a condition to the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
 						continue
