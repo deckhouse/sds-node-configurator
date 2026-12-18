@@ -1,3 +1,7 @@
+{{- $speDeckhouseVersion := ($.Values.global | default dict).deckhouseVersion | default $.Values.deckhouseVersion | default "" | toString }}
+{{- $speSupportsRussianJustification := or
+      (eq $speDeckhouseVersion "dev")
+      (and (regexMatch "^v?[0-9]+[.][0-9]+([.][0-9]+)?$" $speDeckhouseVersion) (semverCompare ">=1.79.0" $speDeckhouseVersion)) }}
 {{- if and (not .Values.sdsNodeConfigurator.disableDs) (include "helm_lib_api_version_exists" (list . "deckhouse.io/v1alpha1/SecurityPolicyException")) }}
 ---
 apiVersion: deckhouse.io/v1alpha1
@@ -13,91 +17,162 @@ spec:
       metadata:
         description: |
           Allow privileged mode for the sds-node-configurator-agent and thin-volumes-enabler containers.
-          The agent enters the host namespaces with nsenter to run the host LVM tooling (pvs, vgs, lvcreate, lvextend) and lsblk against the node block devices; thin-volumes-enabler loads the dm_thin_pool and dm_snapshot kernel modules on the host. Neither is possible from an unprivileged container.
+          The agent enters the host namespaces with `nsenter` to run the host LVM tooling (`pvs`, `vgs`, `lvcreate`, `lvextend`) and `lsblk` against the node block devices; thin-volumes-enabler loads the dm_thin_pool and dm_snapshot kernel modules on the host. Neither is possible from an unprivileged container.
+        {{- if $speSupportsRussianJustification }}
+        descriptionRu: |-
+          Привилегированный режим нужен двум контейнерам. Агент sds-node-configurator-agent через `nsenter`
+          запускает утилиты LVM и `lsblk` в неймспейсах узла. Контейнер thin-volumes-enabler загружает
+          модули ядра dm_thin_pool и dm_snapshot.
+        {{- end }}
     allowPrivilegeEscalation:
       allowedValue: true
       metadata:
         description: |
           Allow privilege escalation for the sds-node-configurator-agent and thin-volumes-enabler containers.
           Both run privileged, and a privileged container always runs with privilege escalation allowed.
+        {{- if $speSupportsRussianJustification }}
+        descriptionRu: |-
+          Оба контейнера, sds-node-configurator-agent и thin-volumes-enabler, работают в привилегированном
+          режиме, который допускает повышение привилегий.
+        {{- end }}
     runAsUser:
       allowedValues:
         - 0
       metadata:
         description: |
-          Allow running as root (UID 0) for the agent Pod.
-          LVM commands on the host and the installation of the sds utilities into /var/lib/deckhouse/sds on the node require root.
+          Allow running as `root` (UID `0`) for the agent Pod.
+          LVM commands on the host and the installation of the sds utilities into `/var/lib/deckhouse/sds` on the node require `root`.
+        {{- if $speSupportsRussianJustification }}
+        descriptionRu: |-
+          Агент запускается с UID `0`, чтобы выполнять команды LVM и устанавливать утилиты SDS в
+          `/var/lib/deckhouse/sds` на узле.
+        {{- end }}
     runAsNonRoot:
       allowedValue: false
       metadata:
         description: |
           Allow running as root for the agent Pod.
-          LVM commands on the host and the installation of the sds utilities into /var/lib/deckhouse/sds on the node require root.
+          LVM commands on the host and the installation of the sds utilities into `/var/lib/deckhouse/sds` on the node require `root`.
+        {{- if $speSupportsRussianJustification }}
+        descriptionRu: |-
+          Для выполнения команд LVM и установки утилит SDS в `/var/lib/deckhouse/sds` на узле нужны права `root`.
+        {{- end }}
     seLinuxOptions:
       allowedValues:
         - level: s0
           type: spc_t
       metadata:
         description: |
-          Allow the spc_t SELinux type for the agent Pod.
-          On nodes with SELinux enforcing, the agent manages block devices and LVM metadata of the host, which the confined container types forbid.
+          Allow the `spc_t` SELinux type for the agent Pod.
+          On nodes with SELinux `enforcing`, the agent manages block devices and LVM metadata of the host, which the confined container types forbid.
+        {{- if $speSupportsRussianJustification }}
+        descriptionRu: |-
+          На узлах с SELinux в режиме `enforcing` тип `spc_t` позволяет агенту управлять блочными устройствами и
+          метаданными LVM.
+        {{- end }}
   network:
     hostNetwork:
       allowedValue: true
       metadata:
         description: |
           Allow host network access for the agent Pod.
-          The agent watches the block device events that udev broadcasts on a NETLINK_KOBJECT_UEVENT socket after processing them, and udev sends them only in the network namespace of the host.
+          The agent watches the block device events that udev broadcasts on a `NETLINK_KOBJECT_UEVENT` socket after processing them, and udev sends them only in the network namespace of the host.
+        {{- if $speSupportsRussianJustification }}
+        descriptionRu: |-
+          Агент получает от udev события об изменениях блочных устройств через сокет `NETLINK_KOBJECT_UEVENT`.
+          После обработки udev отправляет их только в сетевой неймспейс узла.
+        {{- end }}
     hostPID:
       allowedValue: true
       metadata:
         description: |
           Allow host PID namespace access for the agent Pod.
-          The agent and thin-volumes-enabler run nsenter against PID 1 of the host to execute LVM commands and modprobe in the host namespaces.
+          The agent and thin-volumes-enabler run `nsenter` against PID `1` of the host to execute LVM commands and modprobe in the host namespaces.
+        {{- if $speSupportsRussianJustification }}
+        descriptionRu: |-
+          Агент и thin-volumes-enabler обращаются через `nsenter` к процессу с PID `1` на узле, чтобы запускать
+          команды LVM и modprobe в неймспейсах узла.
+        {{- end }}
     hostPorts:
       - port: 4202
         protocol: TCP
         metadata:
           description: |
-            Port 4202 of the sds-node-configurator-agent container, bound on the node because the Pod runs in the host network. The agent serves its metrics to Prometheus on it over HTTPS and authorizes every scrape itself.
+            Port `4202` of the sds-node-configurator-agent container, bound on the node because the Pod runs in the host network. The agent serves its metrics to Prometheus on it over HTTPS and authorizes every scrape itself.
+          {{- if $speSupportsRussianJustification }}
+          descriptionRu: |-
+            Агент sds-node-configurator-agent отдаёт Prometheus метрики по HTTPS на порту `4202` узла и
+            проверяет права доступа при каждом запросе.
+          {{- end }}
   volumes:
     types:
       allowedValues:
         - hostPath
       metadata:
         description: |
-          Allow hostPath volumes for the agent Pod.
+          Allow `hostPath` volumes for the agent Pod.
           The agent works with the block devices, the sysfs and the udev database of the node, and installs the sds utilities on the node.
+        {{- if $speSupportsRussianJustification }}
+        descriptionRu: |-
+          Через тома `hostPath` агент получает доступ к блочным устройствам, sysfs и базе данных udev, а также
+          устанавливает утилиты SDS на узел.
+        {{- end }}
     hostPath:
       allowedValues:
         - path: /var/lib/deckhouse/sds
           readOnly: false
           metadata:
             description: |
-              sds-utils-installer copies the sds utilities (nsenter, LVM tooling) here, and the agent runs them from the host.
+              Sds-utils-installer copies the sds utilities (`nsenter`, LVM tooling) here, and the agent runs them from the host.
+            {{- if $speSupportsRussianJustification }}
+            descriptionRu: |-
+              Контейнер sds-utils-installer копирует сюда `nsenter` и утилиты LVM, чтобы агент мог запускать их
+              на узле.
+            {{- end }}
         - path: /dev/
           readOnly: false
           metadata:
             description: |
               The block devices of the node, which the agent discovers, wipes and puts under LVM.
+            {{- if $speSupportsRussianJustification }}
+            descriptionRu: |-
+              Агент обнаруживает и очищает блочные устройства узла и передаёт их под управление LVM.
+            {{- end }}
         - path: /sys/
           readOnly: false
           metadata:
             description: |
               The sysfs of the node, read to discover block devices and their attributes.
+            {{- if $speSupportsRussianJustification }}
+            descriptionRu: |-
+              Агент читает sysfs, чтобы обнаруживать блочные устройства и получать их атрибуты.
+            {{- end }}
         - path: /sys/fs/cgroup
           readOnly: false
           metadata:
             description: |
-              The cgroup filesystem of the node, which the host LVM tooling started through nsenter expects to find.
+              The cgroup filesystem of the node, which the host LVM tooling started through `nsenter` expects to find.
+            {{- if $speSupportsRussianJustification }}
+            descriptionRu: |-
+              Утилитам LVM, которые агент запускает через `nsenter`, нужна файловая система cgroup узла.
+            {{- end }}
         - path: /run/udev/
           readOnly: false
           metadata:
             description: |
               The udev database of the node, read to resolve device identifiers (serial, WWN) of the block devices.
+            {{- if $speSupportsRussianJustification }}
+            descriptionRu: |-
+              Агент читает базу данных udev, чтобы определить серийные номера и WWN блочных устройств.
+            {{- end }}
         - path: /var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices
           readOnly: true
           metadata:
             description: |
               The block volumes kubelet published to workloads, read so the agent never treats a device that belongs to a volume as node storage.
+            {{- if $speSupportsRussianJustification }}
+            descriptionRu: |-
+              Агент проверяет, какие блочные тома kubelet подключил к рабочим нагрузкам, чтобы исключить
+              занятые устройства из списка доступных дисков узла.
+            {{- end }}
 {{- end }}
