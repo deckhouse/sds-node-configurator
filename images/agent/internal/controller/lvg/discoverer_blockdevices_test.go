@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
@@ -1317,4 +1318,79 @@ func TestReconcileUnhealthyLVMVolumeGroups_IgnoresThinPoolDroppedFromSpec(t *tes
 	require.NoError(t, cl.Get(ctx, client.ObjectKey{Name: "lvg-vg-dropped"}, &dropped))
 	assert.Nil(t, meta.FindStatusCondition(dropped.Status.Conditions, internal.TypeVGReady),
 		"the LVMVolumeGroup whose pool was dropped from the spec gets no VGReady=False")
+}
+
+// lvgVGSizeSeries reads the lvg_vg_size_bytes series of one LVMVolumeGroup from
+// the registry the agent serves, without creating it the way a label lookup on
+// the vector would.
+func lvgVGSizeSeries(t *testing.T, lvgName string) (float64, bool) {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, mf := range families {
+		if mf.GetName() != "sds_node_configurator_lvg_vg_size_bytes" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "lvg_name" && l.GetValue() == lvgName {
+					return m.GetGauge().GetValue(), true
+				}
+			}
+		}
+	}
+
+	return 0, false
+}
+
+// The capacity gauges are the input of the space alerts. They used to be written
+// only by a pass that ended without a requeue, so one LVMVolumeGroup in trouble
+// froze the figures of every other group on the node.
+func TestLVMVolumeGroupDiscoverReconcile_PublishesCapacityMetricsOnARequeuedPass(t *testing.T) {
+	ctx := context.Background()
+	cl := test_utils.NewFakeClient(&v1alpha1.LVMVolumeGroup{})
+
+	lvg := bdRaceLVG()
+	lvg.Status.VGSize = resource.MustParse("7Gi")
+	require.NoError(t, cl.Create(ctx, lvg))
+	require.NoError(t, cl.Status().Update(ctx, lvg))
+	require.NoError(t, cl.Create(ctx, bdRaceBlockDevice(false)))
+
+	d := bdRaceDiscoverer(t, cl, UncachedReader{Reader: cl}, bdRaceCache(t))
+
+	require.True(t, d.LVMVolumeGroupDiscoverReconcile(ctx), "this pass must requeue, that is the point of the test")
+
+	size, ok := lvgVGSizeSeries(t, bdRaceLVGName)
+	require.True(t, ok, "a requeued pass must still publish the capacity of the group")
+	assert.Equal(t, float64(7<<30), size)
+}
+
+// And the other half of the same defect: the series of a group that is gone must
+// go on the first pass that notices, whatever the pass ends with.
+func TestLVMVolumeGroupDiscoverReconcile_DropsTheCapacityMetricsOfARemovedGroup(t *testing.T) {
+	ctx := context.Background()
+	cl := test_utils.NewFakeClient(&v1alpha1.LVMVolumeGroup{})
+
+	lvg := bdRaceLVG()
+	lvg.Status.VGSize = resource.MustParse("7Gi")
+	require.NoError(t, cl.Create(ctx, lvg))
+	require.NoError(t, cl.Status().Update(ctx, lvg))
+	require.NoError(t, cl.Create(ctx, bdRaceBlockDevice(false)))
+
+	d := bdRaceDiscoverer(t, cl, UncachedReader{Reader: cl}, bdRaceCache(t))
+	require.True(t, d.LVMVolumeGroupDiscoverReconcile(ctx))
+	_, ok := lvgVGSizeSeries(t, bdRaceLVGName)
+	require.True(t, ok)
+
+	// The group, its device and the node's storage are all gone: the pass ends at
+	// the "nothing to discover" return, which used to skip the metrics too.
+	require.NoError(t, cl.Delete(ctx, lvg))
+	require.NoError(t, cl.Delete(ctx, bdRaceBlockDevice(false)))
+	d.sdsCache.StoreVGs(nil, bytes.Buffer{})
+	d.sdsCache.StorePVs(nil, bytes.Buffer{})
+
+	assert.False(t, d.LVMVolumeGroupDiscoverReconcile(ctx))
+
+	_, ok = lvgVGSizeSeries(t, bdRaceLVGName)
+	assert.False(t, ok, "the series of a removed LVMVolumeGroup must not outlive it")
 }

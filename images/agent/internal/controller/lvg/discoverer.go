@@ -276,6 +276,16 @@ func (d *Discoverer) LVMVolumeGroupDiscoverReconcile(ctx context.Context) bool {
 
 	filteredLVGs := filterLVGsByNode(currentLVMVGs, d.cfg.NodeName)
 
+	// The gauges of the LVMVolumeGroups are published on every pass that got this
+	// far, whichever way it ends. A pass that requeues is the usual one on a node
+	// with any LVMVolumeGroup in trouble, and publishing only on the clean ending
+	// froze the figures of all the others -- and kept the series of the groups and
+	// thin pools that had been removed -- for as long as the trouble lasted. The
+	// map is the one the pass keeps pruning (duplicate and unhealthy Volume Groups
+	// are dropped from it), so the deferred call sees what the pass ended with, and
+	// the statuses in it are the ones read from the API server at the start.
+	defer d.publishLVGMetrics(ctx, filteredLVGs)
+
 	// An empty BlockDevice list used to mean "no storage on this node, nothing to
 	// discover". It stopped meaning that with spec.fileDevices: a file-backed
 	// LVMVolumeGroup lives on a loop device, and the BlockDevice discoverer
@@ -642,19 +652,23 @@ func (d *Discoverer) LVMVolumeGroupDiscoverReconcile(ctx context.Context) bool {
 		return true
 	}
 
-	// Update LVMVolumeGroup status metrics
-	if errs := d.metrics.UpdateLVGStatusMetrics(filteredLVGs); len(errs) > 0 {
-		for _, err := range errs {
-			log.Warn(fmt.Sprintf("metrics update error: %v", err))
-		}
-	}
-
-	d.metrics.UpdateFileDeviceMetrics(filteredLVGs, d.collectFileDeviceUsage(ctx, filteredLVGs))
-
 	log.Info("END discovery loop")
 	d.metrics.ReconcileDuration(DiscovererName).Observe(d.metrics.GetEstimatedTimeInSeconds(reconcileStart))
 	d.metrics.ReconcilesCountTotal(DiscovererName).Inc()
 	return false
+}
+
+// publishLVGMetrics publishes the capacity gauges built from the LVMVolumeGroup
+// statuses and the file-device usage, and drops the series of whatever is no
+// longer in lvgs.
+func (d *Discoverer) publishLVGMetrics(ctx context.Context, lvgs map[string]v1alpha1.LVMVolumeGroup) {
+	if errs := d.metrics.UpdateLVGStatusMetrics(lvgs); len(errs) > 0 {
+		for _, err := range errs {
+			d.log.Warn(fmt.Sprintf("metrics update error: %v", err))
+		}
+	}
+
+	d.metrics.UpdateFileDeviceMetrics(lvgs, d.collectFileDeviceUsage(ctx, lvgs))
 }
 
 func (d *Discoverer) GetAPILVMVolumeGroups(ctx context.Context) (map[string]v1alpha1.LVMVolumeGroup, error) {

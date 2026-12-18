@@ -682,6 +682,7 @@ func (m *Metrics) UpdateLVMMetrics(vgs []internal.VGData, lvs []internal.LVData,
 			var usedBytes float64
 			var usedPercent float64
 			var metadataUsedPercent float64
+			metadataKnown := false
 
 			if lv.DataPercent != "" {
 				dataPercent, err := strconv.ParseFloat(lv.DataPercent, 64)
@@ -701,12 +702,20 @@ func (m *Metrics) UpdateLVMMetrics(vgs []internal.VGData, lvs []internal.LVData,
 						lv.MetadataPercent, lv.VGName, lv.LVName, err))
 				} else {
 					metadataUsedPercent = metadataPercent
+					metadataKnown = true
 				}
 			}
 
 			m.LVMThinPoolUsedBytes(lv.VGName, lv.LVName).Set(usedBytes)
 			m.LVMThinPoolUsedPercent(lv.VGName, lv.LVName).Set(usedPercent)
-			m.LVMThinPoolMetadataUsedPercent(lv.VGName, lv.LVName).Set(metadataUsedPercent)
+			// LVM reports no metadata figure for a pool it cannot read, and a figure that
+			// does not parse is as good as none. Publishing 0 for it would read as an
+			// empty metadata volume and silence the alert on it; no series says "unknown".
+			if metadataKnown {
+				m.LVMThinPoolMetadataUsedPercent(lv.VGName, lv.LVName).Set(metadataUsedPercent)
+			} else {
+				lvmThinPoolMetadataUsedPercent.DeleteLabelValues(m.node, lv.VGName, lv.LVName)
+			}
 		} else {
 			// Process regular logical volumes (both thick and thin)
 			currentLVs[lvKey] = true

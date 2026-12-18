@@ -1,0 +1,181 @@
+- name: kubernetes.sds_node_configurator.lvm_volume_group_space
+  rules:
+    - alert: D8SdsNodeConfiguratorLVMVolumeGroupSpaceLow
+      expr: |
+        clamp(
+          (1 - max by (node, lvg_name, volume_group) (sds_node_configurator_lvg_vg_free_bytes)
+            / ((max by (node, lvg_name, volume_group) (sds_node_configurator_lvg_vg_size_bytes)
+                - (sum by (node, lvg_name, volume_group) (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes))
+                   or max by (node, lvg_name, volume_group) (sds_node_configurator_lvg_vg_size_bytes) * 0))
+               > clamp_min(max by (node, lvg_name, volume_group) (sds_node_configurator_lvg_vg_size_bytes) * 0.1, 1073741824))
+          ) * 100, 0, 100)
+          >= 85
+      for: 5m
+      keep_firing_for: 5m
+      labels:
+        severity_level: "6"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_lvm_volume_group_space: "D8SdsNodeConfiguratorLVMVolumeGroupSpace,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_lvm_volume_group_space: "D8SdsNodeConfiguratorLVMVolumeGroupSpace,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: Volume Group {{ $labels.volume_group }} of LVMVolumeGroup {{ $labels.lvg_name }} on node {{ $labels.node }} is at least 85% full outside thin pools
+        description: |
+          The space of the Volume Group `{{ $labels.volume_group }}` of the LVMVolumeGroup `{{ $labels.lvg_name }}` on node `{{ $labels.node }}` that is not taken by thin pools is 85% used or more. Current usage: {{ printf "%.1f" $value }}%.
+
+          A thin pool takes its whole size from the Volume Group when it is created, so the space of the pools is left out here: the free space of a Volume Group that is entirely given to a thin pool is zero by design, and the fullness of the pools themselves is reported by `D8SdsNodeConfiguratorThinPoolSpace*`. This alert measures what is left for thick volumes, and for growing the thin pools. When the thin pools take 90% of the Volume Group or more, or less than 1 GiB is left outside them, this alert stays silent: the remainder is too small to measure reliably, and its exhaustion only shows when a thin pool cannot be extended.
+
+          The volumes already in the group keep working, writes included. What runs out is room for new thick volumes and for extending thin pools: a volume that does not fit in the free space is not created on this LVMVolumeGroup.
+
+          The recommended course of action:
+          1. Check the size and the free space of the Volume Group and the thin pools that take its space: `d8 k get lvg {{ $labels.lvg_name }} -o jsonpath='vgSize={.status.vgSize} vgFree={.status.vgFree}{"\n"}{range .status.thinPools[*]}{.name} actualSize={.actualSize}{"\n"}{end}'`.
+          2. Find the volumes in the group: `d8 k get lvmlogicalvolume -o json | jq -r '.items[] | select(.spec.lvmVolumeGroupName == "{{ $labels.lvg_name }}") | [.metadata.name, .spec.size, (.spec.thin.poolName // "")] | @tsv'`, and delete those that are no longer needed together with their PersistentVolumeClaims.
+          3. Or add space: add block devices to the Volume Group through `spec.blockDeviceSelector` of the LVMVolumeGroup (`d8 k get bd -o wide` shows the `consumable` ones on the node), then `d8 k edit lvg {{ $labels.lvg_name }}`. A thin pool sized in percent grows with the Volume Group by itself.
+          4. Whatever module uses this LVMVolumeGroup may raise its own alerts about the same group. Volume Groups of a ReplicatedStoragePool are also covered by the `D8ReplicatedStoragePoolFreeCapacityLessThan*` alerts of sds-replicated-volume; fixing the space resolves all of them.
+
+    - alert: D8SdsNodeConfiguratorLVMVolumeGroupSpaceCritical
+      expr: |
+        clamp(
+          (1 - max by (node, lvg_name, volume_group) (sds_node_configurator_lvg_vg_free_bytes)
+            / ((max by (node, lvg_name, volume_group) (sds_node_configurator_lvg_vg_size_bytes)
+                - (sum by (node, lvg_name, volume_group) (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes))
+                   or max by (node, lvg_name, volume_group) (sds_node_configurator_lvg_vg_size_bytes) * 0))
+               > clamp_min(max by (node, lvg_name, volume_group) (sds_node_configurator_lvg_vg_size_bytes) * 0.1, 1073741824))
+          ) * 100, 0, 100)
+          >= 95
+      for: 5m
+      keep_firing_for: 5m
+      labels:
+        severity_level: "4"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_lvm_volume_group_space: "D8SdsNodeConfiguratorLVMVolumeGroupSpace,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_lvm_volume_group_space: "D8SdsNodeConfiguratorLVMVolumeGroupSpace,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: Volume Group {{ $labels.volume_group }} of LVMVolumeGroup {{ $labels.lvg_name }} on node {{ $labels.node }} is at least 95% full outside thin pools
+        description: |
+          The space of the Volume Group `{{ $labels.volume_group }}` of the LVMVolumeGroup `{{ $labels.lvg_name }}` on node `{{ $labels.node }}` that is not taken by thin pools is 95% used or more. Current usage: {{ printf "%.1f" $value }}%.
+
+          A thin pool takes its whole size from the Volume Group when it is created, so the space of the pools is left out here: the free space of a Volume Group that is entirely given to a thin pool is zero by design, and the fullness of the pools themselves is reported by `D8SdsNodeConfiguratorThinPoolSpace*`. This alert measures what is left for thick volumes, and for growing the thin pools. When the thin pools take 90% of the Volume Group or more, or less than 1 GiB is left outside them, this alert stays silent: the remainder is too small to measure reliably, and its exhaustion only shows when a thin pool cannot be extended.
+
+          Almost nothing is left for new thick volumes, for growing the existing ones or for extending a thin pool or its metadata. A thin pool that cannot be extended runs into the same wall as a full one.
+
+          The recommended course of action:
+          1. Check the size and the free space of the Volume Group and the thin pools that take its space: `d8 k get lvg {{ $labels.lvg_name }} -o jsonpath='vgSize={.status.vgSize} vgFree={.status.vgFree}{"\n"}{range .status.thinPools[*]}{.name} actualSize={.actualSize}{"\n"}{end}'`.
+          2. Find the volumes in the group: `d8 k get lvmlogicalvolume -o json | jq -r '.items[] | select(.spec.lvmVolumeGroupName == "{{ $labels.lvg_name }}") | [.metadata.name, .spec.size, (.spec.thin.poolName // "")] | @tsv'`, and delete those that are no longer needed together with their PersistentVolumeClaims.
+          3. Or add space: add block devices to the Volume Group through `spec.blockDeviceSelector` of the LVMVolumeGroup (`d8 k get bd -o wide` shows the `consumable` ones on the node), then `d8 k edit lvg {{ $labels.lvg_name }}`. A thin pool sized in percent grows with the Volume Group by itself.
+          4. Whatever module uses this LVMVolumeGroup may raise its own alerts about the same group. Volume Groups of a ReplicatedStoragePool are also covered by the `D8ReplicatedStoragePoolFreeCapacityLessThan*` alerts of sds-replicated-volume; fixing the space resolves all of them.
+
+    - alert: D8SdsNodeConfiguratorThinPoolSpaceLow
+      expr: |
+        max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_used_size_bytes)
+          / (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes) > 0) * 100
+          >= 85
+      for: 5m
+      keep_firing_for: 5m
+      labels:
+        severity_level: "5"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_lvm_volume_group_space: "D8SdsNodeConfiguratorLVMVolumeGroupSpace,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_lvm_volume_group_space: "D8SdsNodeConfiguratorLVMVolumeGroupSpace,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: Thin pool {{ $labels.thin_pool }} of LVMVolumeGroup {{ $labels.lvg_name }} on node {{ $labels.node }} is at least 85% full
+        description: |
+          The data of the thin pool `{{ $labels.thin_pool }}` in the Volume Group `{{ $labels.volume_group }}` of the LVMVolumeGroup `{{ $labels.lvg_name }}` on node `{{ $labels.node }}` is 85% full or more. Current usage: {{ printf "%.1f" $value }}%.
+
+          Thin volumes take space from the pool as data is written to them. When the pool is full, writes to every volume in it stop with I/O errors, the volumes that already exist included.
+
+          The recommended course of action:
+          1. Check the size and the usage of the thin pool and the free space left in its Volume Group: `d8 k get lvg {{ $labels.lvg_name }} -o jsonpath='{range .status.thinPools[?(@.name=="{{ $labels.thin_pool }}")]}actualSize={.actualSize} usedSize={.usedSize} allocatedSize={.allocatedSize}{"\n"}{end}vgFree={.status.vgFree}{"\n"}'`. `usedSize` is what the volumes have actually written, `allocatedSize` is their virtual size and may be larger because of overprovisioning (`allocationLimit`).
+          2. Free space in the pool: delete the PersistentVolumeClaims and VolumeSnapshots that are no longer needed; a snapshot keeps the blocks it shares with its volume. Deleting files inside a volume returns space to the pool only if the filesystem is trimmed (`fstrim`, or the `discard` mount option).
+          3. Or grow the thin pool: raise its `size` in `spec.thinPools` of the LVMVolumeGroup (`d8 k edit lvg {{ $labels.lvg_name }}`). If the Volume Group has no free space (`vgFree`), add block devices to it first through `spec.blockDeviceSelector`. A thin pool sized in percent grows with the Volume Group by itself.
+          4. Thin pools of a ReplicatedStoragePool are also covered by the `D8ReplicatedStoragePoolFreeCapacityLessThan*` alerts of sds-replicated-volume; fixing the space resolves all of them.
+
+    - alert: D8SdsNodeConfiguratorThinPoolSpaceCritical
+      expr: |
+        max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_used_size_bytes)
+          / (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes) > 0) * 100
+          >= 95
+      for: 5m
+      keep_firing_for: 5m
+      labels:
+        severity_level: "3"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_lvm_volume_group_space: "D8SdsNodeConfiguratorLVMVolumeGroupSpace,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_lvm_volume_group_space: "D8SdsNodeConfiguratorLVMVolumeGroupSpace,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: Thin pool {{ $labels.thin_pool }} of LVMVolumeGroup {{ $labels.lvg_name }} on node {{ $labels.node }} is at least 95% full
+        description: |
+          The data of the thin pool `{{ $labels.thin_pool }}` in the Volume Group `{{ $labels.volume_group }}` of the LVMVolumeGroup `{{ $labels.lvg_name }}` on node `{{ $labels.node }}` is 95% full or more. Current usage: {{ printf "%.1f" $value }}%.
+
+          Thin volumes take space from the pool as data is written to them. When the pool is full, writes to every volume in it stop with I/O errors, the volumes that already exist included, and filesystems on them may need a repair afterwards.
+
+          The recommended course of action:
+          1. Check the size and the usage of the thin pool and the free space left in its Volume Group: `d8 k get lvg {{ $labels.lvg_name }} -o jsonpath='{range .status.thinPools[?(@.name=="{{ $labels.thin_pool }}")]}actualSize={.actualSize} usedSize={.usedSize} allocatedSize={.allocatedSize}{"\n"}{end}vgFree={.status.vgFree}{"\n"}'`. `usedSize` is what the volumes have actually written, `allocatedSize` is their virtual size and may be larger because of overprovisioning (`allocationLimit`).
+          2. Free space in the pool: delete the PersistentVolumeClaims and VolumeSnapshots that are no longer needed; a snapshot keeps the blocks it shares with its volume. Deleting files inside a volume returns space to the pool only if the filesystem is trimmed (`fstrim`, or the `discard` mount option).
+          3. Or grow the thin pool: raise its `size` in `spec.thinPools` of the LVMVolumeGroup (`d8 k edit lvg {{ $labels.lvg_name }}`). If the Volume Group has no free space (`vgFree`), add block devices to it first through `spec.blockDeviceSelector`. A thin pool sized in percent grows with the Volume Group by itself.
+          4. Thin pools of a ReplicatedStoragePool are also covered by the `D8ReplicatedStoragePoolFreeCapacityLessThan*` alerts of sds-replicated-volume; fixing the space resolves all of them.
+
+    - alert: D8SdsNodeConfiguratorThinPoolMetadataSpaceLow
+      expr: |
+        (max by (node, volume_group, thin_pool) (sds_node_configurator_lvm_thin_pool_metadata_used_percent)
+          * on (node, volume_group) group_left (lvg_name)
+          (topk by (node, volume_group) (1, max by (node, lvg_name, volume_group) (sds_node_configurator_lvg_vg_size_bytes)) * 0 + 1)
+        or max by (node, volume_group, thin_pool) (sds_node_configurator_lvm_thin_pool_metadata_used_percent)
+          unless on (node, volume_group) max by (node, volume_group) (sds_node_configurator_lvg_vg_size_bytes))
+          >= 85
+      for: 5m
+      keep_firing_for: 5m
+      labels:
+        severity_level: "5"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_lvm_volume_group_space: "D8SdsNodeConfiguratorLVMVolumeGroupSpace,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_lvm_volume_group_space: "D8SdsNodeConfiguratorLVMVolumeGroupSpace,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: Metadata of thin pool {{ $labels.thin_pool }} in Volume Group {{ $labels.volume_group }} on node {{ $labels.node }} is at least 85% full
+        description: |
+          The metadata of the thin pool `{{ $labels.thin_pool }}` in the Volume Group `{{ $labels.volume_group }}`{{ if $labels.lvg_name }} of the LVMVolumeGroup `{{ $labels.lvg_name }}`{{ end }} on node `{{ $labels.node }}` is 85% full or more. Current usage: {{ printf "%.1f" $value }}%.
+
+          A thin pool whose metadata is full stops the same way as one whose data is full, and it can be harder to recover: the pool may need `thin_repair`.
+
+          The recommended course of action, on the node:
+          1. Check the metadata usage: `lvs -o lv_name,lv_size,data_percent,metadata_percent,lv_metadata_size {{ $labels.volume_group }}/{{ $labels.thin_pool }}` (with `--devicesfile ""` on a node with an LVM devices file, see the FAQ).
+          2. The metadata fills with the number of thin volumes, snapshots and written blocks, independently of the data usage. Delete the thin volumes and snapshots that are no longer needed (`d8 k get lvmlogicalvolume`, VolumeSnapshots, together with their PersistentVolumeClaims).
+          3. Or extend the metadata, if the Volume Group has free space (`vgs {{ $labels.volume_group }}`): `lvextend --poolmetadatasize +<size> {{ $labels.volume_group }}/{{ $labels.thin_pool }}`. Do not extend the pool without having checked the free space in the group first. If the Volume Group is full, add block devices to the LVMVolumeGroup through `spec.blockDeviceSelector` first.
+
+    - alert: D8SdsNodeConfiguratorThinPoolMetadataSpaceCritical
+      expr: |
+        (max by (node, volume_group, thin_pool) (sds_node_configurator_lvm_thin_pool_metadata_used_percent)
+          * on (node, volume_group) group_left (lvg_name)
+          (topk by (node, volume_group) (1, max by (node, lvg_name, volume_group) (sds_node_configurator_lvg_vg_size_bytes)) * 0 + 1)
+        or max by (node, volume_group, thin_pool) (sds_node_configurator_lvm_thin_pool_metadata_used_percent)
+          unless on (node, volume_group) max by (node, volume_group) (sds_node_configurator_lvg_vg_size_bytes))
+          >= 95
+      for: 5m
+      keep_firing_for: 5m
+      labels:
+        severity_level: "3"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_lvm_volume_group_space: "D8SdsNodeConfiguratorLVMVolumeGroupSpace,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_lvm_volume_group_space: "D8SdsNodeConfiguratorLVMVolumeGroupSpace,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: Metadata of thin pool {{ $labels.thin_pool }} in Volume Group {{ $labels.volume_group }} on node {{ $labels.node }} is at least 95% full
+        description: |
+          The metadata of the thin pool `{{ $labels.thin_pool }}` in the Volume Group `{{ $labels.volume_group }}`{{ if $labels.lvg_name }} of the LVMVolumeGroup `{{ $labels.lvg_name }}`{{ end }} on node `{{ $labels.node }}` is 95% full or more. Current usage: {{ printf "%.1f" $value }}%.
+
+          A thin pool whose metadata is full stops the same way as one whose data is full, and it can be harder to recover: the pool may need `thin_repair`. Act before the metadata is exhausted.
+
+          The recommended course of action, on the node:
+          1. Check the metadata usage: `lvs -o lv_name,lv_size,data_percent,metadata_percent,lv_metadata_size {{ $labels.volume_group }}/{{ $labels.thin_pool }}` (with `--devicesfile ""` on a node with an LVM devices file, see the FAQ).
+          2. The metadata fills with the number of thin volumes, snapshots and written blocks, independently of the data usage. Delete the thin volumes and snapshots that are no longer needed (`d8 k get lvmlogicalvolume`, VolumeSnapshots, together with their PersistentVolumeClaims).
+          3. Or extend the metadata, if the Volume Group has free space (`vgs {{ $labels.volume_group }}`): `lvextend --poolmetadatasize +<size> {{ $labels.volume_group }}/{{ $labels.thin_pool }}`. Do not extend the pool without having checked the free space in the group first. If the Volume Group is full, add block devices to the LVMVolumeGroup through `spec.blockDeviceSelector` first.
