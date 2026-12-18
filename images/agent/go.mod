@@ -3,14 +3,14 @@ module github.com/deckhouse/sds-node-configurator/images/agent
 go 1.27.5
 
 require (
-	github.com/deckhouse/sds-common-lib v0.30.0
+	github.com/deckhouse/sds-common-lib v0.31.0
 	github.com/deckhouse/sds-node-configurator/api v0.0.0-20250130211935-b68366dfd0f8
 	github.com/deckhouse/sds-node-configurator/lib/go/common v0.0.0-00010101000000-000000000000
 	github.com/deckhouse/deckhouse/pkg/kube-rbac-auth v0.3.0
 	github.com/go-logr/logr v1.4.4
 	github.com/google/go-cmp v0.7.0
 	github.com/gosimple/slug v1.15.0
-	github.com/onsi/ginkgo/v2 v2.36.0
+	github.com/onsi/ginkgo/v2 v2.37.0
 	github.com/onsi/gomega v1.45.0
 	github.com/pilebones/go-udev v0.9.1
 	github.com/prometheus/client_golang v1.25.0
