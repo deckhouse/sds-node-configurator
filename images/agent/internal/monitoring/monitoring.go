@@ -315,6 +315,16 @@ var (
 	// configured retention. The gauge is what shows how many such records a node
 	// holds now: on a node with dynamic LUN mapping a stuck count is the first
 	// sign the deletion is not happening.
+	// udev events of loop devices that are not the agent's, which the scanner
+	// receives and drops without starting a pass (utils.IsForeignLoopEvent). On a
+	// node with containerd's erofs snapshotter that is most of the block events it
+	// gets, and the rate is what shows the filter is what keeps the agent idle.
+	foreignLoopUdevEventsSkippedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "foreign_loop_udev_events_skipped_total",
+		Help:      "Number of udev events about loop devices (or their partitions) not attached by this agent that the scanner received and did not start a discovery pass for.",
+	}, []string{"node"})
+
 	blockDevicesMissing = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespace,
 		Name:      "block_devices_missing",
@@ -364,6 +374,7 @@ func init() {
 	metrics.Registry.MustRegister(unreadableMultipathMaps)
 	metrics.Registry.MustRegister(lvmScansAbandonedTotal)
 	metrics.Registry.MustRegister(lvmScansOutstanding)
+	metrics.Registry.MustRegister(foreignLoopUdevEventsSkippedTotal)
 }
 
 type Metrics struct {
@@ -528,6 +539,12 @@ func (m *Metrics) SetUnreadableMultipathMaps(count int) {
 // deadline instead of killing it.
 func (m *Metrics) LVMScanAbandoned(command string) {
 	lvmScansAbandonedTotal.WithLabelValues(m.node, command).Inc()
+}
+
+// ForeignLoopUdevEventSkipped counts a udev event of a foreign loop device the
+// scanner dropped without a pass.
+func (m *Metrics) ForeignLoopUdevEventSkipped() {
+	foreignLoopUdevEventsSkippedTotal.WithLabelValues(m.node).Inc()
 }
 
 // SetLVMScanOutstanding publishes whether an abandoned scan of the given kind

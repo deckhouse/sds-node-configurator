@@ -43,8 +43,15 @@ package utils
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -60,7 +67,26 @@ import (
 var ownedLoops = struct {
 	mu      sync.RWMutex
 	devices map[string]struct{}
-}{devices: make(map[string]struct{})}
+	// forgotten is when each device last left the set through ForgetOwnedLoop.
+	// Only IsForeignLoopEvent reads it; see recentlyForgottenLoopGrace.
+	forgotten map[string]time.Time
+}{devices: make(map[string]struct{}), forgotten: make(map[string]time.Time)}
+
+// recentlyForgottenLoopGrace is how long a detached loop still counts as the
+// agent's own for the purpose of udev events, never for the LVM filter.
+//
+// DetachLoopDevice forgets the loop as soon as `losetup -d` returns, and the
+// event that detach produces (a `change` from the kernel clearing the device,
+// relayed by udevd) arrives after that, when the loop's sysfs attributes are
+// already gone too. Without the grace the agent's own detach would be classified
+// as a stranger's and would not start a pass; the periodic rescan would still
+// catch it, but up to RescanInterval later. A minute is far longer than udevd
+// takes to relay an event, and the cost of being wrong in this direction is one
+// extra pass if the kernel hands the same minor to someone else meanwhile.
+const recentlyForgottenLoopGrace = time.Minute
+
+// loopEventNow is the clock of the grace above, a variable for tests.
+var loopEventNow = time.Now
 
 // RememberOwnedLoop records a loop device as this agent's, so LVM commands stop
 // filtering it out. Called by SetupLoopDevice for a managed backing file; safe to
@@ -99,9 +125,123 @@ func ForgetOwnedLoop(loopDev string) {
 	if loopDev == "" {
 		return
 	}
+	now := loopEventNow()
 	ownedLoops.mu.Lock()
 	defer ownedLoops.mu.Unlock()
 	delete(ownedLoops.devices, loopDev)
+	for dev, at := range ownedLoops.forgotten {
+		if now.Sub(at) > recentlyForgottenLoopGrace {
+			delete(ownedLoops.forgotten, dev)
+		}
+	}
+	ownedLoops.forgotten[loopDev] = now
+}
+
+// IsOwnedLoop reports whether loopDev (a /dev/loopN path, as losetup prints it)
+// is in the registry right now.
+func IsOwnedLoop(loopDev string) bool {
+	ownedLoops.mu.RLock()
+	defer ownedLoops.mu.RUnlock()
+	_, ok := ownedLoops.devices[loopDev]
+	return ok
+}
+
+func wasRecentlyOwnedLoop(loopDev string) bool {
+	now := loopEventNow()
+	ownedLoops.mu.RLock()
+	defer ownedLoops.mu.RUnlock()
+	at, ok := ownedLoops.forgotten[loopDev]
+	return ok && now.Sub(at) <= recentlyForgottenLoopGrace
+}
+
+// loopDeviceName matches a loop disk (loop12) and a partition of one (loop12p1).
+var loopDeviceName = regexp.MustCompile(`^loop([0-9]+)(p[0-9]+)?$`)
+
+// loopMajor is internal.LoopDeviceMajor as udev reports it. Partitions of a loop
+// are allocated from the extended range (259, blkext) once the loop's own minors
+// run out, so the major cannot identify them; the name does.
+var loopMajor = strconv.Itoa(internal.LoopDeviceMajor)
+
+// IsForeignLoopEvent reports whether a udev event of the block subsystem is about
+// a loop device, or a partition of one, that is not this agent's — the events the
+// scanner does not start a pass for.
+//
+// On a node where containerd mounts image layers through the erofs snapshotter
+// every layer is a loop device: thousands of them, and every container start or
+// stop is a burst of add/change/remove events. None of them can change what a pass
+// produces — internal.LVMGlobalFilter hides foreign loops from lvm and loop devices
+// never become BlockDevices — yet each one used to re-arm the debounce and run a
+// full pass, keeping the agent at the throttle rate and up to a core of CPU.
+//
+// The decision errs towards "not foreign", because that only costs a pass, while
+// the other mistake silently stops the agent noticing its own spec.fileDevices
+// being attached, extended (SetLoopCapacity emits `change`) or detached:
+//
+//   - anything that is not a loop disk or a loop partition is not foreign;
+//   - a loop (for a partition, its parent) in the registry, or forgotten by
+//     DetachLoopDevice within recentlyForgottenLoopGrace, is the agent's;
+//   - otherwise, for every action except `remove`, the backing file in sysfs
+//     decides: a file this agent named (IsManagedFileDevicePath, " (deleted)"
+//     marker stripped like everywhere else) is the agent's. This is what covers
+//     an attach whose event beats SetupLoopDevice's registration, and loops left
+//     by a previous incarnation of the agent before the first RefreshOwnedLoops.
+//     No backing file means an unbound loop: foreign. Any other read error: not
+//     foreign;
+//   - a `remove` has no sysfs left to ask, so the registry alone decides.
+func IsForeignLoopEvent(action string, env map[string]string) bool {
+	disk, ok := loopDiskOfEvent(env)
+	if !ok {
+		return false
+	}
+
+	dev := "/dev/" + disk
+	if IsOwnedLoop(dev) || wasRecentlyOwnedLoop(dev) {
+		return false
+	}
+	if action == "remove" {
+		return true
+	}
+
+	owned, err := loopBackedByManagedFile(disk)
+	if err != nil {
+		return false
+	}
+	return !owned
+}
+
+// loopDiskOfEvent returns the loop disk ("loop12") an event is about, the parent
+// one for a partition, and false for an event about anything else.
+func loopDiskOfEvent(env map[string]string) (string, bool) {
+	name := strings.TrimPrefix(env["DEVNAME"], "/dev/")
+	if name == "" {
+		name = path.Base(env["DEVPATH"])
+	}
+
+	m := loopDeviceName.FindStringSubmatch(name)
+	if m == nil {
+		return "", false
+	}
+	isPartition := m[2] != ""
+	if !isPartition {
+		if major, set := env["MAJOR"]; set && major != loopMajor {
+			return "", false
+		}
+	}
+	return "loop" + m[1], true
+}
+
+// loopBackedByManagedFile reads /sys/block/<disk>/loop/backing_file, which exists
+// only while the loop is bound to a file.
+func loopBackedByManagedFile(disk string) (bool, error) {
+	data, err := os.ReadFile(filepath.Join(sysBlockPath, disk, "loop", "backing_file"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	backing := parseBackingFile(string(data))
+	return IsManagedFileDevicePath(backing.Path, ""), nil
 }
 
 // OwnedLoops returns the registry's contents, sorted so that the filter string

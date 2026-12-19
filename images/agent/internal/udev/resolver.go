@@ -79,6 +79,16 @@ func (r *Resolver) KernelName(devName string) string {
 }
 
 func (r *Resolver) ParentDevice(devName string) string {
+	return r.ParentDeviceAvoiding(devName, nil)
+}
+
+// ParentDeviceAvoiding is ParentDevice for a dm or md device whose slaves include
+// ones the caller is about to leave out of the list: it names the first slave that
+// avoid does not reject, and falls back to the first slave only when it rejects
+// them all. Without it a device with a leg on a foreign loop and a leg on a real
+// disk would name the loop (slaves are read in sorted order) and be dropped with
+// it, while lsblk lists the same device under the disk.
+func (r *Resolver) ParentDeviceAvoiding(devName string, avoid func(slave string) bool) string {
 	devName = r.sysfsProvider.SysfsDevName(devName)
 	if r.sysfsProvider.IsPartition(devName) {
 		if parent := r.sysfsProvider.ParentFromSysfs(devName); parent != "" {
@@ -88,6 +98,13 @@ func (r *Resolver) ParentDevice(devName string) string {
 	if strings.HasPrefix(devName, "dm-") || strings.HasPrefix(devName, "md") {
 		slaves, err := r.sysfsProvider.ReadSysfsSlaves(devName)
 		if err == nil && len(slaves) > 0 {
+			if avoid != nil {
+				for _, slave := range slaves {
+					if !avoid(slave) {
+						return "/dev/" + slave
+					}
+				}
+			}
 			return "/dev/" + slaves[0]
 		}
 	}

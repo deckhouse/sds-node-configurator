@@ -19,6 +19,7 @@ package scanner
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,25 +32,33 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/config"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/controller"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/throttler"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/udev"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
 type listenRun struct {
-	events chan netlink.UEvent
-	quit   chan struct{}
-	done   chan error
-	fills  atomic.Int32
-	passes atomic.Int32
+	events  chan netlink.UEvent
+	quit    chan struct{}
+	done    chan error
+	fills   atomic.Int32
+	passes  atomic.Int32
+	skipped atomic.Int32
 }
 
 func startListen(t *testing.T, rescan time.Duration, fill func(n int32) error) *listenRun {
+	t.Helper()
+	return startListenWith(t, &scanner{}, config.Config{RescanInterval: rescan}, fill)
+}
+
+func startListenWith(t *testing.T, s *scanner, cfg config.Config, fill func(n int32) error) *listenRun {
 	t.Helper()
 	r := &listenRun{
 		events: make(chan netlink.UEvent),
 		quit:   make(chan struct{}),
 		done:   make(chan error, 1),
 	}
-	s := &scanner{debounce: 10 * time.Millisecond}
-	cfg := config.Config{RescanInterval: rescan}
+	s.debounce = 10 * time.Millisecond
+	s.onForeignLoopEvent = func() { r.skipped.Add(1) }
 	go func() {
 		r.done <- s.listen(
 			context.Background(),
@@ -119,5 +128,105 @@ func TestListen_AnEventDrivenPassPostponesTheRescan(t *testing.T) {
 	assert.Equal(t, int32(3), r.passes.Load(), "the rescan is due 300ms after the last pass, not after the start")
 
 	require.Eventually(t, func() bool { return r.passes.Load() == 4 }, time.Second, time.Millisecond)
+	r.stop(t)
+}
+
+// Minors far above anything a test machine has, so /sys/block of the machine
+// running the test has no say: such a loop has no backing file and is foreign.
+const foreignLoopBase = 900000
+
+func foreignLoopBurst(n int) []netlink.UEvent {
+	events := make([]netlink.UEvent, 0, 3*n)
+	for i := range n {
+		minor := strconv.Itoa(foreignLoopBase + i)
+		disk := map[string]string{
+			"SUBSYSTEM": "block", "DEVTYPE": "disk", "MAJOR": "7", "MINOR": minor,
+			"DEVNAME": "/dev/loop" + minor,
+		}
+		part := map[string]string{
+			"SUBSYSTEM": "block", "DEVTYPE": "partition", "MAJOR": "259", "MINOR": minor,
+			"DEVNAME": "/dev/loop" + minor + "p1",
+		}
+		events = append(events,
+			netlink.UEvent{Action: netlink.ADD, Env: disk},
+			netlink.UEvent{Action: netlink.CHANGE, Env: part},
+			netlink.UEvent{Action: netlink.REMOVE, Env: disk},
+		)
+	}
+	return events
+}
+
+// The incident: containerd's erofs snapshotter keeps a loop device per image
+// layer, and every container start or stop is a burst of their events. None of
+// them may start a pass — neither through the throttler nor by re-arming the
+// debounce timer, which would run one a second after the burst.
+func TestListen_ForeignLoopEventsStartNoPass(t *testing.T) {
+	r := startListen(t, time.Hour, func(int32) error { return nil })
+	require.Eventually(t, func() bool { return r.passes.Load() == 1 }, time.Second, time.Millisecond,
+		"the pass the scanner starts with")
+
+	burst := foreignLoopBurst(100)
+	for _, ev := range burst {
+		r.events <- ev
+	}
+	time.Sleep(20 * 10 * time.Millisecond)
+
+	assert.Equal(t, int32(1), r.fills.Load())
+	assert.Equal(t, int32(1), r.passes.Load())
+	assert.Equal(t, int32(len(burst)), r.skipped.Load())
+	r.stop(t)
+}
+
+// What the agent has to keep noticing: its own file devices being attached,
+// extended (SetLoopCapacity emits change) and detached, and any other disk.
+func TestListen_OwnLoopAndOtherDeviceEventsStillStartAPass(t *testing.T) {
+	const ownLoop = "/dev/loop" + "899999"
+	utils.RememberOwnedLoop(ownLoop)
+	t.Cleanup(func() { utils.ForgetOwnedLoop(ownLoop) })
+
+	for name, ev := range map[string]netlink.UEvent{
+		"own loop":           {Action: netlink.CHANGE, Env: map[string]string{"MAJOR": "7", "MINOR": "899999", "DEVNAME": ownLoop}},
+		"own loop partition": {Action: netlink.ADD, Env: map[string]string{"MAJOR": "259", "MINOR": "1", "DEVNAME": ownLoop + "p1"}},
+		"sda":                {Action: netlink.CHANGE, Env: map[string]string{"MAJOR": "8", "MINOR": "0", "DEVNAME": "/dev/sda"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := startListen(t, time.Hour, func(int32) error { return nil })
+			require.Eventually(t, func() bool { return r.passes.Load() == 1 }, time.Second, time.Millisecond)
+
+			// Foreign noise around it must not swallow it either.
+			for _, fe := range foreignLoopBurst(5) {
+				r.events <- fe
+			}
+			r.events <- ev
+
+			require.Eventually(t, func() bool { return r.passes.Load() == 3 }, time.Second, time.Millisecond,
+				"one pass from the throttler, one when the debounce runs out")
+			assert.Equal(t, int32(15), r.skipped.Load())
+			r.stop(t)
+		})
+	}
+}
+
+// With netlink discovery the device map has to keep mirroring the node, foreign
+// loops included: the events skip the pass, not the bookkeeping.
+func TestListen_ForeignLoopEventsStillUpdateTheDeviceMap(t *testing.T) {
+	s := &scanner{deviceMap: udev.NewDeviceMap(t.TempDir())}
+	cfg := config.Config{RescanInterval: time.Hour}
+	cfg.Features.NetlinkBlockDeviceDiscovery = true
+	r := startListenWith(t, s, cfg, func(int32) error { return nil })
+	require.Eventually(t, func() bool { return r.passes.Load() == 1 }, time.Second, time.Millisecond)
+
+	minor := strconv.Itoa(foreignLoopBase)
+	disk := map[string]string{"MAJOR": "7", "MINOR": minor, "DEVTYPE": "disk", "DEVNAME": "/dev/loop" + minor}
+
+	r.events <- netlink.UEvent{Action: netlink.ADD, Env: disk}
+	require.Eventually(t, func() bool { return s.deviceMap.Len() == 1 }, time.Second, time.Millisecond)
+
+	r.events <- netlink.UEvent{Action: netlink.REMOVE, Env: disk}
+	require.Eventually(t, func() bool { return s.deviceMap.Len() == 0 }, time.Second, time.Millisecond)
+
+	time.Sleep(10 * 10 * time.Millisecond)
+	assert.Equal(t, int32(1), r.passes.Load())
+	assert.Equal(t, int32(2), r.skipped.Load())
 	r.stop(t)
 }

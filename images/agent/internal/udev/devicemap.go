@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
 var ErrUnknownAction = errors.New("unknown action")
@@ -127,15 +128,89 @@ func (dm *DeviceMap) FillFromCrawler(ctx context.Context, devices []crawler.Devi
 	return errors.Join(errs...)
 }
 
+// Snapshot builds the device list from the map, leaving out loop devices the
+// agent does not own (utils.OwnedLoops) and everything stacked on them — the same
+// list commands.GetBlockDevices produces with lsblk. See
+// utils/blockdevices_loops.go for why.
+//
+// The map itself keeps every device: it mirrors the kernel's event stream, and
+// which loop is the agent's own changes from one pass to the next, so the
+// decision is taken here, on output.
 func (dm *DeviceMap) Snapshot(mounts map[string]string) ([]internal.Device, []error) {
+	return dm.snapshot(mounts, utils.OwnedLoops())
+}
+
+// onlyOnForeignLoops returns the predicate snapshot steers dm and md parents with:
+// true for a device that stands on foreign loops alone — a foreign loop or its
+// partition itself, or a holder (at any depth) whose every slave does. Such a
+// parent is dropped together with the loops below it, so a holder that also has a
+// leg on a real disk has to name that leg instead: dm-1 on [dm-0, sdb] with dm-0
+// on loop100 must name sdb. Answers are memoised per snapshot, and a slave cycle,
+// which sysfs should never present, ends the walk as "not only on foreign loops" —
+// the direction that keeps a device rather than losing it.
+func (dm *DeviceMap) onlyOnForeignLoops(owned map[string]struct{}) func(name string) bool {
+	known := make(map[string]bool)
+	var walk func(name string, visiting map[string]struct{}) bool
+	walk = func(name string, visiting map[string]struct{}) bool {
+		name = dm.sysFsDataProvider.SysfsDevName(name)
+		if answer, ok := known[name]; ok {
+			return answer
+		}
+		if utils.IsForeignLoopName(name, owned) {
+			known[name] = true
+			return true
+		}
+		if _, cycle := visiting[name]; cycle {
+			return false
+		}
+		visiting[name] = struct{}{}
+		defer delete(visiting, name)
+
+		if dm.sysFsDataProvider.IsPartition(name) {
+			parent := dm.sysFsDataProvider.ParentFromSysfs(name)
+			if parent == "" {
+				known[name] = false
+				return false
+			}
+			answer := walk(parent, visiting)
+			known[name] = answer
+			return answer
+		}
+		slaves, err := dm.sysFsDataProvider.ReadSysfsSlaves(name)
+		if err != nil || len(slaves) == 0 {
+			known[name] = false
+			return false
+		}
+		for _, slave := range slaves {
+			if !walk(slave, visiting) {
+				known[name] = false
+				return false
+			}
+		}
+		known[name] = true
+		return true
+	}
+	return func(name string) bool { return walk(name, make(map[string]struct{})) }
+}
+
+func (dm *DeviceMap) snapshot(mounts map[string]string, ownedLoops []string) ([]internal.Device, []error) {
 	all := dm.All()
 	var errs []error
 	result := make([]internal.Device, 0, len(all))
+	owned := utils.OwnedLoopSet(ownedLoops)
+	isForeignLoop := dm.onlyOnForeignLoops(owned)
 
 	for devID, props := range all {
 		sysName := dm.sysFsDataProvider.SysfsDevName(props.DevName)
 		if sysName == "" {
 			errs = append(errs, fmt.Errorf("skipping device %s: no DEVNAME", devID))
+			continue
+		}
+
+		// A foreign loop and its partitions are known by name alone, so they leave
+		// before the three sysfs reads below — on a node with thousands of image
+		// layer loops those reads are most of what this function would do.
+		if utils.IsForeignLoopName(sysName, owned) {
 			continue
 		}
 
@@ -172,7 +247,7 @@ func (dm *DeviceMap) Snapshot(mounts map[string]string) ([]internal.Device, []er
 			Type:       dm.resolver.DeviceType(props, props.DevName),
 			Wwn:        props.WWN,
 			KName:      dm.resolver.KernelName(sysName),
-			PkName:     dm.resolver.ParentDevice(sysName),
+			PkName:     dm.resolver.ParentDeviceAvoiding(sysName, isForeignLoop),
 			FSType:     props.FSType,
 			Rota:       rota,
 
@@ -181,5 +256,7 @@ func (dm *DeviceMap) Snapshot(mounts map[string]string) ([]internal.Device, []er
 		result = append(result, dev)
 	}
 
-	return result, errs
+	// A device-mapper target on a foreign loop is only recognisable through its
+	// parent, which the loop above already left out of the list.
+	return utils.DropForeignLoopDevices(result, ownedLoops), errs
 }

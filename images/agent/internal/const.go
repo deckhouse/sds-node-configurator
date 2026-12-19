@@ -375,6 +375,18 @@ var (
 	ForeignDeviceBasePrefixes = []string{"rbd", "drbd", "nbd"}
 )
 
+// Block device majors the device listing excludes by number (lsblk -e).
+const (
+	// LoopDeviceMajor is the major of every /dev/loopN. Partitions of a loop
+	// device carry it only with loop.max_part set, and the extended major 259
+	// otherwise, which is why their exclusion relies on lsblk not walking an
+	// excluded device's children rather than on the number.
+	LoopDeviceMajor = 7
+	// RAMDiskMajor is the major of /dev/ramN, which lsblk hides only as long as
+	// no exclusion list of its own is given.
+	RAMDiskMajor = 1
+)
+
 const (
 	CreateReconcile ReconcileType = "Create"
 	UpdateReconcile ReconcileType = "Update"

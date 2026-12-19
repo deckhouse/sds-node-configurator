@@ -55,6 +55,7 @@ var wantSurface = []string{
 	"sds_node_configurator_file_devices_directory_allocated_bytes           GAUGE   directory,node",
 	"sds_node_configurator_file_devices_directory_free_bytes                GAUGE   directory,node",
 	"sds_node_configurator_file_devices_directory_total_bytes               GAUGE   directory,node",
+	"sds_node_configurator_foreign_loop_udev_events_skipped_total           COUNTER node",
 	"sds_node_configurator_lvg_thin_pool_actual_size_bytes                  GAUGE   lvg_name,node,thin_pool,volume_group",
 	"sds_node_configurator_lvg_thin_pool_allocated_size_bytes               GAUGE   lvg_name,node,thin_pool,volume_group",
 	"sds_node_configurator_lvg_thin_pool_allocation_limit_bytes             GAUGE   lvg_name,node,thin_pool,volume_group",
@@ -119,6 +120,7 @@ func touchEverySeries(m *Metrics) {
 	m.SetUnreadableMultipathMaps(1)
 	m.LVMScanAbandoned("lvs")
 	m.SetLVMScanOutstanding("lvs", true)
+	m.ForeignLoopUdevEventSkipped()
 
 	// The four file-device gauges have no per-series accessor; they are written
 	// only through this method.

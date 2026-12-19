@@ -19,6 +19,7 @@ package udev
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -214,4 +215,18 @@ func TestResolver_ParentDevice_DM_NoSlaves(t *testing.T) {
 	f := newFakeSysfs(t)
 	r := NewResolver(f.provider)
 	assert.Equal(t, "", r.ParentDevice("dm-0"))
+}
+
+func TestResolver_ParentDeviceAvoiding_SkipsRejectedSlaves(t *testing.T) {
+	f := newFakeSysfs(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(f.blockPath, "dm-1", "slaves", "loop9"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(f.blockPath, "dm-1", "slaves", "sdc"), 0o755))
+	r := NewResolver(f.provider)
+
+	isLoop := func(slave string) bool { return strings.HasPrefix(slave, "loop") }
+	rejectAll := func(string) bool { return true }
+
+	assert.Equal(t, "/dev/loop9", r.ParentDevice("dm-1"), "unchanged: the first slave in sorted order")
+	assert.Equal(t, "/dev/sdc", r.ParentDeviceAvoiding("dm-1", isLoop))
+	assert.Equal(t, "/dev/loop9", r.ParentDeviceAvoiding("dm-1", rejectAll), "falls back to the first slave")
 }

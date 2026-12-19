@@ -99,26 +99,17 @@ func NewCommands() Commands {
 	return &commands{}
 }
 
+// GetBlockDevices lists the node's block devices for the cache: everything but
+// loop devices, plus the agent's own loop devices with what is stacked on them.
+// See blockdevices_loops.go for why the listing is split.
+//
+// The owned set is read from the package registry rather than passed in, like
+// the LVM filter in lvmStaticExtendedArgs: the registry is maintained inside this
+// implementation (SetupLoopDevice, DetachLoopDevice) and refreshed by the scanner
+// right before it calls this, and a parameter would only give every caller and
+// the generated mock one more thing to get wrong.
 func (c *commands) GetBlockDevices(ctx context.Context) ([]internal.Device, string, bytes.Buffer, error) {
-	var outs bytes.Buffer
-	args := []string{"-J", "-lpfb", "-no", "name,MAJ:MIN,MOUNTPOINT,PARTUUID,PARTLABEL,HOTPLUG,MODEL,SERIAL,SIZE,FSTYPE,TYPE,WWN,KNAME,PKNAME,ROTA,PTTYPE"}
-	cmd := exec.CommandContext(ctx, internal.LSBLKCmd, args...)
-	cmd.Stdout = &outs
-
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
-	if err != nil {
-		return nil, cmd.String(), stderr, fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, stderr.String())
-	}
-
-	devices, err := c.UnmarshalDevices(outs.Bytes())
-	if err != nil {
-		return nil, cmd.String(), stderr, fmt.Errorf("unable to unmarshal devices, err: %w", err)
-	}
-
-	return devices, cmd.String(), stderr, nil
+	return listBlockDevices(ctx, runLsblk, c.UnmarshalDevices, OwnedLoops())
 }
 
 // GetAllVGs lists the node's Volume Groups.

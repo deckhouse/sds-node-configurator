@@ -66,6 +66,9 @@ type scanner struct {
 	// from: utils.ProcHostMountInfo, a fake one in tests.
 	hostMountInfo string
 	owners        utils.VGOwnershipSource
+	// onForeignLoopEvent is called for every udev event dropped as a foreign
+	// loop's; Run points it at the metric. Nil in tests that do not count.
+	onForeignLoopEvent func()
 }
 
 func NewScanner(commands utils.Commands, owners utils.VGOwnershipSource) Scanner {
@@ -83,6 +86,10 @@ func (s *scanner) Run(
 	log = log.Named("scanner")
 
 	log.Info("starts the work")
+
+	if metrics != nil {
+		s.onForeignLoopEvent = metrics.ForeignLoopUdevEventSkipped
+	}
 
 	t := throttler.New(cfg.ThrottleInterval)
 
@@ -179,21 +186,44 @@ func (s *scanner) listen(
 	for {
 		select {
 		case device, open := <-eventChan:
-			timer.Reset(duration)
-			log.Debug(fmt.Sprintf("event triggered for device: %s", device.Env["DEVNAME"]))
-			log.Trace(fmt.Sprintf("device from the event: %s", device.String()))
 			if !open {
 				err := errors.New("EventChan has been closed when monitor udev event")
 				log.Error("unable to read from the event channel", logger.Err(err))
 				return err
 			}
 
+			// A loop device the agent did not attach — on a node with containerd's
+			// erofs snapshotter, one per image layer, thousands of them churning
+			// with every container start — cannot change what a pass produces, so
+			// its event neither re-arms the debounce nor starts one. See
+			// utils.IsForeignLoopEvent for what counts as the agent's own.
+			foreignLoop := utils.IsForeignLoopEvent(device.Action.String(), device.Env)
+
 			if cfg.Features.NetlinkBlockDeviceDiscovery {
+				// Every event, foreign loops included: the map mirrors the crawl,
+				// and which of its devices matter is decided where it is read.
 				if err := s.deviceMap.HandleEvent(device.Action, device.Env); err != nil {
 					log.Error(fmt.Sprintf("handle event error: %s", device.String()), logger.Err(err))
 				}
-				log.Info(fmt.Sprintf("udev event action=%s devname=%s", device.Action.String(), device.Env["DEVNAME"]))
+				msg := fmt.Sprintf("udev event action=%s devname=%s", device.Action.String(), device.Env["DEVNAME"])
+				if foreignLoop {
+					log.Debug(msg)
+				} else {
+					log.Info(msg)
+				}
 			}
+
+			if foreignLoop {
+				log.Trace(fmt.Sprintf("skipping the event of a loop device this agent does not own: %s", device.String()))
+				if s.onForeignLoopEvent != nil {
+					s.onForeignLoopEvent()
+				}
+				continue
+			}
+
+			timer.Reset(duration)
+			log.Debug(fmt.Sprintf("event triggered for device: %s", device.Env["DEVNAME"]))
+			log.Trace(fmt.Sprintf("device from the event: %s", device.String()))
 
 			t.Do(func() {
 				log := log
