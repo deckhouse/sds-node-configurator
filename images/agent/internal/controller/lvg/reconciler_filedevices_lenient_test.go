@@ -290,3 +290,56 @@ func TestSplitUnappliedFileDevices(t *testing.T) {
 		assert.NoError(t, fatal)
 	})
 }
+
+// fileDevicesDirectory may move — to a new data disk, say — while entries made
+// under the old one keep their (immutable) directory. An entry whose backing file
+// is already on this node is not refused for that: nothing new is created for
+// it, and refusing it would take a working Physical Volume out of the
+// reconcile. A new entry outside the base directory is still refused, and so is
+// one whose file is on another node or at another path.
+func TestValidateFileDevices_KeepsEntriesProvisionedUnderAnEarlierBase(t *testing.T) {
+	const oldDir, newBase = "/mnt/old-disk", "/mnt/new-disk"
+	path := utils.BuildFileDevicePath(oldDir, "vg-a", "d1")
+
+	lvg := func(statusNode, statusPath string) *v1alpha1.LVMVolumeGroup {
+		l := &v1alpha1.LVMVolumeGroup{
+			ObjectMeta: v1.ObjectMeta{Name: "vg-a"},
+			Spec: v1alpha1.LVMVolumeGroupSpec{FileDevices: []v1alpha1.LVMVolumeGroupFileDeviceSpec{
+				{Name: "d1", Directory: oldDir, Size: resource.MustParse("4Gi")},
+			}},
+		}
+		if statusNode != "" {
+			l.Status.Nodes = []v1alpha1.LVMVolumeGroupNode{{
+				Name:        statusNode,
+				FileDevices: []v1alpha1.LVMVolumeGroupFileDevice{{Name: "d1", FilePath: statusPath}},
+			}}
+		}
+		return l
+	}
+
+	for _, tc := range []struct {
+		name    string
+		lvg     *v1alpha1.LVMVolumeGroup
+		invalid bool
+	}{
+		{"not on the node yet: refused", lvg("", ""), true},
+		{"backing file on this node: kept", lvg("test_node", path), false},
+		{"backing file on another node: refused", lvg("other_node", path), true},
+		{"backing file at another path: refused", lvg("test_node", utils.BuildFileDevicePath("/mnt/elsewhere", "vg-a", "d1")), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := setupReconciler()
+			r.cfg.FileDevicesDirectory = newBase
+			var reason strings.Builder
+
+			invalid := r.validateFileDevices(context.Background(), tc.lvg, &reason, nil)
+			if tc.invalid {
+				assert.Contains(t, invalid, "d1")
+				assert.Contains(t, reason.String(), `must be "/mnt/new-disk" or a subdirectory of it`)
+			} else {
+				assert.Empty(t, invalid)
+				assert.Empty(t, reason.String())
+			}
+		})
+	}
+}

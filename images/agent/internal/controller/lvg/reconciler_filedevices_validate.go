@@ -66,6 +66,20 @@ func (r *Reconciler) validateFileDevices(
 		return invalid
 	}
 
+	// The backing files this node already has for lvg, as the discoverer
+	// recorded them (it records only files matching the managed pattern).
+	provisioned := make(map[string]struct{})
+	for _, n := range lvg.Status.Nodes {
+		if n.Name != r.cfg.NodeName {
+			continue
+		}
+		for _, fd := range n.FileDevices {
+			if fd.FilePath != "" {
+				provisioned[fd.FilePath] = struct{}{}
+			}
+		}
+	}
+
 	seen := make(map[string]int, len(lvg.Spec.FileDevices))
 	for i, fd := range lvg.Spec.FileDevices {
 		entryReason := strings.Builder{}
@@ -90,7 +104,8 @@ func (r *Reconciler) validateFileDevices(
 
 		default:
 			seen[key] = i
-			r.validateFileDevice(ctx, fd, i, &entryReason)
+			_, onNode := provisioned[key]
+			r.validateFileDevice(ctx, fd, i, onNode, &entryReason)
 		}
 
 		if entryReason.Len() > 0 {
@@ -107,10 +122,13 @@ func (r *Reconciler) validateFileDevices(
 	return invalid
 }
 
+// provisioned is set when the entry's backing file is already on this node
+// (status.nodes[].fileDevices records it at the path the entry names).
 func (r *Reconciler) validateFileDevice(
 	_ context.Context,
 	fd v1alpha1.LVMVolumeGroupFileDeviceSpec,
 	index int,
+	provisioned bool,
 	reason *strings.Builder,
 ) {
 	if fd.Directory == "" {
@@ -145,7 +163,16 @@ func (r *Reconciler) validateFileDevice(
 	// targeted, and one oversized file there fills the node's filesystem and
 	// trips kubelet DiskPressure eviction. An empty base disables the check
 	// (unit tests that do not exercise the allowlist).
-	if !isFileDeviceDirectoryAllowed(cleaned, r.cfg.FileDevicesDirectory) {
+	//
+	// An entry whose backing file is already on the node is exempt. Its directory
+	// was allowed when the file was created; the base directory may have changed
+	// since — fileDevicesDirectory pointed at a new disk — and the entry keeps
+	// the directory it has (it is immutable). Refusing it then would take a
+	// working Physical Volume out of the reconcile: no growth, the condition
+	// stuck on ValidationFailed. The confinement is about where a new backing
+	// file may be created; such an entry gets none, and when its size is raised
+	// it grows where its file already is.
+	if !provisioned && !isFileDeviceDirectoryAllowed(cleaned, r.cfg.FileDevicesDirectory) {
 		// The message names the configured base only: the legacy subtree is
 		// accepted so that existing entries keep working, and it is not a path
 		// to send anyone to — on an immutable node /opt is not even writable.
