@@ -230,8 +230,10 @@ spec:
   actualVGNameOnTheNode: "vg-file"
   fileDevices:
     - name: data-0
-      size: 50Gi
+      sizeLimit: 50Gi
 ```
+
+`sizeLimit` may also be a share of the filesystem that holds the directory: `sizeLimit: 40%` is converted to bytes on each node, so one LVMVolumeGroupSet template fits nodes with disks of different sizes, and the file device grows when the filesystem is enlarged. The older field `size` (an absolute size) still works and is deprecated; an entry has one of the two, and can move from `size` to a `sizeLimit` that is not smaller.
 
 Combining block devices and file-backed devices in a single Volume Group:
 
@@ -254,7 +256,7 @@ spec:
   fileDevices:
     - name: data-0
       directory: /var/lib/deckhouse/sds/file-devices
-      size: 100Gi
+      sizeLimit: 100Gi
 ```
 
 {{< alert level="warning" >}}
@@ -269,12 +271,12 @@ The straightforward way is to raise the size of an existing entry:
   fileDevices:
     - name: data-0
       directory: /var/lib/deckhouse/sds/file-devices
-      size: 100Gi         # was 50Gi
+      sizeLimit: 100Gi         # was 50Gi
 ```
 
 The agent grows the backing file, tells the loop device to re-read it and resizes the Physical Volume. All three steps run online: nothing is unmounted, no logical volume is deactivated, and volumes in use keep working throughout. A thin pool sized as a percentage of the Volume Group follows automatically.
 
-`size` can only be increased. Lowering it is rejected at admission: returning capacity means shrinking the Volume Group (`pvmove` + `vgreduce`), which can be impossible when the remaining Physical Volumes have no room and is destructive when it is not. For block devices the module only removes a Physical Volume that is already empty, see [Extracting a BlockDevice resource from LVMVolumeGroup](#extracting-a-blockdevice-resource-from-lvmvolumegroup).
+`sizeLimit` can only be increased (an absolute value only to a larger absolute value, a share only to a larger share). Lowering it is rejected at admission: returning capacity means shrinking the Volume Group (`pvmove` + `vgreduce`), which can be impossible when the remaining Physical Volumes have no room and is destructive when it is not. For block devices the module only removes a Physical Volume that is already empty, see [Extracting a BlockDevice resource from LVMVolumeGroup](#extracting-a-blockdevice-resource-from-lvmvolumegroup).
 
 When the extra capacity has to come from a different filesystem, add a new entry instead:
 
@@ -282,10 +284,10 @@ When the extra capacity has to come from a different filesystem, add a new entry
   fileDevices:
     - name: data-0        # unchanged
       directory: /var/lib/deckhouse/sds/file-devices
-      size: 50Gi
+      sizeLimit: 50Gi
     - name: data-1        # new file, new loop device, new PV
       directory: /mnt/second-disk/sds-file-devices
-      size: 50Gi
+      sizeLimit: 50Gi
 ```
 
 Entries are distinguished by name, so several entries of the same size may share a directory.

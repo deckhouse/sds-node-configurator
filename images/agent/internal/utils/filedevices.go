@@ -17,11 +17,15 @@ limitations under the License.
 package utils
 
 import (
+	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation"
 
+	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
 )
 
@@ -176,4 +180,46 @@ func IsManagedFileDevicePath(path, lvgName string) bool {
 		return parsedLVG != ""
 	}
 	return parsedLVG == lvgName
+}
+
+// FileDeviceSizeBytes returns the size in bytes a spec.fileDevices entry asks
+// for: `size` (deprecated), an absolute `sizeLimit`, or a `sizeLimit` share of
+// the total size of the filesystem holding the entry's directory, rounded down
+// to whole mebibytes. filesystemTotal answers that total; it is only called for
+// a share.
+//
+// The share is taken of the total, not of the free space, so the figure does not
+// move as the filesystem fills — and so that the reserve check, which runs
+// against the free space, stays the one place that decides whether it fits.
+func FileDeviceSizeBytes(fd v1alpha1.LVMVolumeGroupFileDeviceSpec, filesystemTotal func(directory string) (int64, error)) (int64, error) {
+	if fd.SizeLimit == "" {
+		return fd.Size.Value(), nil
+	}
+	if pct, ok := strings.CutSuffix(fd.SizeLimit, "%"); ok {
+		share, err := strconv.ParseInt(pct, 10, 64)
+		if err != nil || share < 1 || share > 100 {
+			return 0, fmt.Errorf("sizeLimit %q is not a share between 1%% and 100%%", fd.SizeLimit)
+		}
+		if fd.Directory == "" {
+			return 0, fmt.Errorf("sizeLimit %q needs the directory to find the filesystem it is a share of", fd.SizeLimit)
+		}
+		total, err := filesystemTotal(fd.Directory)
+		if err != nil {
+			return 0, fmt.Errorf("sizeLimit %q: %w", fd.SizeLimit, err)
+		}
+		if total <= 0 {
+			return 0, fmt.Errorf("sizeLimit %q: the size of the filesystem holding %s is unknown", fd.SizeLimit, fd.Directory)
+		}
+		const mib = int64(1) << 20
+		// total*share/100 without overflowing for any total: the remainder of
+		// the division is put back, so the result is exact before rounding to
+		// mebibytes (25% of 4Gi is 1Gi, not 1023Mi).
+		bytes := total/100*share + total%100*share/100
+		return bytes / mib * mib, nil
+	}
+	q, err := resource.ParseQuantity(fd.SizeLimit)
+	if err != nil {
+		return 0, fmt.Errorf("sizeLimit %q: %w", fd.SizeLimit, err)
+	}
+	return q.Value(), nil
 }

@@ -68,7 +68,14 @@ func (r *Reconciler) validateFileDevices(
 
 	// The backing files this node already has for lvg, as the discoverer
 	// recorded them (it records only files matching the managed pattern).
+	// provisioned is keyed by the exact path: it decides the exemption from the
+	// base-directory check, which must not stretch to a path the file is not at.
+	// pvSizes is keyed by the backing file's basename — unique per LVMVolumeGroup
+	// and entry — because the status records the path canonicalized by losetup,
+	// which differs from the spec's when the directory goes through a symlink,
+	// and the shrink check must not miss such an entry.
 	provisioned := make(map[string]struct{})
+	pvSizes := make(map[string]int64)
 	for _, n := range lvg.Status.Nodes {
 		if n.Name != r.cfg.NodeName {
 			continue
@@ -76,6 +83,7 @@ func (r *Reconciler) validateFileDevices(
 		for _, fd := range n.FileDevices {
 			if fd.FilePath != "" {
 				provisioned[fd.FilePath] = struct{}{}
+				pvSizes[filepath.Base(fd.FilePath)] = fd.Size.Value()
 			}
 		}
 	}
@@ -105,7 +113,21 @@ func (r *Reconciler) validateFileDevices(
 		default:
 			seen[key] = i
 			_, onNode := provisioned[key]
-			r.validateFileDevice(ctx, fd, i, onNode, &entryReason)
+			pvSize, hasPV := pvSizes[filepath.Base(key)]
+			sizeBytes, err := r.fileDeviceSize(ctx, fd)
+			switch {
+			case err != nil:
+				fmt.Fprintf(&entryReason, "fileDevices[%d]: %v. ", i, err)
+			case hasPV && fd.SizeLimit != "" && sizeBytes < pvSize:
+				// The Physical Volume is a little smaller than its file, so a
+				// size below it is certainly below the file: sizeLimit moved
+				// from an absolute value to a share that comes to less. Admission
+				// cannot catch that — the share is only known here.
+				fmt.Fprintf(&entryReason, "fileDevices[%d].sizeLimit %s comes to %d bytes on this node, less than the file device already is (%d bytes); file devices do not shrink. ",
+					i, fd.SizeLimit, sizeBytes, pvSize)
+			default:
+				r.validateFileDevice(ctx, fd, i, sizeBytes, onNode, &entryReason)
+			}
 		}
 
 		if entryReason.Len() > 0 {
@@ -115,7 +137,9 @@ func (r *Reconciler) validateFileDevices(
 		}
 
 		if totalVGSize != nil {
-			totalVGSize.Add(fd.Size)
+			if sizeBytes, err := r.fileDeviceSize(ctx, fd); err == nil {
+				totalVGSize.Add(*resource.NewQuantity(sizeBytes, resource.BinarySI))
+			}
 		}
 	}
 
@@ -128,6 +152,7 @@ func (r *Reconciler) validateFileDevice(
 	_ context.Context,
 	fd v1alpha1.LVMVolumeGroupFileDeviceSpec,
 	index int,
+	sizeBytes int64,
 	provisioned bool,
 	reason *strings.Builder,
 ) {
@@ -180,12 +205,17 @@ func (r *Reconciler) validateFileDevice(
 		return
 	}
 
-	if fd.Size.Value() < minFileDeviceSize.Value() {
+	if sizeBytes < minFileDeviceSize.Value() {
 		// A common cause is a decimal unit (e.g. "1G" = 10^9 bytes) where a
 		// binary unit was meant ("1Gi" = 2^30 bytes); the former is below the
 		// minimum. Point the user at binary units so they do not get stuck on
-		// an immutable, too-small entry.
-		fmt.Fprintf(reason, "fileDevices[%d].size %s is less than the minimum %s; use a binary unit such as Gi. ", index, fd.Size.String(), minFileDeviceSize.String())
+		// an immutable, too-small entry. A share of a small filesystem can come
+		// to less as well.
+		if fd.SizeLimit != "" && strings.HasSuffix(fd.SizeLimit, "%") {
+			fmt.Fprintf(reason, "fileDevices[%d].sizeLimit %s comes to %d bytes on this node, less than the minimum %s. ", index, fd.SizeLimit, sizeBytes, minFileDeviceSize.String())
+			return
+		}
+		fmt.Fprintf(reason, "fileDevices[%d].size %s is less than the minimum %s; use a binary unit such as Gi. ", index, resource.NewQuantity(sizeBytes, resource.BinarySI).String(), minFileDeviceSize.String())
 		return
 	}
 
@@ -372,10 +402,15 @@ func joinFileDeviceIssues(parts ...string) string {
 // File-backed PVs are part of the VG just like block devices, so thin-pool
 // sizing on the create path must include them; otherwise a file-only VG is
 // treated as zero-sized.
-func countVGSizeByFileDevices(lvg *v1alpha1.LVMVolumeGroup) resource.Quantity {
+//
+// An entry whose size cannot be resolved here counts as nothing; validation has
+// already reported it.
+func (r *Reconciler) countVGSizeByFileDevices(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup) resource.Quantity {
 	var totalSize int64
 	for _, fd := range lvg.Spec.FileDevices {
-		totalSize += fd.Size.Value()
+		if sizeBytes, err := r.fileDeviceSize(ctx, fd); err == nil {
+			totalSize += sizeBytes
+		}
 	}
 	return *resource.NewQuantity(totalSize, resource.BinarySI)
 }

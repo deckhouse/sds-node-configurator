@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"strings"
 	"unsafe"
@@ -343,4 +344,72 @@ func sumRanges(rs []fileRange) int64 {
 		n += r.Length
 	}
 	return n
+}
+
+// GetFilesystemTotal returns the size of the filesystem holding directory on the
+// node: fstatfs on the directory opened below the node's root (see
+// openInHostRoot). A directory that does not exist comes back as an error
+// wrapping fs.ErrNotExist — told apart from every other failure, unlike the exit
+// status of `stat -f` — so that a caller may measure its parent instead without
+// mistaking an I/O error or a timeout for absence. Bounded by ctx and by
+// holeChecks in the same way as hostFileHasHoles.
+func (commands) GetFilesystemTotal(ctx context.Context, directory string) (int64, error) {
+	select {
+	case holeChecks <- struct{}{}:
+	case <-ctx.Done():
+		return 0, fmt.Errorf("waiting to measure the filesystem of %s: %w", directory, ctx.Err())
+	}
+
+	type result struct {
+		total int64
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer func() { <-holeChecks }()
+		total, err := filesystemTotalInHostRoot(directory)
+		done <- result{total: total, err: err}
+	}()
+
+	select {
+	case r := <-done:
+		return r.total, r.err
+	case <-ctx.Done():
+		return 0, fmt.Errorf("measuring the filesystem of %s: %w", directory, ctx.Err())
+	}
+}
+
+func filesystemTotalInHostRoot(directory string) (int64, error) {
+	root, err := unix.Open(hostRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, fmt.Errorf("open %s: %w", hostRoot, err)
+	}
+	defer unix.Close(root)
+
+	// The root itself is ".": an empty path is ENOENT, which would read as "/"
+	// not existing and stop the walk up to the nearest existing ancestor.
+	rel := strings.TrimPrefix(directory, "/")
+	if rel == "" {
+		rel = "."
+	}
+	fd, err := unix.Openat2(root, rel, &unix.OpenHow{
+		Flags:   uint64(unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC), //nolint:gosec // open flags are small non-negative constants
+		Resolve: unix.RESOLVE_IN_ROOT,
+	})
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return 0, fmt.Errorf("%s does not exist on the node: %w", directory, fs.ErrNotExist)
+		}
+		return 0, fmt.Errorf("open %s on the node: %w", directory, err)
+	}
+	defer unix.Close(fd)
+
+	var st unix.Statfs_t
+	if err := unix.Fstatfs(fd, &st); err != nil {
+		return 0, fmt.Errorf("statfs %s: %w", directory, err)
+	}
+	if st.Bsize <= 0 || st.Blocks == 0 {
+		return 0, fmt.Errorf("statfs %s: the filesystem reports no size", directory)
+	}
+	return int64(st.Blocks) * st.Bsize, nil //nolint:gosec // block counts of a real filesystem fit in int64
 }

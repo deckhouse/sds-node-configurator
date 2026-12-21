@@ -2404,7 +2404,11 @@ func (d *Discoverer) collectFileDeviceUsage(ctx context.Context, lvgs map[string
 			if _, ok := provisioned[fd.Name]; !ok {
 				continue
 			}
-			allocated[fd.Directory] += fd.Size.Value()
+			sizeBytes, err := d.fileDeviceSize(ctx, fd)
+			if err != nil {
+				continue
+			}
+			allocated[fd.Directory] += sizeBytes
 		}
 	}
 	if len(allocated) == 0 {

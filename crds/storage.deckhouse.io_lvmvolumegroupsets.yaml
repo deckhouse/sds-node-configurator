@@ -147,6 +147,15 @@ spec:
                       > child's `VGConfigurationApplied` condition and takes no destructive action.
                     items:
                       properties:
+                        allocation:
+                          default: Preallocated
+                          description: |-
+                            When the space within sizeLimit is taken from the filesystem.
+                            `Preallocated` (the only mode for now): the backing file is allocated in
+                            full right away, as with `size`.
+                          enum:
+                          - Preallocated
+                          type: string
                         directory:
                           description: |-
                             Absolute directory on the node's filesystem where the backing file
@@ -178,20 +187,70 @@ spec:
                           maxLength: 32
                           pattern: ^[0-9]+(Mi|Gi|Ti|Pi|Ei)$
                           type: string
+                        sizeLimit:
+                          description: |-
+                            How much of the node's filesystem the backing file may take: an
+                            absolute size in binary units (`200Gi`, at least 1Gi, a whole number of
+                            the unit), or a share of the filesystem that holds the directory
+                            (`40%`, from 1% to 90%).
+
+                            A share is taken of the filesystem's total size, not of its free space,
+                            so it does not drift as the disk fills, and it is converted to bytes on
+                            the node, rounded down to whole mebibytes: one entry in an
+                            LVMVolumeGroupSet fits nodes with disks of different sizes. If the
+                            filesystem is enlarged, the file device grows with it. It never shrinks:
+                            a share that comes to less than the file device already is (after the
+                            value changed from absolute to a share) is reported and left as it is.
+
+                            The free-space reserve fileDevicesMinFreeSpacePercent applies as for
+                            any growth. `sizeLimit` can only be increased within the same form; a
+                            change between absolute and share is checked by the agent.
+                          maxLength: 32
+                          pattern: ^[0-9]+(Mi|Gi|Ti|Pi|Ei)$|^([1-9]|[1-8][0-9]|90)%$
+                          type: string
                       required:
                       - name
-                      - size
                       type: object
                       x-kubernetes-validations:
+                      - message: A fileDevices entry needs exactly one of 'sizeLimit'
+                          or the deprecated 'size'.
+                        rule: has(self.size) != has(self.sizeLimit)
                       - message: A fileDevices entry's 'size' must be at least 1Gi.
-                        rule: quantity(self.size).compareTo(quantity('1Gi')) >= 0
+                        rule: '!has(self.size) || quantity(self.size).compareTo(quantity(''1Gi''))
+                          >= 0'
+                      - message: A fileDevices entry's 'sizeLimit' must be at least
+                          1Gi.
+                        rule: '!has(self.sizeLimit) || self.sizeLimit.endsWith(''%'')
+                          || quantity(self.sizeLimit).compareTo(quantity(''1Gi''))
+                          >= 0'
                       - message: A fileDevices entry's 'directory' is immutable.
                         rule: '!has(oldSelf.directory) || (has(self.directory) &&
                           self.directory == oldSelf.directory)'
                       - message: A fileDevices entry's 'size' can only be increased.
                           Shrinking a Volume Group is not supported.
-                        rule: quantity(self.size).compareTo(quantity(oldSelf.size))
-                          >= 0
+                        rule: '!has(self.size) || !has(oldSelf.size) || quantity(self.size).compareTo(quantity(oldSelf.size))
+                          >= 0'
+                      - message: A fileDevices entry's 'sizeLimit' can only be increased.
+                          Shrinking a Volume Group is not supported.
+                        rule: '!has(self.sizeLimit) || !has(oldSelf.sizeLimit) ||
+                          self.sizeLimit.endsWith(''%'') || oldSelf.sizeLimit.endsWith(''%'')
+                          || quantity(self.sizeLimit).compareTo(quantity(oldSelf.sizeLimit))
+                          >= 0'
+                      - message: A fileDevices entry's 'sizeLimit' can only be increased.
+                          Shrinking a Volume Group is not supported.
+                        rule: '!has(self.sizeLimit) || !has(oldSelf.sizeLimit) ||
+                          !self.sizeLimit.endsWith(''%'') || !oldSelf.sizeLimit.endsWith(''%'')
+                          || int(self.sizeLimit.substring(0, size(self.sizeLimit)
+                          - 1)) >= int(oldSelf.sizeLimit.substring(0, size(oldSelf.sizeLimit)
+                          - 1))'
+                      - message: A fileDevices entry's 'sizeLimit' must not be smaller
+                          than the 'size' it replaces.
+                        rule: '!has(oldSelf.size) || !has(self.sizeLimit) || self.sizeLimit.endsWith(''%'')
+                          || quantity(self.sizeLimit).compareTo(quantity(oldSelf.size))
+                          >= 0'
+                      - message: A fileDevices entry that uses 'sizeLimit' cannot
+                          go back to the deprecated 'size'.
+                        rule: '!has(oldSelf.sizeLimit) || !has(self.size)'
                     maxItems: 32
                     type: array
                     x-kubernetes-list-map-keys:

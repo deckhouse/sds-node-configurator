@@ -1103,7 +1103,7 @@ func (r *Reconciler) reconcileLVGCreateFunc(
 		// whole VG instead of the requested size). Add the spec.fileDevices
 		// capacity, mirroring how validateLVGForCreateFunc computes totalVGSize.
 		vgSize := countVGSizeByBlockDevices(blockDevices)
-		vgSize.Add(countVGSizeByFileDevices(lvg))
+		vgSize.Add(r.countVGSizeByFileDevices(ctx, lvg))
 		failed, err := r.createThinPools(lvg, vgSize, extentForThinPools)
 		if err != nil {
 			return false, err
@@ -1599,8 +1599,13 @@ func (r *Reconciler) validateLVGForUpdateFunc(
 			}
 			base := filepath.Base(utils.BuildFileDevicePath(fd.Directory, lvg.Name, fd.Name))
 			pvSize, provisioned := existingPVSize[base]
+			sizeBytes, err := r.fileDeviceSize(ctx, fd)
+			if err != nil {
+				// Validation has reported it already.
+				continue
+			}
 			if !provisioned {
-				additionFileDeviceSpace += fd.Size.Value()
+				additionFileDeviceSpace += sizeBytes
 				continue
 			}
 			// An entry whose size was raised will grow in place, so the capacity
@@ -1610,7 +1615,7 @@ func (r *Reconciler) validateLVGForUpdateFunc(
 			// to be. One extent is left out of the estimate: that is roughly what
 			// LVM keeps for PV metadata, so counting the full delta would promise
 			// space the VG never actually gains.
-			if gain := fd.Size.Value() - pvSize - extentSize; gain > 0 {
+			if gain := sizeBytes - pvSize - extentSize; gain > 0 {
 				additionFileDeviceSpace += gain
 			}
 		}

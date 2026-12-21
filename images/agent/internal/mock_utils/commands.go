@@ -463,6 +463,21 @@ func (mr *MockCommandsMockRecorder) GetFilesystemSpace(ctx, directory any) *gomo
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetFilesystemSpace", reflect.TypeOf((*MockCommands)(nil).GetFilesystemSpace), ctx, directory)
 }
 
+// GetFilesystemTotal mocks base method.
+func (m *MockCommands) GetFilesystemTotal(ctx context.Context, directory string) (int64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetFilesystemTotal", ctx, directory)
+	ret0, _ := ret[0].(int64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetFilesystemTotal indicates an expected call of GetFilesystemTotal.
+func (mr *MockCommandsMockRecorder) GetFilesystemTotal(ctx, directory any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetFilesystemTotal", reflect.TypeOf((*MockCommands)(nil).GetFilesystemTotal), ctx, directory)
+}
+
 // GetLV mocks base method.
 func (m *MockCommands) GetLV(vgName, lvName string) (internal.LVData, string, bytes.Buffer, error) {
 	m.ctrl.T.Helper()

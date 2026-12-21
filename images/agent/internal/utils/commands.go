@@ -95,6 +95,7 @@ type Commands interface {
 	RemoveFileDevice(ctx context.Context, path string) (string, error)
 	EnsureFileDeviceDirectory(ctx context.Context, directory string) (string, error)
 	GetFilesystemSpace(ctx context.Context, directory string) (string, internal.FilesystemSpace, error)
+	GetFilesystemTotal(ctx context.Context, directory string) (int64, error)
 }
 
 type commands struct {

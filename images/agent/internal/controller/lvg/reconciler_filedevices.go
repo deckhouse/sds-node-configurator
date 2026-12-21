@@ -212,7 +212,12 @@ func (r *Reconciler) growFileDevicesIfNeeded(
 			continue
 		}
 
-		requested, have := fd.Size.Value(), current.Size.Value()
+		requested, err := r.fileDeviceSize(ctx, fd)
+		if err != nil {
+			// Validation reports it; nothing to grow to until it resolves.
+			continue
+		}
+		have := current.Size.Value()
 		if requested-have <= growTolerance {
 			// A PV is always a little smaller than its backing file — LVM takes
 			// metadata off the front and then rounds down to whole extents — so
@@ -234,7 +239,7 @@ func (r *Reconciler) growFileDevicesIfNeeded(
 			}
 		}
 
-		if err := r.growFileDevice(ctx, lvg, fd, current, requested-have); err != nil {
+		if err := r.growFileDevice(ctx, lvg, fd, current, requested, requested-have); err != nil {
 			log.Error(fmt.Sprintf("unable to grow the file device %q of the LVMVolumeGroup %s", fd.Name, lvg.Name), logger.Err(err))
 			errs.WriteString(err.Error() + " ")
 		}
@@ -266,6 +271,7 @@ func (r *Reconciler) growFileDevice(
 	lvg *v1alpha1.LVMVolumeGroup,
 	fd v1alpha1.LVMVolumeGroupFileDeviceSpec,
 	current v1alpha1.LVMVolumeGroupFileDevice,
+	requested int64,
 	delta int64,
 ) error {
 	log := r.log
@@ -305,9 +311,9 @@ func (r *Reconciler) growFileDevice(
 		return fmt.Errorf("unable to grow %s: %w", filePath, err)
 	}
 
-	log.Info(fmt.Sprintf("growing %s to %d bytes (loop %s) for the LVMVolumeGroup %s", filePath, fd.Size.Value(), loopDev, lvg.Name))
+	log.Info(fmt.Sprintf("growing %s to %d bytes (loop %s) for the LVMVolumeGroup %s", filePath, requested, loopDev, lvg.Name))
 
-	if err := r.allocateBackingFile(ctx, filePath, fd.Size.Value()); err != nil {
+	if err := r.allocateBackingFile(ctx, filePath, requested); err != nil {
 		return fmt.Errorf("grow backing file %s: %w", filePath, err)
 	}
 
@@ -1133,7 +1139,10 @@ func (r *Reconciler) provisionFileDevice(
 	log := r.log
 
 	filePath := utils.BuildFileDevicePath(fd.Directory, lvg.Name, fd.Name)
-	sizeBytes := fd.Size.Value()
+	sizeBytes, err := r.fileDeviceSize(ctx, fd)
+	if err != nil {
+		return "", fileDeviceRollback{}, fmt.Errorf("unable to work out the size of the fileDevices entry %q: %w", fd.Name, err)
+	}
 
 	type findResult struct {
 		cmd     string

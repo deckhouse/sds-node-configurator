@@ -194,9 +194,15 @@ type LVMVolumeGroupSpec struct {
 // imported or already exist.
 
 // +k8s:deepcopy-gen=true
-// +kubebuilder:validation:XValidation:rule="quantity(self.size).compareTo(quantity('1Gi')) >= 0",message="A fileDevices entry's 'size' must be at least 1Gi."
+// +kubebuilder:validation:XValidation:rule="has(self.size) != has(self.sizeLimit)",message="A fileDevices entry needs exactly one of 'sizeLimit' or the deprecated 'size'."
+// +kubebuilder:validation:XValidation:rule="!has(self.size) || quantity(self.size).compareTo(quantity('1Gi')) >= 0",message="A fileDevices entry's 'size' must be at least 1Gi."
+// +kubebuilder:validation:XValidation:rule="!has(self.sizeLimit) || self.sizeLimit.endsWith('%') || quantity(self.sizeLimit).compareTo(quantity('1Gi')) >= 0",message="A fileDevices entry's 'sizeLimit' must be at least 1Gi."
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.directory) || (has(self.directory) && self.directory == oldSelf.directory)",message="A fileDevices entry's 'directory' is immutable."
-// +kubebuilder:validation:XValidation:rule="quantity(self.size).compareTo(quantity(oldSelf.size)) >= 0",message="A fileDevices entry's 'size' can only be increased. Shrinking a Volume Group is not supported."
+// +kubebuilder:validation:XValidation:rule="!has(self.size) || !has(oldSelf.size) || quantity(self.size).compareTo(quantity(oldSelf.size)) >= 0",message="A fileDevices entry's 'size' can only be increased. Shrinking a Volume Group is not supported."
+// +kubebuilder:validation:XValidation:rule="!has(self.sizeLimit) || !has(oldSelf.sizeLimit) || self.sizeLimit.endsWith('%') || oldSelf.sizeLimit.endsWith('%') || quantity(self.sizeLimit).compareTo(quantity(oldSelf.sizeLimit)) >= 0",message="A fileDevices entry's 'sizeLimit' can only be increased. Shrinking a Volume Group is not supported."
+// +kubebuilder:validation:XValidation:rule="!has(self.sizeLimit) || !has(oldSelf.sizeLimit) || !self.sizeLimit.endsWith('%') || !oldSelf.sizeLimit.endsWith('%') || int(self.sizeLimit.substring(0, size(self.sizeLimit) - 1)) >= int(oldSelf.sizeLimit.substring(0, size(oldSelf.sizeLimit) - 1))",message="A fileDevices entry's 'sizeLimit' can only be increased. Shrinking a Volume Group is not supported."
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.size) || !has(self.sizeLimit) || self.sizeLimit.endsWith('%') || quantity(self.sizeLimit).compareTo(quantity(oldSelf.size)) >= 0",message="A fileDevices entry's 'sizeLimit' must not be smaller than the 'size' it replaces."
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.sizeLimit) || !has(self.size)",message="A fileDevices entry that uses 'sizeLimit' cannot go back to the deprecated 'size'."
 type LVMVolumeGroupFileDeviceSpec struct {
 	// Name is the entry's primary key (x-kubernetes-list-map-keys) and the only
 	// part of the backing file's path the user controls, which is what keeps
@@ -250,6 +256,11 @@ type LVMVolumeGroupFileDeviceSpec struct {
 	// +kubebuilder:validation:Pattern=`^/[^/]+(/[^/]+)*$`
 	// +optional
 	Directory string `json:"directory,omitempty"`
+	// Superseded by sizeLimit, which new entries should use; kept for the
+	// entries that already have it. It means the same as sizeLimit with an
+	// absolute value and allocation Preallocated. An entry has exactly one of the two, and one that has moved
+	// to sizeLimit cannot move back.
+	//
 	// Size of the preallocated backing file. Must be at least 1Gi;
 	// a smaller value is rejected at admission, because `size` cannot
 	// be lowered afterwards and an entry accepted below the minimum is
@@ -272,7 +283,35 @@ type LVMVolumeGroupFileDeviceSpec struct {
 	// +crd-enricher:unset:anyOf
 	// +crd-enricher:unset:x-kubernetes-int-or-string
 	// +crd-enricher:raw:pattern=^[0-9]+(Mi|Gi|Ti|Pi|Ei)$
-	Size resource.Quantity `json:"size"`
+	// +optional
+	Size resource.Quantity `json:"size,omitzero"`
+	// How much of the node's filesystem the backing file may take: an
+	// absolute size in binary units (`200Gi`, at least 1Gi, a whole number of
+	// the unit), or a share of the filesystem that holds the directory
+	// (`40%`, from 1% to 90%).
+	//
+	// A share is taken of the filesystem's total size, not of its free space,
+	// so it does not drift as the disk fills, and it is converted to bytes on
+	// the node, rounded down to whole mebibytes: one entry in an
+	// LVMVolumeGroupSet fits nodes with disks of different sizes. If the
+	// filesystem is enlarged, the file device grows with it. It never shrinks:
+	// a share that comes to less than the file device already is (after the
+	// value changed from absolute to a share) is reported and left as it is.
+	//
+	// The free-space reserve fileDevicesMinFreeSpacePercent applies as for
+	// any growth. `sizeLimit` can only be increased within the same form; a
+	// change between absolute and share is checked by the agent.
+	// +kubebuilder:validation:MaxLength=32
+	// +kubebuilder:validation:Pattern=`^[0-9]+(Mi|Gi|Ti|Pi|Ei)$|^([1-9]|[1-8][0-9]|90)%$`
+	// +optional
+	SizeLimit string `json:"sizeLimit,omitempty"`
+	// When the space within sizeLimit is taken from the filesystem.
+	// `Preallocated` (the only mode for now): the backing file is allocated in
+	// full right away, as with `size`.
+	// +kubebuilder:validation:Enum=Preallocated
+	// +kubebuilder:default=Preallocated
+	// +optional
+	Allocation string `json:"allocation,omitempty"`
 }
 
 // +k8s:deepcopy-gen=true

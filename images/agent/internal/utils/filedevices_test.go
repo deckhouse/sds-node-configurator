@@ -17,11 +17,15 @@ limitations under the License.
 package utils
 
 import (
+	"errors"
+	"math"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"k8s.io/apimachinery/pkg/api/resource"
 
+	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
 )
 
@@ -201,6 +205,56 @@ func TestIsFileDeviceDirectoryAllowed(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, IsFileDeviceDirectoryAllowed(tc.dir, tc.base))
+		})
+	}
+}
+
+func TestFileDeviceSizeBytes(t *testing.T) {
+	const gib = int64(1) << 30
+	fsTotal := func(n int64, err error) func(string) (int64, error) {
+		return func(string) (int64, error) { return n, err }
+	}
+	noCall := func(string) (int64, error) {
+		t.Fatal("the filesystem must not be measured for an absolute size")
+		return 0, nil
+	}
+	entry := func(size, sizeLimit string) v1alpha1.LVMVolumeGroupFileDeviceSpec {
+		fd := v1alpha1.LVMVolumeGroupFileDeviceSpec{Name: "d1", Directory: "/var/lib/deckhouse/sds/file-devices", SizeLimit: sizeLimit}
+		if size != "" {
+			fd.Size = resource.MustParse(size)
+		}
+		return fd
+	}
+
+	for _, tc := range []struct {
+		name    string
+		fd      v1alpha1.LVMVolumeGroupFileDeviceSpec
+		fs      func(string) (int64, error)
+		want    int64
+		wantErr bool
+	}{
+		{"deprecated size", entry("4Gi", ""), noCall, 4 * gib, false},
+		{"absolute sizeLimit", entry("", "200Gi"), noCall, 200 * gib, false},
+		{"share of 100Gi", entry("", "40%"), fsTotal(100*gib, nil), 40 * gib, false},
+		// 10% of 1000MiB+123 bytes is not a whole number of MiB: rounded down.
+		{"share rounded down to MiB", entry("", "10%"), fsTotal(1000<<20+123, nil), 100 << 20, false},
+		// Exact before rounding: dividing the total by 100 first lost a few
+		// bytes, and rounding down to MiB turned them into a whole MiB.
+		{"25% of 4Gi is 1Gi", entry("", "25%"), fsTotal(4*gib, nil), gib, false},
+		{"10% of 40Gi is 4Gi", entry("", "10%"), fsTotal(40*gib, nil), 4 * gib, false},
+		{"no overflow on the largest total", entry("", "90%"), fsTotal(math.MaxInt64, nil), (math.MaxInt64/100*90 + math.MaxInt64%100*90/100) / (1 << 20) * (1 << 20), false},
+		{"filesystem cannot be measured", entry("", "40%"), fsTotal(0, errors.New("stat -f failed")), 0, true},
+		{"filesystem size unknown", entry("", "40%"), fsTotal(0, nil), 0, true},
+		{"share without a directory", v1alpha1.LVMVolumeGroupFileDeviceSpec{Name: "d1", SizeLimit: "40%"}, noCall, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := FileDeviceSizeBytes(tc.fd, tc.fs)
+			if tc.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tc.want, got)
 		})
 	}
 }

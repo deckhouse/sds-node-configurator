@@ -1665,7 +1665,7 @@ func setupReconciler() *Reconciler {
 func TestCountVGSizeByFileDevices(t *testing.T) {
 	t.Run("no_file_devices", func(t *testing.T) {
 		lvg := &v1alpha1.LVMVolumeGroup{}
-		got := countVGSizeByFileDevices(lvg)
+		got := setupReconciler().countVGSizeByFileDevices(context.Background(), lvg)
 		assert.Equal(t, int64(0), got.Value())
 	})
 
@@ -1679,7 +1679,7 @@ func TestCountVGSizeByFileDevices(t *testing.T) {
 			},
 		}
 		want := resource.MustParse("30Gi")
-		got := countVGSizeByFileDevices(lvg)
+		got := setupReconciler().countVGSizeByFileDevices(context.Background(), lvg)
 		assert.Equal(t, want.Value(), got.Value())
 	})
 }
