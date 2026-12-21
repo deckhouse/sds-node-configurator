@@ -45,6 +45,7 @@ import (
 	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 	"github.com/deckhouse/sds-node-configurator/images/controller/config"
+	"github.com/deckhouse/sds-node-configurator/images/controller/internal"
 	"github.com/deckhouse/sds-node-configurator/images/controller/pkg/monitoring"
 )
 
@@ -208,7 +209,32 @@ func lvgSetRequestsForNodeLabels(ctx context.Context, cl client.Client, log logg
 }
 
 func shouldLVGSetWatcherReconcileUpdateEvent(oldLVG, newLVG *v1alpha1.LVMVolumeGroupSet) bool {
-	return !reflect.DeepEqual(oldLVG.Spec, newLVG.Spec)
+	return !reflect.DeepEqual(oldLVG.Spec, newLVG.Spec) ||
+		(oldLVG.DeletionTimestamp == nil) != (newLVG.DeletionTimestamp == nil)
+}
+
+// setLVGSetFinalizer puts internal.LVGSetFinalizer on lvgSet (on) or takes it
+// off. The write is a patch with an optimistic lock: it replaces the whole list
+// of finalizers, and one somebody else added meanwhile must not be lost.
+func setLVGSetFinalizer(ctx context.Context, cl client.Client, lvgSet *v1alpha1.LVMVolumeGroupSet, on bool) error {
+	if slices.Contains(lvgSet.Finalizers, internal.LVGSetFinalizer) == on {
+		return nil
+	}
+	patched := lvgSet.DeepCopy()
+	if on {
+		patched.Finalizers = append(patched.Finalizers, internal.LVGSetFinalizer)
+	} else {
+		patched.Finalizers = slices.DeleteFunc(patched.Finalizers, func(f string) bool { return f == internal.LVGSetFinalizer })
+	}
+	if err := cl.Patch(ctx, patched, client.MergeFromWithOptions(lvgSet, client.MergeFromWithOptimisticLock{})); err != nil {
+		if !on && errors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("update the finalizer of the LVMVolumeGroupSet %s: %w", lvgSet.Name, err)
+	}
+	lvgSet.Finalizers = patched.Finalizers
+	lvgSet.ResourceVersion = patched.ResourceVersion
+	return nil
 }
 
 // shouldLVGSetWatcherReconcileLVGUpdateEvent lets through the changes of an
@@ -245,6 +271,17 @@ func lvgSetRequestsForLVG(ctx context.Context, cl client.Client, log logger.Logg
 
 func reconcileLVMVolumeGroupSet(ctx context.Context, cl client.Client, lvgReader client.Reader, recorder conditions.EventRecorder, log logger.Logger, metrics monitoring.Metrics, lvgSet *v1alpha1.LVMVolumeGroupSet) (bool, error) {
 	log.Debug(fmt.Sprintf("starts the reconciliation of the LVMVolumeGroupSet %s", lvgSet.Name))
+
+	// A set being deleted creates and changes nothing any more; its finalizer
+	// comes off, and with it the set. The passes of one set run one at a time,
+	// so a pass that started before the deletion has finished by now.
+	if lvgSet.DeletionTimestamp != nil {
+		log.Info(fmt.Sprintf("the LVMVolumeGroupSet %s is being deleted; its LVMVolumeGroups are left as they are", lvgSet.Name))
+		return false, setLVGSetFinalizer(ctx, cl, lvgSet, false)
+	}
+	if err := setLVGSetFinalizer(ctx, cl, lvgSet, true); err != nil {
+		return false, err
+	}
 	// Pending stands for a spec the controller has not acted on yet. The set is
 	// also reconciled on every change of its LVMVolumeGroups, and those passes
 	// must not take it out of Created and back.

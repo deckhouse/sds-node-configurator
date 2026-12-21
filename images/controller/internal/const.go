@@ -118,6 +118,15 @@ const (
 	// the LVMVolumeGroups, LVMLogicalVolumes and LVMLogicalVolumeSnapshots of that
 	// node and removes once it has cleaned up after them there.
 	AgentFinalizer = "storage.deckhouse.io/sds-node-configurator"
+
+	// LVGSetFinalizer is the finalizer the controller keeps on an
+	// LVMVolumeGroupSet. It is on the set before the set creates or changes any
+	// LVMVolumeGroup, and comes off only in a pass that sees the set being
+	// deleted and touches no group, so a set that is gone is a set no pass is
+	// still creating groups for. Whoever deletes a set and waits for it to go —
+	// a LocalStorageClass with fileDevices taking its storage down — can rely on
+	// that.
+	LVGSetFinalizer = "storage.deckhouse.io/sds-node-configurator-lvmvolumegroupset"
 )
 
 // LVGConditionTypes is every condition type published on an LVMVolumeGroup, by
