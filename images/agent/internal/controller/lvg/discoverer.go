@@ -1989,16 +1989,23 @@ func (d *Discoverer) sortVGIssuesByVG(log logger.Logger, vgs []internal.VGData) 
 	return vgIssues
 }
 
+// sortLVByThinPool groups the thin LVs by their thin pool. A pool is known by
+// its VG as well as its name: VGs on one node may have pools of the same name.
 func sortLVByThinPool(lvs []internal.LVData) map[string][]internal.LVData {
 	result := make(map[string][]internal.LVData, len(lvs))
 
 	for _, lv := range lvs {
 		if len(lv.PoolName) > 0 {
-			result[lv.PoolName] = append(result[lv.PoolName], lv)
+			k := thinPoolKey(lv.VGName, lv.VGUuid, lv.PoolName)
+			result[k] = append(result[k], lv)
 		}
 	}
 
 	return result
+}
+
+func thinPoolKey(vgName, vgUUID, poolName string) string {
+	return vgName + vgUUID + "/" + poolName
 }
 
 func sortThinPoolsByVG(lvs []internal.LVData, vgs []internal.VGData) map[string][]internal.LVData {
@@ -2109,7 +2116,7 @@ func getStatusThinPools(log logger.Logger, thinPools, sortedLVs map[string][]int
 			log.Error("unable to getThinPoolUsedSize", logger.Err(err))
 		}
 
-		allocatedSize := getThinPoolAllocatedSize(thinPool.LVName, sortedLVs[thinPool.LVName])
+		allocatedSize := getThinPoolAllocatedSize(thinPool.LVName, sortedLVs[thinPoolKey(vg.VGName, vg.VGUUID, thinPool.LVName)])
 		tp := internal.LVMVGStatusThinPool{
 			Name:          thinPool.LVName,
 			ActualSize:    *resource.NewQuantity(thinPool.LVSize.Value(), resource.BinarySI),
