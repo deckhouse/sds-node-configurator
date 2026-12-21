@@ -52,6 +52,7 @@ var wantSurface = []string{
 	"sds_node_configurator_block_devices_missing                            GAUGE   node,reason",
 	"sds_node_configurator_custom_utils_commands_duration_seconds           SUMMARY command,controller,node",
 	"sds_node_configurator_file_device_size_bytes                           GAUGE   file_device,lvg_name,node,volume_group",
+	"sds_node_configurator_file_device_unbacked_bytes                       GAUGE   file_device,lvg_name,node,volume_group",
 	"sds_node_configurator_file_devices_directory_allocated_bytes           GAUGE   directory,node",
 	"sds_node_configurator_file_devices_directory_free_bytes                GAUGE   directory,node",
 	"sds_node_configurator_file_devices_directory_total_bytes               GAUGE   directory,node",
@@ -124,7 +125,7 @@ func touchEverySeries(m *Metrics) {
 	m.SetLVMScanOutstanding("lvs", true)
 	m.ForeignLoopUdevEventSkipped()
 
-	// The four file-device gauges have no per-series accessor; they are written
+	// The five file-device gauges have no per-series accessor; they are written
 	// only through this method.
 	m.UpdateFileDeviceMetrics(
 		map[string]v1alpha1.LVMVolumeGroup{
@@ -146,6 +147,7 @@ func touchEverySeries(m *Metrics) {
 			AllocatedBytes: 1,
 			Known:          true,
 		}},
+		[]FileDeviceBacking{{LVGName: "lvg", VGName: "vg", FileDevice: "fd"}},
 	)
 }
 

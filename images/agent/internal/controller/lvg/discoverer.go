@@ -660,7 +660,9 @@ func (d *Discoverer) LVMVolumeGroupDiscoverReconcile(ctx context.Context) bool {
 
 // publishLVGMetrics publishes the capacity gauges built from the LVMVolumeGroup
 // statuses and the file-device usage, and drops the series of whatever is no
-// longer in lvgs.
+// longer in lvgs. Keeping the file devices backed (keepFileDevicesBacked) runs
+// here too: it has to happen once per pass whichever way the pass ends, and it
+// produces one of the figures published.
 func (d *Discoverer) publishLVGMetrics(ctx context.Context, lvgs map[string]v1alpha1.LVMVolumeGroup) {
 	if errs := d.metrics.UpdateLVGStatusMetrics(lvgs); len(errs) > 0 {
 		for _, err := range errs {
@@ -668,7 +670,8 @@ func (d *Discoverer) publishLVGMetrics(ctx context.Context, lvgs map[string]v1al
 		}
 	}
 
-	d.metrics.UpdateFileDeviceMetrics(lvgs, d.collectFileDeviceUsage(ctx, lvgs))
+	backing := d.keepFileDevicesBacked(ctx, lvgs)
+	d.metrics.UpdateFileDeviceMetrics(lvgs, d.collectFileDeviceUsage(ctx, lvgs), backing)
 }
 
 func (d *Discoverer) GetAPILVMVolumeGroups(ctx context.Context) (map[string]v1alpha1.LVMVolumeGroup, error) {

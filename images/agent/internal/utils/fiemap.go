@@ -19,12 +19,15 @@ package utils
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
 )
 
 // hostRoot is where the agent, which runs with hostPID, sees the node's root
@@ -41,6 +44,11 @@ const (
 	fiemapExtentUnknown = 0x00000002
 	fiemapExtentDelaloc = 0x00000004
 )
+
+// fileRange is a byte range of a file: [Offset, Offset+Length).
+type fileRange struct {
+	Offset, Length int64
+}
 
 // fileHasHoles reports whether any part of [0, length) of the file at path is
 // not backed by an extent.
@@ -61,17 +69,40 @@ const (
 // (tmpfs), the file could not be opened, ctx ended — and the caller has to
 // assume holes.
 func fileHasHoles(ctx context.Context, f *os.File, length int64) (bool, error) {
+	holes, _, err := fileHoles(ctx, f, length, 1)
+	return len(holes) > 0, err
+}
+
+// fileHoles lists the parts of [0, length) not backed by an extent, in the sense
+// of fileHasHoles, up to limit of them; more reports that there are others past
+// the last one listed.
+func fileHoles(ctx context.Context, f *os.File, length int64, limit int) (holes []fileRange, more bool, err error) {
 	if length <= 0 {
-		return false, nil
+		return nil, false, nil
 	}
 
 	buf := make([]byte, fiemapHeaderSize+fiemapExtentsPerOp*fiemapExtentSize)
-	covered := uint64(0) // everything below this offset is backed
+	covered := uint64(0) // everything below this offset is backed or listed as a hole
 	end := uint64(length)
+
+	addHole := func(from, to uint64) bool {
+		if to > end {
+			to = end
+		}
+		if to <= from {
+			return true
+		}
+		if len(holes) == limit {
+			more = true
+			return false
+		}
+		holes = append(holes, fileRange{Offset: int64(from), Length: int64(to - from)})
+		return true
+	}
 
 	for covered < end {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return nil, false, err
 		}
 		clear(buf)
 		binary.NativeEndian.PutUint64(buf[0:], covered)     // fm_start
@@ -80,12 +111,13 @@ func fileHasHoles(ctx context.Context, f *os.File, length int64) (bool, error) {
 
 		_, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), fsIocFiemap, uintptr(unsafe.Pointer(&buf[0])))
 		if errno != 0 {
-			return false, fmt.Errorf("FIEMAP on %s: %w", f.Name(), errno)
+			return nil, false, fmt.Errorf("FIEMAP on %s: %w", f.Name(), errno)
 		}
 
 		mapped := binary.NativeEndian.Uint32(buf[20:])
 		if mapped == 0 {
-			return true, nil
+			addHole(covered, end)
+			return holes, more, nil
 		}
 
 		last := false
@@ -94,28 +126,35 @@ func fileHasHoles(ctx context.Context, f *os.File, length int64) (bool, error) {
 			logical := binary.NativeEndian.Uint64(e[0:])
 			extLen := binary.NativeEndian.Uint64(e[16:])
 			flags := binary.NativeEndian.Uint32(e[40:])
+			next := logical + extLen
 
 			if logical > covered {
-				return true, nil
+				if !addHole(covered, logical) {
+					return holes, more, nil
+				}
+				covered = logical
 			}
-			if flags&(fiemapExtentDelaloc|fiemapExtentUnknown) != 0 {
-				return true, nil
-			}
-			if next := logical + extLen; next > covered {
+			if next > covered {
+				if flags&(fiemapExtentDelaloc|fiemapExtentUnknown) != 0 {
+					if !addHole(covered, next) {
+						return holes, more, nil
+					}
+				}
 				covered = next
 			}
 			if flags&fiemapExtentLast != 0 {
 				last = true
 			}
 			if covered >= end {
-				return false, nil
+				return holes, more, nil
 			}
 		}
 		if last {
-			return covered < end, nil
+			addHole(covered, end)
+			return holes, more, nil
 		}
 	}
-	return false, nil
+	return holes, more, nil
 }
 
 // holeChecks bounds how many extent listings may be outstanding at once. A
@@ -154,7 +193,7 @@ func hostFileHasHoles(ctx context.Context, path string, length int64) (bool, err
 	go func() {
 		defer func() { <-holeChecks }()
 
-		f, err := openInHostRoot(path)
+		f, err := openInHostRoot(path, unix.O_RDONLY)
 		if err != nil {
 			done <- result{err: err}
 			return
@@ -173,9 +212,9 @@ func hostFileHasHoles(ctx context.Context, path string, length int64) (bool, err
 	}
 }
 
-// openInHostRoot opens path read-only, resolving every component — symlinks
-// and ".." included — inside the node's root filesystem.
-func openInHostRoot(path string) (*os.File, error) {
+// openInHostRoot opens path with flags (O_RDONLY or O_RDWR), resolving every
+// component — symlinks and ".." included — inside the node's root filesystem.
+func openInHostRoot(path string, flags int) (*os.File, error) {
 	root, err := unix.Open(hostRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", hostRoot, err)
@@ -183,11 +222,125 @@ func openInHostRoot(path string) (*os.File, error) {
 	defer unix.Close(root)
 
 	fd, err := unix.Openat2(root, strings.TrimPrefix(path, "/"), &unix.OpenHow{
-		Flags:   unix.O_RDONLY | unix.O_CLOEXEC,
+		Flags:   uint64(flags | unix.O_CLOEXEC), //nolint:gosec // open flags are small non-negative constants
 		Resolve: unix.RESOLVE_IN_ROOT,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open %s on the node: %w", path, err)
 	}
 	return os.NewFile(uintptr(fd), path), nil
+}
+
+// holeFillRounds bounds how many times fillHostFileHoles lists and fills holes
+// in one call; a file with more holes than one listing holds is finished on the
+// next call.
+const (
+	holeFillLimit  = 4096
+	holeFillRounds = 4
+)
+
+// fillHostFileHoles allocates every hole in [0, length) of the backing file at
+// path on the node, without changing its length, and reports how many bytes
+// were unbacked before and are still unbacked after.
+//
+// Each hole is allocated on its own with fallocate(mode 0). Allocating the file
+// over its whole length would do the same on ext4 and btrfs, but xfs reserves
+// room for the stretches that are already allocated as well, so on a nearly full
+// filesystem it would fail even for a single small hole.
+//
+// The free-space reserve does not apply here: these blocks were already promised
+// to the physical volume when the file was created or grown, and leaving them
+// out would only move the ENOSPC to a later write through the loop device.
+//
+// Bounded by ctx and by holeChecks in the same way as hostFileHasHoles.
+func fillHostFileHoles(ctx context.Context, path string) (internal.HoleFill, error) {
+	select {
+	case holeChecks <- struct{}{}:
+	case <-ctx.Done():
+		return internal.HoleFill{}, fmt.Errorf("waiting to fill the holes of %s: %w", path, ctx.Err())
+	}
+
+	type result struct {
+		fill internal.HoleFill
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer func() { <-holeChecks }()
+		fill, err := fillFileHoles(ctx, path)
+		done <- result{fill: fill, err: err}
+	}()
+
+	select {
+	case r := <-done:
+		return r.fill, r.err
+	case <-ctx.Done():
+		return internal.HoleFill{}, fmt.Errorf("filling the holes of %s: %w", path, ctx.Err())
+	}
+}
+
+func fillFileHoles(ctx context.Context, path string) (internal.HoleFill, error) {
+	var fill internal.HoleFill
+
+	f, err := openInHostRoot(path, unix.O_RDWR)
+	if err != nil {
+		return fill, err
+	}
+	defer f.Close()
+
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		return fill, fmt.Errorf("fstat %s: %w", path, err)
+	}
+	length := st.Size
+
+	var fillErr error
+	for round := range holeFillRounds {
+		holes, more, err := fileHoles(ctx, f, length, holeFillLimit)
+		if err != nil {
+			return fill, err
+		}
+		if round == 0 {
+			fill.UnbackedBefore = sumRanges(holes)
+			fill.MoreThanListed = more
+			if len(holes) == 0 {
+				// The common case, once per pass for every backing file: one
+				// listing answers it.
+				fill.Measured = true
+				return fill, nil
+			}
+		}
+		if len(holes) == 0 {
+			break
+		}
+		for _, h := range holes {
+			if err := ctx.Err(); err != nil {
+				return fill, err
+			}
+			if err := unix.Fallocate(int(f.Fd()), 0, h.Offset, h.Length); err != nil {
+				fillErr = fmt.Errorf("allocate %d bytes at offset %d of %s: %w", h.Length, h.Offset, path, err)
+				break
+			}
+		}
+		if fillErr != nil || !more {
+			break
+		}
+	}
+
+	holes, more, err := fileHoles(ctx, f, length, holeFillLimit)
+	if err != nil {
+		return fill, errors.Join(fillErr, err)
+	}
+	fill.UnbackedAfter = sumRanges(holes)
+	fill.MoreThanListed = fill.MoreThanListed || more
+	fill.Measured = true
+	return fill, fillErr
+}
+
+func sumRanges(rs []fileRange) int64 {
+	var n int64
+	for _, r := range rs {
+		n += r.Length
+	}
+	return n
 }

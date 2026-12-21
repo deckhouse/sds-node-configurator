@@ -82,6 +82,9 @@ type Commands interface {
 	AllocateFileRange(ctx context.Context, path string, offset, length int64) (string, error)
 	GetFileAllocatedBytes(ctx context.Context, path string) (string, int64, error)
 	GetFileUsage(ctx context.Context, path string) (string, internal.FileUsage, error)
+	FillFileHoles(ctx context.Context, path string) (internal.HoleFill, error)
+	DisableLoopDiscard(ctx context.Context, loopDev string) (changed bool, err error)
+	SetThinPoolDiscards(ctx context.Context, vgName, poolName, mode string) (string, error)
 	SetupLoopDevice(ctx context.Context, filePath string) (string, string, error)
 	SetLoopDirectIO(ctx context.Context, loopDev string) (string, error)
 	SetLoopCapacity(ctx context.Context, loopDev string) (string, error)
@@ -172,7 +175,7 @@ func (commands) GetVG(vgName string) (vgData internal.VGData, command string, st
 }
 
 func (commands) GetAllLVs(ctx context.Context) (data []internal.LVData, command string, stdErr bytes.Buffer, err error) {
-	args := []string{"lvs", "-o", "+vg_uuid,tags,thin_id,metadata_lv,lv_dm_path", "--units", "B", "--nosuffix", "--all", "--reportformat", "json"}
+	args := []string{"lvs", "-o", "+vg_uuid,tags,thin_id,metadata_lv,lv_dm_path,discards", "--units", "B", "--nosuffix", "--all", "--reportformat", "json"}
 	cmd := lvmCommand(args)
 
 	var outs bytes.Buffer
@@ -1149,6 +1152,57 @@ func (commands) AllocateFileRange(ctx context.Context, path string, offset, leng
 
 	if err := cmd.Run(); err != nil {
 		return cmd.String(), fmt.Errorf("unable to allocate %d bytes at offset %d of %s: %w, stderr: %s", length, offset, path, err, stderr.String())
+	}
+	return cmd.String(), nil
+}
+
+// FillFileHoles allocates every hole of the backing file at path on the node
+// without changing its length; see fillHostFileHoles.
+func (commands) FillFileHoles(ctx context.Context, path string) (internal.HoleFill, error) {
+	return fillHostFileHoles(ctx, path)
+}
+
+// DisableLoopDiscard sets discard_max_bytes of loopDev to 0, so that discard
+// from the volumes above stops punching holes into its backing file, and reports
+// whether it had to change anything.
+//
+// It is best effort and the kernel decides how much it means: on 6.6 and 6.8 the
+// device stops accepting discard; on 5.15 the value is accepted and discard keeps
+// working; on 6.12 and the RHEL 9 kernel a loop device does not take discard in
+// the first place. Thin pools on file devices are kept at --discards nopassdown
+// for that reason, and holes that get punched anyway are filled again by
+// FillFileHoles.
+func (commands) DisableLoopDiscard(_ context.Context, loopDev string) (bool, error) {
+	name := filepath.Base(loopDev)
+	if !strings.HasPrefix(name, "loop") {
+		return false, fmt.Errorf("%s is not a loop device", loopDev)
+	}
+	knob := filepath.Join("/sys/block", name, "queue", "discard_max_bytes")
+
+	cur, err := os.ReadFile(knob)
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", knob, err)
+	}
+	if strings.TrimSpace(string(cur)) == "0" {
+		return false, nil
+	}
+	if err := os.WriteFile(knob, []byte("0"), 0); err != nil {
+		return false, fmt.Errorf("write %s: %w", knob, err)
+	}
+	return true, nil
+}
+
+// SetThinPoolDiscards switches how the thin pool vgName/poolName handles discard:
+// `lvchange --discards <mode>`. Switching between passdown and nopassdown works
+// on an active pool with volumes in use.
+func (commands) SetThinPoolDiscards(ctx context.Context, vgName, poolName, mode string) (string, error) {
+	var stdErr bytes.Buffer
+	args := []string{"lvchange", "--discards", mode, vgName + "/" + poolName}
+	cmd := lvmCommandContext(ctx, args)
+	cmd.Stderr = &stdErr
+
+	if err := cmd.Run(); err != nil {
+		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stdErr: %s", cmd.String(), err, stdErr.String())
 	}
 	return cmd.String(), nil
 }

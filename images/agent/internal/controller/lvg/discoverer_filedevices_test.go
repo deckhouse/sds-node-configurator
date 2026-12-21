@@ -480,6 +480,10 @@ func TestLVMVolumeGroupDiscoverReconcile_KeepsStatusWhenALoopPVCannotBeRead(t *t
 		Return("losetup -O BACK-FILE", internal.LoopBackingFile{}, errors.New("context deadline exceeded")).AnyTimes()
 	mc.EXPECT().GetFilesystemSpace(gomock.Any(), gomock.Any()).
 		Return("stat -f", internal.FilesystemSpace{AvailableBytes: 1 << 40, TotalBytes: 1 << 40}, nil).AnyTimes()
+	// The end-of-pass upkeep of the backing file (keepFileDevicesBacked).
+	mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), gomock.Any()).Return("losetup -j", "/dev/loop3", nil).AnyTimes()
+	mc.EXPECT().DisableLoopDiscard(gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
+	mc.EXPECT().FillFileHoles(gomock.Any(), gomock.Any()).Return(internal.HoleFill{Measured: true}, nil).AnyTimes()
 
 	d := NewDiscoverer(cl, UncachedReader{Reader: cl}, logger.NewNop(), monitoring.GetMetrics(node), sdsCache, mc, nil, DiscovererConfig{
 		NodeName:                node,

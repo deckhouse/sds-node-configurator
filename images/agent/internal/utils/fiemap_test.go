@@ -26,6 +26,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
+
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
 )
 
 const mib = int64(1) << 20
@@ -132,7 +134,7 @@ func TestOpenInHostRoot_ResolvesSymlinksInsideTheRoot(t *testing.T) {
 	hostRoot = root
 	t.Cleanup(func() { hostRoot = saved })
 
-	f, err := openInHostRoot("/var/lib/files/backing.img")
+	f, err := openInHostRoot("/var/lib/files/backing.img", unix.O_RDONLY)
 	if err != nil && errors.Is(err, unix.ENOSYS) {
 		t.Skip("openat2 is not available on this kernel")
 	}
@@ -143,7 +145,7 @@ func TestOpenInHostRoot_ResolvesSymlinksInsideTheRoot(t *testing.T) {
 	require.NoError(t, unix.Fstat(int(f.Fd()), &st))
 	require.Equal(t, int64(1), st.Size)
 
-	_, err = openInHostRoot("/var/lib/files/absent.img")
+	_, err = openInHostRoot("/var/lib/files/absent.img", unix.O_RDONLY)
 	require.ErrorIs(t, err, unix.ENOENT)
 }
 
@@ -187,4 +189,84 @@ func TestHostFileHasHoles_ListsAFileBelowTheRoot(t *testing.T) {
 	require.False(t, holes)
 	require.Eventually(t, func() bool { return len(holeChecks) == 0 }, time.Second, time.Millisecond,
 		"the slot is released once the check is done")
+}
+
+// Holes are listed as ranges, in order, with the delayed tail of the file
+// counted too; the limit stops the listing and says there is more.
+func TestFileHoles_ListsTheRanges(t *testing.T) {
+	f := tempFile(t)
+	fd := int(f.Fd())
+	require.NoError(t, unix.Fallocate(fd, 0, 0, 8*mib))
+	for _, off := range []int64{1, 3, 5} {
+		if err := unix.Fallocate(fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, off*mib, mib); err != nil {
+			t.Skipf("punching holes is not supported here: %v", err)
+		}
+	}
+	require.NoError(t, f.Truncate(10*mib))
+
+	holes, more, err := fileHoles(context.Background(), f, 10*mib, 10)
+	require.NoError(t, err)
+	require.False(t, more)
+	require.Equal(t, []fileRange{
+		{Offset: 1 * mib, Length: mib},
+		{Offset: 3 * mib, Length: mib},
+		{Offset: 5 * mib, Length: mib},
+		{Offset: 8 * mib, Length: 2 * mib},
+	}, holes)
+
+	holes, more, err = fileHoles(context.Background(), f, 10*mib, 2)
+	require.NoError(t, err)
+	require.True(t, more)
+	require.Len(t, holes, 2)
+}
+
+// Filling allocates every hole, keeps the length, and reports what it found and
+// what is left.
+func TestFillHostFileHoles(t *testing.T) {
+	f := tempFile(t)
+	fd := int(f.Fd())
+	require.NoError(t, unix.Fallocate(fd, 0, 0, 8*mib))
+	if err := unix.Fallocate(fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, 2*mib, 3*mib); err != nil {
+		t.Skipf("punching holes is not supported here: %v", err)
+	}
+
+	saved := hostRoot
+	hostRoot = filepath.Dir(f.Name())
+	t.Cleanup(func() { hostRoot = saved })
+
+	fill, err := fillHostFileHoles(context.Background(), "/"+filepath.Base(f.Name()))
+	if err != nil && errors.Is(err, unix.ENOSYS) {
+		t.Skip("openat2 is not available on this kernel")
+	}
+	require.NoError(t, err)
+	require.Equal(t, 3*mib, fill.UnbackedBefore)
+	require.Zero(t, fill.UnbackedAfter)
+	require.False(t, fill.MoreThanListed)
+	require.True(t, fill.Measured)
+
+	var st unix.Stat_t
+	require.NoError(t, unix.Fstat(fd, &st))
+	require.Equal(t, 8*mib, st.Size, "the length does not change")
+
+	holes, err := fileHasHoles(context.Background(), f, 8*mib)
+	require.NoError(t, err)
+	require.False(t, holes)
+	require.Eventually(t, func() bool { return len(holeChecks) == 0 }, time.Second, time.Millisecond)
+}
+
+// A backing file that is already fully allocated is left as it is.
+func TestFillHostFileHoles_NothingToDo(t *testing.T) {
+	f := tempFile(t)
+	require.NoError(t, unix.Fallocate(int(f.Fd()), 0, 0, 4*mib))
+
+	saved := hostRoot
+	hostRoot = filepath.Dir(f.Name())
+	t.Cleanup(func() { hostRoot = saved })
+
+	fill, err := fillHostFileHoles(context.Background(), "/"+filepath.Base(f.Name()))
+	if err != nil && errors.Is(err, unix.ENOSYS) {
+		t.Skip("openat2 is not available on this kernel")
+	}
+	require.NoError(t, err)
+	require.Equal(t, internal.HoleFill{Measured: true}, fill)
 }

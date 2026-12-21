@@ -241,6 +241,21 @@ func (mr *MockCommandsMockRecorder) DetachLoopDevice(ctx, loopDev any) *gomock.C
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DetachLoopDevice", reflect.TypeOf((*MockCommands)(nil).DetachLoopDevice), ctx, loopDev)
 }
 
+// DisableLoopDiscard mocks base method.
+func (m *MockCommands) DisableLoopDiscard(ctx context.Context, loopDev string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DisableLoopDiscard", ctx, loopDev)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DisableLoopDiscard indicates an expected call of DisableLoopDiscard.
+func (mr *MockCommandsMockRecorder) DisableLoopDiscard(ctx, loopDev any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DisableLoopDiscard", reflect.TypeOf((*MockCommands)(nil).DisableLoopDiscard), ctx, loopDev)
+}
+
 // EnsureFileDeviceDirectory mocks base method.
 func (m *MockCommands) EnsureFileDeviceDirectory(ctx context.Context, directory string) (string, error) {
 	m.ctrl.T.Helper()
@@ -299,6 +314,21 @@ func (m *MockCommands) ExtendVG(vgName string, paths []string) (string, error) {
 func (mr *MockCommandsMockRecorder) ExtendVG(vgName, paths any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExtendVG", reflect.TypeOf((*MockCommands)(nil).ExtendVG), vgName, paths)
+}
+
+// FillFileHoles mocks base method.
+func (m *MockCommands) FillFileHoles(ctx context.Context, path string) (internal.HoleFill, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "FillFileHoles", ctx, path)
+	ret0, _ := ret[0].(internal.HoleFill)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// FillFileHoles indicates an expected call of FillFileHoles.
+func (mr *MockCommandsMockRecorder) FillFileHoles(ctx, path any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FillFileHoles", reflect.TypeOf((*MockCommands)(nil).FillFileHoles), ctx, path)
 }
 
 // FindLoopDeviceByFile mocks base method.
@@ -741,6 +771,21 @@ func (m *MockCommands) SetLoopDirectIO(ctx context.Context, loopDev string) (str
 func (mr *MockCommandsMockRecorder) SetLoopDirectIO(ctx, loopDev any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetLoopDirectIO", reflect.TypeOf((*MockCommands)(nil).SetLoopDirectIO), ctx, loopDev)
+}
+
+// SetThinPoolDiscards mocks base method.
+func (m *MockCommands) SetThinPoolDiscards(ctx context.Context, vgName, poolName, mode string) (string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetThinPoolDiscards", ctx, vgName, poolName, mode)
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// SetThinPoolDiscards indicates an expected call of SetThinPoolDiscards.
+func (mr *MockCommandsMockRecorder) SetThinPoolDiscards(ctx, vgName, poolName, mode any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetThinPoolDiscards", reflect.TypeOf((*MockCommands)(nil).SetThinPoolDiscards), ctx, vgName, poolName, mode)
 }
 
 // SetupLoopDevice mocks base method.

@@ -147,6 +147,24 @@ type FileUsage struct {
 	HasHoles bool
 }
 
+// HoleFill is what one pass of filling the holes of a backing file found and
+// left behind.
+type HoleFill struct {
+	// UnbackedBefore is how many bytes of the file were not backed by an extent
+	// when the pass started.
+	UnbackedBefore int64
+	// UnbackedAfter is how many are still not backed: zero unless allocation
+	// failed, typically for want of space on the filesystem.
+	UnbackedAfter int64
+	// MoreThanListed is set when the file had more holes than one listing holds;
+	// both figures then cover only the listed ones.
+	MoreThanListed bool
+	// Measured is set when UnbackedAfter comes from a listing that succeeded.
+	// Without it UnbackedAfter is zero for want of an answer, not because the
+	// file has no holes left.
+	Measured bool
+}
+
 // FilesystemSpace is what one `stat -f` reports about the filesystem holding a
 // directory the agent is about to allocate a backing file in.
 type FilesystemSpace struct {
@@ -257,6 +275,7 @@ type LVData struct {
 	ThinID          string            `json:"thin_id"`
 	MetadataLv      string            `json:"metadata_lv"`
 	LVDmPath        string            `json:"lv_dm_path"`
+	Discards        string            `json:"discards"`
 }
 
 func (lv LVData) GetUsedSize() (*resource.Quantity, error) {

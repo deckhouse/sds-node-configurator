@@ -61,7 +61,7 @@ func TestUpdateFileDeviceMetrics(t *testing.T) {
 		AllocatedBytes: 10 << 30,
 	}}
 
-	m.UpdateFileDeviceMetrics(lvgs, usage)
+	m.UpdateFileDeviceMetrics(lvgs, usage, nil)
 
 	assert.Equal(t, 1, testutil.CollectAndCount(fileDeviceSizeBytes))
 	assert.Equal(t, float64(1069547520),
@@ -87,14 +87,14 @@ func TestUpdateFileDeviceMetrics_DropsStaleSeries(t *testing.T) {
 			v1alpha1.LVMVolumeGroupFileDevice{Name: "d1", Size: resource.MustParse("1Gi")}),
 		"vg-b": fileDeviceLVG("lvg-b", "vg-b",
 			v1alpha1.LVMVolumeGroupFileDevice{Name: "d1", Size: resource.MustParse("1Gi")}),
-	}, []FileDeviceDirectoryUsage{{Directory: dir, FreeBytes: 1 << 30, Known: true, AllocatedBytes: 2 << 30}})
+	}, []FileDeviceDirectoryUsage{{Directory: dir, FreeBytes: 1 << 30, Known: true, AllocatedBytes: 2 << 30}}, nil)
 	assert.Equal(t, 2, testutil.CollectAndCount(fileDeviceSizeBytes))
 
 	// lvg-b is deleted, and with it the last user of the directory.
 	m.UpdateFileDeviceMetrics(map[string]v1alpha1.LVMVolumeGroup{
 		"vg-a": fileDeviceLVG("lvg-a", "vg-a",
 			v1alpha1.LVMVolumeGroupFileDevice{Name: "d1", Size: resource.MustParse("1Gi")}),
-	}, nil)
+	}, nil, nil)
 
 	assert.Equal(t, 1, testutil.CollectAndCount(fileDeviceSizeBytes), "lvg-b's series must be dropped")
 	assert.Equal(t, 0, testutil.CollectAndCount(fileDevicesDirectoryFreeBytes))
@@ -113,10 +113,10 @@ func TestUpdateFileDeviceMetrics_UnknownFreeSpaceKeepsPreviousSample(t *testing.
 
 	m.UpdateFileDeviceMetrics(lvgs, []FileDeviceDirectoryUsage{
 		{Directory: dir, FreeBytes: 7 << 30, Known: true, AllocatedBytes: 1 << 30},
-	})
+	}, nil)
 	m.UpdateFileDeviceMetrics(lvgs, []FileDeviceDirectoryUsage{
 		{Directory: dir, Known: false, AllocatedBytes: 1 << 30},
-	})
+	}, nil)
 
 	assert.Equal(t, float64(7<<30),
 		testutil.ToFloat64(fileDevicesDirectoryFreeBytes.WithLabelValues(testNode, dir)),
@@ -133,7 +133,35 @@ func TestUpdateFileDeviceMetrics_SkipsNamelessDevices(t *testing.T) {
 		"vg-a": fileDeviceLVG("lvg-a", "vg-a",
 			v1alpha1.LVMVolumeGroupFileDevice{Name: "", Size: resource.MustParse("1Gi")},
 			v1alpha1.LVMVolumeGroupFileDevice{Name: "d1", Size: resource.MustParse("1Gi")}),
-	}, nil)
+	}, nil, nil)
 
 	assert.Equal(t, 1, testutil.CollectAndCount(fileDeviceSizeBytes))
+}
+
+// The unbacked figure is published per file device, kept when a pass could not
+// measure it, and dropped with the file device.
+func TestUpdateFileDeviceMetrics_UnbackedBytes(t *testing.T) {
+	fileDeviceSizeBytes.Reset()
+	fileDeviceUnbackedBytes.Reset()
+
+	m := GetMetrics(testNode)
+	lvgs := map[string]v1alpha1.LVMVolumeGroup{
+		"vg-a": fileDeviceLVG("lvg-a", "vg-a",
+			v1alpha1.LVMVolumeGroupFileDevice{Name: "d1", Size: resource.MustParse("1Gi")}),
+	}
+
+	m.UpdateFileDeviceMetrics(lvgs, nil, []FileDeviceBacking{{LVGName: "lvg-a", VGName: "vg-a", FileDevice: "d1", UnbackedBytes: 4 << 20}})
+	assert.Equal(t, float64(4<<20), testutil.ToFloat64(fileDeviceUnbackedBytes.WithLabelValues(testNode, "lvg-a", "vg-a", "d1")))
+
+	// Not measured this pass: the previous sample stands.
+	m.UpdateFileDeviceMetrics(lvgs, nil, nil)
+	assert.Equal(t, float64(4<<20), testutil.ToFloat64(fileDeviceUnbackedBytes.WithLabelValues(testNode, "lvg-a", "vg-a", "d1")))
+
+	// A figure for a file device that is not on the node is not published.
+	m.UpdateFileDeviceMetrics(lvgs, nil, []FileDeviceBacking{{LVGName: "lvg-x", VGName: "vg-x", FileDevice: "d9", UnbackedBytes: 1}})
+	assert.Equal(t, 1, testutil.CollectAndCount(fileDeviceUnbackedBytes))
+
+	// The file device is gone: so is its series.
+	m.UpdateFileDeviceMetrics(map[string]v1alpha1.LVMVolumeGroup{}, nil, nil)
+	assert.Equal(t, 0, testutil.CollectAndCount(fileDeviceUnbackedBytes))
 }

@@ -219,6 +219,16 @@ var (
 		Help:      "Size of the physical volume created on a spec.fileDevices backing file, in bytes.",
 	}, []string{"node", "lvg_name", "volume_group", "file_device"})
 
+	// The part of a backing file that is not backed by the filesystem: a hole
+	// punched by discard that the agent could not allocate again, usually for
+	// want of space. Anything above zero means a write through the loop device
+	// into that part can fail with ENOSPC under the Volume Group.
+	fileDeviceUnbackedBytes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "file_device_unbacked_bytes",
+		Help:      "Bytes of a spec.fileDevices backing file not backed by the filesystem (holes the agent could not allocate again).",
+	}, []string{"node", "lvg_name", "volume_group", "file_device"})
+
 	fileDevicesDirectoryFreeBytes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespace,
 		Name:      "file_devices_directory_free_bytes",
@@ -371,6 +381,7 @@ func init() {
 	metrics.Registry.MustRegister(lvgThinPoolAllocationLimitBytes)
 	metrics.Registry.MustRegister(lvmActivationTotal)
 	metrics.Registry.MustRegister(fileDeviceSizeBytes)
+	metrics.Registry.MustRegister(fileDeviceUnbackedBytes)
 	metrics.Registry.MustRegister(fileDevicesDirectoryFreeBytes)
 	metrics.Registry.MustRegister(fileDevicesDirectoryAllocatedBytes)
 	metrics.Registry.MustRegister(fileDevicesDirectoryTotalBytes)
@@ -918,6 +929,15 @@ type FileDeviceDirectoryUsage struct {
 	AllocatedBytes int64
 }
 
+// FileDeviceBacking is how much of one backing file is not backed by the
+// filesystem, as the last discovery pass left it.
+type FileDeviceBacking struct {
+	LVGName       string
+	VGName        string
+	FileDevice    string
+	UnbackedBytes int64
+}
+
 // UpdateFileDeviceMetrics publishes per-file-device sizes and, per directory,
 // how much of the filesystem the module has taken and how much is left.
 //
@@ -927,7 +947,10 @@ type FileDeviceDirectoryUsage struct {
 // time, but nothing watches that filesystem afterwards, and anything else on the
 // node can fill it. That failure is node-level (kubelet DiskPressure eviction),
 // so it needs to be visible before it happens rather than diagnosed after.
-func (m *Metrics) UpdateFileDeviceMetrics(lvgs map[string]v1alpha1.LVMVolumeGroup, usage []FileDeviceDirectoryUsage) {
+//
+// backing carries the unbacked bytes of the file devices that were measured this
+// pass; a file device missing from it keeps its previous sample.
+func (m *Metrics) UpdateFileDeviceMetrics(lvgs map[string]v1alpha1.LVMVolumeGroup, usage []FileDeviceDirectoryUsage, backing []FileDeviceBacking) {
 	currentDevs := make(map[string]bool)
 	currentDirs := make(map[string]bool)
 
@@ -951,6 +974,14 @@ func (m *Metrics) UpdateFileDeviceMetrics(lvgs map[string]v1alpha1.LVMVolumeGrou
 		}
 	}
 
+	for _, b := range backing {
+		if !currentDevs[m.node+":"+b.LVGName+":"+b.VGName+":"+b.FileDevice] {
+			continue
+		}
+		fileDeviceUnbackedBytes.WithLabelValues(m.node, b.LVGName, b.VGName, b.FileDevice).
+			Set(float64(b.UnbackedBytes))
+	}
+
 	for _, u := range usage {
 		currentDirs[m.node+":"+u.Directory] = true
 		fileDevicesDirectoryAllocatedBytes.WithLabelValues(m.node, u.Directory).
@@ -970,6 +1001,7 @@ func (m *Metrics) UpdateFileDeviceMetrics(lvgs map[string]v1alpha1.LVMVolumeGrou
 		if !currentDevs[key] {
 			if parts := strings.SplitN(key, ":", 4); len(parts) == 4 {
 				fileDeviceSizeBytes.DeleteLabelValues(parts[0], parts[1], parts[2], parts[3])
+				fileDeviceUnbackedBytes.DeleteLabelValues(parts[0], parts[1], parts[2], parts[3])
 			}
 		}
 	}
