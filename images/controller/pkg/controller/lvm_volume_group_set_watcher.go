@@ -22,6 +22,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
@@ -214,7 +215,12 @@ func shouldLVGSetWatcherReconcileUpdateEvent(oldLVG, newLVG *v1alpha1.LVMVolumeG
 // LVMVolumeGroup a set acts on: an edit of its spec, which the set brings back
 // to the template, and a change of its phase, which the set counts.
 func shouldLVGSetWatcherReconcileLVGUpdateEvent(oldLVG, newLVG *v1alpha1.LVMVolumeGroup) bool {
-	return oldLVG.Generation != newLVG.Generation || oldLVG.Status.Phase != newLVG.Status.Phase
+	oldUID, oldMarked := oldLVG.Labels[v1alpha1.LocalStorageClassUIDLabel]
+	newUID, newMarked := newLVG.Labels[v1alpha1.LocalStorageClassUIDLabel]
+	// The class label decides which set a group belongs to (ownedByAnotherClass),
+	// and labels do not move the generation.
+	return oldLVG.Generation != newLVG.Generation || oldLVG.Status.Phase != newLVG.Status.Phase ||
+		oldMarked != newMarked || oldUID != newUID
 }
 
 // lvgSetRequestsForLVG returns the sets whose template names the Volume Group of
@@ -282,7 +288,7 @@ func reconcileLVMVolumeGroupSet(ctx context.Context, cl client.Client, lvgReader
 	log.Debug(fmt.Sprintf("the LVMVolumeGroupSet %s nodes are valid", lvgSet.Name))
 
 	log.Debug(fmt.Sprintf("tries to provide LVMVolumeGroups by the LVMVolumeGroupSet %s", lvgSet.Name))
-	err = provideLVMVolumeGroupsBySet(ctx, cl, lvgReader, log, metrics, lvgSet, nodes)
+	conflicts, err := provideLVMVolumeGroupsBySet(ctx, cl, lvgReader, log, metrics, lvgSet, nodes)
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to provide LVMVolumeGroups by LVMVolumeGroupSet %s", lvgSet.Name), logger.Err(err))
 		updErr := updateLVMVolumeGroupSetPhaseIfNeeded(ctx, cl, lvgReader, recorder, log, lvgSet, phaseNotCreated, err.Error())
@@ -293,6 +299,16 @@ func reconcileLVMVolumeGroupSet(ctx context.Context, cl client.Client, lvgReader
 	}
 	log.Debug(fmt.Sprintf("successfully provided LVMVolumeGroups by the LVMVolumeGroupSet %s", lvgSet.Name))
 
+	if len(conflicts) > 0 {
+		// A group of another LocalStorageClass sits where the set would keep
+		// its own. It is left alone, and nothing is created next to it: the agent
+		// would refuse a second LVMVolumeGroup for the same Volume Group anyway.
+		// Only a human can tell which of the two is meant to be there.
+		reason := "LVMVolumeGroups of another LocalStorageClass are where the set keeps its own, and are not taken over: " + strings.Join(conflicts, "; ")
+		log.Warn(fmt.Sprintf("the LVMVolumeGroupSet %s: %s", lvgSet.Name, reason))
+		return false, updateLVMVolumeGroupSetPhaseIfNeeded(ctx, cl, lvgReader, recorder, log, lvgSet, phaseNotCreated, reason)
+	}
+
 	err = updateLVMVolumeGroupSetPhaseIfNeeded(ctx, cl, lvgReader, recorder, log, lvgSet, phaseCreated, "")
 	if err != nil {
 		return false, err
@@ -301,25 +317,27 @@ func reconcileLVMVolumeGroupSet(ctx context.Context, cl client.Client, lvgReader
 	return false, nil
 }
 
-func provideLVMVolumeGroupsBySet(ctx context.Context, cl client.Client, lvgReader client.Reader, log logger.Logger, metrics monitoring.Metrics, lvgSet *v1alpha1.LVMVolumeGroupSet, nodes map[string]v1.Node) error {
+// provideLVMVolumeGroupsBySet brings the set's LVMVolumeGroups in line with it
+// and returns, one per node, the groups of another LocalStorageClass it found
+// where it keeps its own (see ownedByAnotherClass).
+func provideLVMVolumeGroupsBySet(ctx context.Context, cl client.Client, lvgReader client.Reader, log logger.Logger, metrics monitoring.Metrics, lvgSet *v1alpha1.LVMVolumeGroupSet, nodes map[string]v1.Node) ([]string, error) {
 	//nolint:gocritic
 	switch lvgSet.Spec.Strategy {
 	case strategyPerNode:
 		log.Debug(fmt.Sprintf("the LVMVolumeGroupSet %s has strategy %s, tries to provide the LVMVolumeGroups", lvgSet.Name, strategyPerNode))
-		err := provideLVMVolumeGroupsPerNode(ctx, cl, lvgReader, log, metrics, lvgSet, nodes)
+		conflicts, err := provideLVMVolumeGroupsPerNode(ctx, cl, lvgReader, log, metrics, lvgSet, nodes)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to provide LVMVolumeGroups by the LVMVolumeGroupSet %s with strategy %s", lvgSet.Name, strategyPerNode), logger.Err(err))
-			return err
+			return nil, err
 		}
 		log.Debug(fmt.Sprintf("successfully provided LVMVolumeGroups by the LVMVolumeGroupSet %s with strategy %s", lvgSet.Name, strategyPerNode))
+		return conflicts, nil
 	default:
-		return fmt.Errorf("LVMVolumeGroupSet %s strategy %s is not implemented", lvgSet.Name, lvgSet.Spec.Strategy)
+		return nil, fmt.Errorf("LVMVolumeGroupSet %s strategy %s is not implemented", lvgSet.Name, lvgSet.Spec.Strategy)
 	}
-
-	return nil
 }
 
-func provideLVMVolumeGroupsPerNode(ctx context.Context, cl client.Client, lvgReader client.Reader, log logger.Logger, metrics monitoring.Metrics, lvgSet *v1alpha1.LVMVolumeGroupSet, nodes map[string]v1.Node) error {
+func provideLVMVolumeGroupsPerNode(ctx context.Context, cl client.Client, lvgReader client.Reader, log logger.Logger, metrics monitoring.Metrics, lvgSet *v1alpha1.LVMVolumeGroupSet, nodes map[string]v1.Node) ([]string, error) {
 	// The LVMVolumeGroups are read past the cache. The set is reconciled again on
 	// the events of the groups it has just created, and a cache that has not seen
 	// all of them yet would have it create a second group on the same node.
@@ -327,11 +345,12 @@ func provideLVMVolumeGroupsPerNode(ctx context.Context, cl client.Client, lvgRea
 	currentLVGs, err := GetLVMVolumeGroups(ctx, lvgReader, metrics)
 	if err != nil {
 		log.Error("unable to get LVMVolumeGroups", logger.Err(err))
-		return err
+		return nil, err
 	}
 	log.Debug("successfully got LVMVolumeGroups")
 	log.Trace(fmt.Sprintf("current LVMVolumeGroups: %+v", currentLVGs))
 
+	var conflicts []string
 	for _, nodeName := range slices.Sorted(maps.Keys(nodes)) {
 		configuredLVG := configureLVGBySet(lvgSet, nodes[nodeName])
 		log.Trace(fmt.Sprintf("configurated LVMVolumeGroup: %+v", configuredLVG))
@@ -342,11 +361,16 @@ func provideLVMVolumeGroupsPerNode(ctx context.Context, cl client.Client, lvgRea
 			updated, err := updateLVMVolumeGroupByConfiguredFromSet(ctx, cl, currentLVG, configuredLVG)
 			if err != nil {
 				log.Error(fmt.Sprintf("unable to update the LVMVolumeGroup %s", currentLVG.Name), logger.Err(err))
-				return err
+				return nil, err
 			}
 			if updated {
 				log.Info(fmt.Sprintf("LVMVolumeGroup %s has been successfully updated", currentLVG.Name))
 			}
+			continue
+		}
+		if foreign := findLVGOfAnotherClass(configuredLVG, currentLVGs); foreign != nil {
+			conflicts = append(conflicts, fmt.Sprintf("%s on the node %s (local-storage-class-uid %q)",
+				foreign.Name, nodeName, foreign.Labels[v1alpha1.LocalStorageClassUIDLabel]))
 			continue
 		}
 
@@ -355,7 +379,7 @@ func provideLVMVolumeGroupsPerNode(ctx context.Context, cl client.Client, lvgRea
 		err = createLVMVolumeGroup(ctx, cl, configuredLVG)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to create the LVMVolumeGroup %s", configuredLVG.Name), logger.Err(err))
-			return err
+			return nil, err
 		}
 		currentLVGs[configuredLVG.Name] = *configuredLVG
 		log.Info(fmt.Sprintf("the LVMVolumeGroup %s has been created", configuredLVG.Name))
@@ -365,20 +389,50 @@ func provideLVMVolumeGroupsPerNode(ctx context.Context, cl client.Client, lvgRea
 	err = updateLVMVolumeGroupSetLVGsIfNeeded(ctx, cl, lvgReader, log, lvgSet, currentLVGs, nodes)
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to update the LVMVolumeGroupSet %s status", lvgSet.Name), logger.Err(err))
-		return err
+		return nil, err
 	}
 
-	return nil
+	return conflicts, nil
 }
 
+// matchConfiguredLVGWithExistingOne finds the LVMVolumeGroup the set keeps where
+// lvg is configured: on its node, for its Volume Group, and not of another
+// LocalStorageClass.
 func matchConfiguredLVGWithExistingOne(lvg *v1alpha1.LVMVolumeGroup, lvgs map[string]v1alpha1.LVMVolumeGroup) *v1alpha1.LVMVolumeGroup {
 	for _, l := range lvgs {
-		if l.Spec.Local.NodeName == lvg.Spec.Local.NodeName && l.Spec.ActualVGNameOnTheNode == lvg.Spec.ActualVGNameOnTheNode {
+		if sameVolumeGroup(&l, lvg) && !ownedByAnotherClass(&l, lvg.Labels) {
 			return &l
 		}
 	}
 
 	return nil
+}
+
+// findLVGOfAnotherClass finds an LVMVolumeGroup where lvg is configured that
+// belongs to another LocalStorageClass.
+func findLVGOfAnotherClass(lvg *v1alpha1.LVMVolumeGroup, lvgs map[string]v1alpha1.LVMVolumeGroup) *v1alpha1.LVMVolumeGroup {
+	for _, name := range slices.Sorted(maps.Keys(lvgs)) {
+		l := lvgs[name]
+		if sameVolumeGroup(&l, lvg) && ownedByAnotherClass(&l, lvg.Labels) {
+			return &l
+		}
+	}
+	return nil
+}
+
+func sameVolumeGroup(a, b *v1alpha1.LVMVolumeGroup) bool {
+	return a.Spec.Local.NodeName == b.Spec.Local.NodeName && a.Spec.ActualVGNameOnTheNode == b.Spec.ActualVGNameOnTheNode
+}
+
+// ownedByAnotherClass reports whether existing is marked as the storage of a
+// LocalStorageClass other than the one the set's labels name (or none): the
+// set's own match by node and Volume Group name is not enough to take it over.
+// A class deleted and created again under its name has another UID, so its
+// set does not pick up the groups (and Retain volumes) of the old one. An
+// LVMVolumeGroup without the label is matched as before.
+func ownedByAnotherClass(existing *v1alpha1.LVMVolumeGroup, setLabels map[string]string) bool {
+	uid, marked := existing.Labels[v1alpha1.LocalStorageClassUIDLabel]
+	return marked && uid != setLabels[v1alpha1.LocalStorageClassUIDLabel]
 }
 
 // updateLVMVolumeGroupByConfiguredFromSet brings the fields the set manages back
@@ -485,6 +539,9 @@ func setLVMVolumeGroupSetLVGs(lvgSet *v1alpha1.LVMVolumeGroupSet, lvgs map[strin
 		// gave back to a new group may now stand for one on another node.
 		if lvg, exists := lvgs[entry.LVMVolumeGroupName]; exists {
 			if _, onNode := existingNodes[lvg.Spec.Local.NodeName]; !onNode {
+				continue
+			}
+			if ownedByAnotherClass(&lvg, lvgSet.Spec.LVGTemplate.Metadata.Labels) {
 				continue
 			}
 			listed = append(listed, v1alpha1.LVMVolumeGroupSetStatusLVG{

@@ -453,6 +453,8 @@ spec:
 
 The controller keeps the `thinPools`, `blockDeviceSelector` and `fileDevices` fields of the created resources in line with the template, and recreates a resource of the set that is deleted while its node still matches the selector. Deleting the set leaves its LVMVolumeGroup resources in place.
 
+The set takes over an LVMVolumeGroup it did not create when it finds one on its node for its `actualVGNameOnTheNode`. The exception is a resource labelled `storage.deckhouse.io/local-storage-class-uid` with a value other than the one in the set's template (or labelled while the template is not): it belongs to another LocalStorageClass, possibly one deleted and created again under the same name, and may hold its volumes. The set leaves it alone, creates nothing on that node and reports it with the `NotCreated` phase, naming the resource. Remove or relabel the resource to let the set take the node.
+
 The `CURRENT LVG COUNT`, `DESIRED LVG COUNT` and `READY LVG COUNT` columns of `d8 k get lvgset` show how many LVMVolumeGroup resources the set has, how many nodes match the selector, and how many of the resources are in the `Ready` phase.
 
 ## How do I make storage on a new node come up by itself?

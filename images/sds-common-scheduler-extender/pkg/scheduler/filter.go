@@ -176,7 +176,11 @@ func (s *scheduler) filter(w http.ResponseWriter, r *http.Request) {
 	}
 
 	servingLog.Debug("starts to filter the nodes from the request")
-	filteredNodes, err := filterNodes(ctx, servingLog, s.client, s.cache, &nodeNames, nodes, managedPVCs, scUsedByPVCs, pvcRequests)
+	// One reading of every LocalStorageClass for the whole request: the filter
+	// and the reservations below see the same list, and a Pod with many PVCs of
+	// one class does not read it once per PVC.
+	cl := withLocalStorageClassSnapshot(s.client)
+	filteredNodes, err := filterNodes(ctx, servingLog, cl, s.cache, &nodeNames, nodes, managedPVCs, scUsedByPVCs, pvcRequests)
 	if err != nil {
 		servingLog.Error("unable to filter the nodes", logger.Err(err))
 		writeFailAllNodesResponse(w, servingLog, nodeNames, fmt.Sprintf("unable to filter nodes: %s", err))
@@ -191,7 +195,7 @@ func (s *scheduler) filter(w http.ResponseWriter, r *http.Request) {
 		servingLog.Debug("dry run: reservations are not created")
 	} else {
 		servingLog.Debug("starts to create reservations")
-		err = createReservations(ctx, servingLog, s.client, s.cache, filteredNodes.NodeNames, managedPVCs, scUsedByPVCs, pvcRequests)
+		err = createReservations(ctx, servingLog, cl, s.cache, filteredNodes.NodeNames, managedPVCs, scUsedByPVCs, pvcRequests)
 		if err != nil {
 			servingLog.Error("unable to create reservations", logger.Err(err))
 			http.Error(w, "internal server error", http.StatusInternalServerError)
@@ -284,8 +288,8 @@ func filterNodes(
 
 	log.Debug(fmt.Sprintf("local PVCs count: %d, replicated PVCs count: %d", len(localPVCs), len(replicatedPVCs)))
 
-	// Get LVGs from StorageClasses only for local PVCs
-	var scLVGs map[string]SCLVMVolumeGroups
+	// The LVMVolumeGroups each local PVC may use
+	var pvcLVGs map[string]SCLVMVolumeGroups
 	var err error
 
 	if len(localPVCs) > 0 {
@@ -299,7 +303,7 @@ func filterNodes(
 			}
 		}
 
-		scLVGs, err = GetLVGsFromStorageClasses(localSCs)
+		pvcLVGs, err = LVGsForLocalPVCs(ctx, cl, localPVCs, localSCs)
 		if err != nil {
 			return nil, err
 		}
@@ -332,7 +336,7 @@ func filterNodes(
 
 			// === Filter for LOCAL PVCs ===
 			if len(localPVCs) > 0 {
-				ok, reason, localClaims := filterNodeForLocalPVCs(ctx, log, cl, nodeName, localPVCs, scLVGs, pvcRequests)
+				ok, reason, localClaims := filterNodeForLocalPVCs(ctx, log, cl, nodeName, localPVCs, pvcLVGs, pvcRequests)
 				if !ok && reason != "" {
 					failReasons = append(failReasons, fmt.Sprintf("[local] %s", reason))
 				}
@@ -394,7 +398,7 @@ func filterNodeForLocalPVCs(
 	cl client.Client,
 	nodeName string,
 	localPVCs map[string]*corev1.PersistentVolumeClaim,
-	scLVGs map[string]SCLVMVolumeGroups,
+	pvcLVGs map[string]SCLVMVolumeGroups,
 	pvcRequests map[string]PVCRequest,
 ) (bool, string, []poolClaim) {
 	// Get all LVGs on this node via field indexer
@@ -412,7 +416,7 @@ func filterNodeForLocalPVCs(
 	claims := make([]poolClaim, 0, len(localPVCs))
 	for _, pvc := range localPVCs {
 		// Find the matching LVG between node and SC
-		commonLVG := findMatchedSCLVG(nodeLVGs, scLVGs[*pvc.Spec.StorageClassName])
+		commonLVG := findMatchedSCLVG(nodeLVGs, pvcLVGs[pvc.Name])
 		if commonLVG == nil {
 			return false, fmt.Sprintf("unable to match Storage Class's LVMVolumeGroup with the node's one, Storage Class: %s, node: %s", *pvc.Spec.StorageClassName, nodeName), nil
 		}
@@ -522,7 +526,7 @@ func createReservations(
 			continue
 		}
 
-		lvgsFromSC, err := ExtractLVGsFromSC(sc)
+		lvgsFromSC, err := LVGsForLocalPVC(ctx, cl, pvc, sc)
 		if err != nil {
 			return err
 		}

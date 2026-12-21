@@ -29,6 +29,8 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/deckhouse/sds-common-lib/logger"
@@ -872,10 +874,10 @@ func getReplicatedStoragePoolForExtract(ctx context.Context, cl client.Client, r
 // --- SC LVG extraction helpers ---
 
 // GetLVGsFromStorageClasses gets LVMVolumeGroups from StorageClasses.
-func GetLVGsFromStorageClasses(scs map[string]*storagev1.StorageClass) (map[string]SCLVMVolumeGroups, error) {
+func GetLVGsFromStorageClasses(ctx context.Context, cl client.Reader, scs map[string]*storagev1.StorageClass) (map[string]SCLVMVolumeGroups, error) {
 	result := make(map[string]SCLVMVolumeGroups, len(scs))
 	for _, sc := range scs {
-		lvgs, err := ExtractLVGsFromSC(sc)
+		lvgs, err := ExtractLVGsFromSC(ctx, cl, sc)
 		if err != nil {
 			return nil, err
 		}
@@ -884,14 +886,54 @@ func GetLVGsFromStorageClasses(scs map[string]*storagev1.StorageClass) (map[stri
 	return result, nil
 }
 
-// ExtractLVGsFromSC extracts LVMVolumeGroups from StorageClass parameters.
-func ExtractLVGsFromSC(sc *storagev1.StorageClass) (SCLVMVolumeGroups, error) {
+// ExtractLVGsFromSC returns the LVMVolumeGroups of a StorageClass: from the
+// status of the LocalStorageClass it names (LocalStorageClassParamKey), and
+// otherwise from its own parameters.
+func ExtractLVGsFromSC(ctx context.Context, cl client.Reader, sc *storagev1.StorageClass) (SCLVMVolumeGroups, error) {
+	if name := sc.Parameters[consts.LocalStorageClassParamKey]; name != "" {
+		return lvgsFromLocalStorageClass(ctx, cl, name)
+	}
 	var lvmVolumeGroups SCLVMVolumeGroups
 	err := yaml.Unmarshal([]byte(sc.Parameters[consts.LVMVolumeGroupsParamKey]), &lvmVolumeGroups)
 	if err != nil {
 		return nil, err
 	}
 	return lvmVolumeGroups, nil
+}
+
+// localStorageClassGVK is read as unstructured: status.lvmVolumeGroups is newer
+// than the LocalStorageClass API this module builds against, and a typed read
+// would drop it.
+var localStorageClassGVK = schema.GroupVersionKind{Group: "storage.deckhouse.io", Version: "v1alpha1", Kind: "LocalStorageClass"}
+
+// lvgsFromLocalStorageClass reads status.lvmVolumeGroups of the LocalStorageClass
+// name: the Volume Groups new volumes of the class go to now. Read from the API
+// server, not from a cache: the list changes as nodes come and go.
+func lvgsFromLocalStorageClass(ctx context.Context, cl client.Reader, name string) (SCLVMVolumeGroups, error) {
+	lsc := &unstructured.Unstructured{}
+	lsc.SetGroupVersionKind(localStorageClassGVK)
+	if err := cl.Get(ctx, client.ObjectKey{Name: name}, lsc); err != nil {
+		return nil, fmt.Errorf("unable to get the LocalStorageClass %s the StorageClass refers to: %w", name, err)
+	}
+	items, _, err := unstructured.NestedSlice(lsc.Object, "status", "lvmVolumeGroups")
+	if err != nil {
+		return nil, fmt.Errorf("status.lvmVolumeGroups of the LocalStorageClass %s: %w", name, err)
+	}
+	out := make(SCLVMVolumeGroups, 0, len(items))
+	for i, item := range items {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("status.lvmVolumeGroups[%d] of the LocalStorageClass %s is not an object", i, name)
+		}
+		var lvg SCLVMVolumeGroup
+		lvg.Name, _, _ = unstructured.NestedString(m, "name")
+		lvg.Thin.PoolName, _, _ = unstructured.NestedString(m, "thin", "poolName")
+		if lvg.Name == "" {
+			return nil, fmt.Errorf("status.lvmVolumeGroups[%d] of the LocalStorageClass %s has no name", i, name)
+		}
+		out = append(out, lvg)
+	}
+	return out, nil
 }
 
 // --- LVG matching helpers ---

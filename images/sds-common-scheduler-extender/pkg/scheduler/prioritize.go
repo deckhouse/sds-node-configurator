@@ -154,7 +154,9 @@ func (s *scheduler) prioritize(w http.ResponseWriter, r *http.Request) {
 	replicatedPVCs := filterPVCsByProvisioner(managedPVCs, scUsedByPVCs, consts.SdsReplicatedVolumeProvisioner)
 	replicaLocations := buildReplicaLocations(ctx, servingLog, s.client, replicatedPVCs)
 
-	scoredNodes, err := scoreNodes(ctx, servingLog, s.client, s.cache, &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, replicaLocations, s.defaultDivisor)
+	// One reading of every LocalStorageClass for the whole request, as in filter.
+	cl := withLocalStorageClassSnapshot(s.client)
+	scoredNodes, err := scoreNodes(ctx, servingLog, cl, s.cache, &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, replicaLocations, s.defaultDivisor)
 	if err != nil {
 		servingLog.Error("unable to score nodes", logger.Err(err))
 		http.Error(w, "internal server error", http.StatusInternalServerError)
@@ -165,7 +167,7 @@ func (s *scheduler) prioritize(w http.ResponseWriter, r *http.Request) {
 	// Narrow reservations to the final node list (prioritize may receive fewer nodes than filter).
 	// A dry run leaves them as they are, TTL included.
 	if !inputData.DryRun {
-		narrowReservationsToFinalNodes(ctx, servingLog, s.client, s.cache, nodeNames, managedPVCs, scUsedByPVCs, pvcRequests)
+		narrowReservationsToFinalNodes(ctx, servingLog, cl, s.cache, nodeNames, managedPVCs, scUsedByPVCs, pvcRequests)
 	}
 
 	// Log response body at DEBUG level
@@ -229,7 +231,7 @@ func scoreNodes(
 	log.Debug(fmt.Sprintf("local PVCs count: %d, replicated PVCs count: %d", len(localPVCs), len(replicatedPVCs)))
 
 	// Get LVGs from StorageClasses only for local PVCs
-	var scLVGs map[string]SCLVMVolumeGroups
+	var pvcLVGs map[string]SCLVMVolumeGroups
 	var err error
 
 	if len(localPVCs) > 0 {
@@ -243,7 +245,7 @@ func scoreNodes(
 			}
 		}
 
-		scLVGs, err = GetLVGsFromStorageClasses(localSCs)
+		pvcLVGs, err = LVGsForLocalPVCs(ctx, cl, localPVCs, localSCs)
 		if err != nil {
 			return nil, err
 		}
@@ -287,7 +289,7 @@ func scoreNodes(
 					log.Error(fmt.Sprintf("unable to get LVGs for node %s", nodeName), logger.Err(err))
 				} else {
 					for _, pvc := range localPVCs {
-						commonLVG := findMatchedSCLVG(nodeLVGs, scLVGs[*pvc.Spec.StorageClassName])
+						commonLVG := findMatchedSCLVG(nodeLVGs, pvcLVGs[pvc.Name])
 						if commonLVG == nil {
 							log.Debug(fmt.Sprintf("unable to match local LVG for SC %s on node %s, scoring 0", *pvc.Spec.StorageClassName, nodeName))
 							pvcCount++
@@ -474,7 +476,7 @@ func narrowReservationsToFinalNodes(
 			continue
 		}
 
-		lvgsFromSC, err := ExtractLVGsFromSC(sc)
+		lvgsFromSC, err := LVGsForLocalPVC(ctx, cl, pvc, sc)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to extract LVGs from SC %s", sc.Name), logger.Err(err))
 			continue

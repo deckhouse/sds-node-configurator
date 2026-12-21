@@ -44,6 +44,13 @@ const (
 	DedicatedVolumeGroupAnnotation = "storage.deckhouse.io/dedicated-volume-group"
 	DedicatedVolumeGroupValue      = "true"
 
+	// LocalStorageClassUIDLabel marks an LVMVolumeGroupSet and the
+	// LVMVolumeGroups it creates as the storage of the LocalStorageClass with
+	// that UID. A set never takes over an LVMVolumeGroup that carries the label
+	// with another value, even on its node and under its Volume Group name: that
+	// group, and the volumes on it, belong to another class.
+	LocalStorageClassUIDLabel = "storage.deckhouse.io/local-storage-class-uid"
+
 	blockDeviceLabelPrefix                = "status.blockdevice.storage.deckhouse.io"
 	BlockDeviceTypeLabelKey               = blockDeviceLabelPrefix + "/type"
 	BlockDeviceFSTypeLabelKey             = blockDeviceLabelPrefix + "/fstype"

@@ -22,6 +22,12 @@ const (
 
 	LvmTypeParamKey         = "local.csi.storage.deckhouse.io/lvm-type"
 	LVMVolumeGroupsParamKey = "local.csi.storage.deckhouse.io/lvm-volume-groups"
+	// LocalStorageClassParamKey names, in place of LVMVolumeGroupsParamKey, the
+	// LocalStorageClass whose status.lvmVolumeGroups lists the Volume Groups of
+	// the StorageClass. A class that keeps its storage itself (spec.fileDevices)
+	// gains and loses nodes after its StorageClass exists, and the parameters of
+	// a StorageClass cannot change.
+	LocalStorageClassParamKey = "local.csi.storage.deckhouse.io/local-storage-class"
 
 	// PodExtraPVCsAnnotation lists, as a comma-separated value, the names of
 	// PersistentVolumeClaims a Pod needs taken into account when scheduling but

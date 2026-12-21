@@ -198,6 +198,17 @@ func TestShouldLVGSetWatcherReconcileLVGUpdateEvent(t *testing.T) {
 	statusDetail.Status.VGUuid = "uuid"
 	assert.False(t, shouldLVGSetWatcherReconcileLVGUpdateEvent(&base, &statusDetail),
 		"the agent rewrites the status of a group all the time; only its phase is the set's business")
+
+	marked := base
+	marked.Labels = map[string]string{v1alpha1.LocalStorageClassUIDLabel: "uid-a"}
+	assert.True(t, shouldLVGSetWatcherReconcileLVGUpdateEvent(&base, &marked), "the class label added")
+	assert.True(t, shouldLVGSetWatcherReconcileLVGUpdateEvent(&marked, &base), "the class label removed")
+	relabelled := base
+	relabelled.Labels = map[string]string{v1alpha1.LocalStorageClassUIDLabel: "uid-b"}
+	assert.True(t, shouldLVGSetWatcherReconcileLVGUpdateEvent(&marked, &relabelled), "the class label changed")
+	otherLabel := marked
+	otherLabel.Labels = map[string]string{v1alpha1.LocalStorageClassUIDLabel: "uid-a", "team": "x"}
+	assert.False(t, shouldLVGSetWatcherReconcileLVGUpdateEvent(&marked, &otherLabel))
 }
 
 func TestLVGSetRequestsForLVG(t *testing.T) {
@@ -224,7 +235,7 @@ func TestProvideLVMVolumeGroupsPerNodeRecreatesADeletedGroup(t *testing.T) {
 	require.NoError(t, cl.Create(ctx, lvgSet))
 	nodes := nodesByName("node-0", "node-1")
 
-	require.NoError(t, provideLVMVolumeGroupsPerNode(ctx, cl, cl, logger.NewNop(), monitoring.GetMetrics(""), lvgSet, nodes))
+	require.NoError(t, discardConflicts(provideLVMVolumeGroupsPerNode(ctx, cl, cl, logger.NewNop(), monitoring.GetMetrics(""), lvgSet, nodes)))
 	require.Equal(t, []v1alpha1.LVMVolumeGroupSetStatusLVG{
 		{LVMVolumeGroupName: "set-a-0", NodeName: "node-0"},
 		{LVMVolumeGroupName: "set-a-1", NodeName: "node-1"},
@@ -237,7 +248,7 @@ func TestProvideLVMVolumeGroupsPerNodeRecreatesADeletedGroup(t *testing.T) {
 	require.NoError(t, cl.Update(ctx, ready))
 	require.NoError(t, cl.Delete(ctx, &v1alpha1.LVMVolumeGroup{ObjectMeta: metav1.ObjectMeta{Name: "set-a-0"}}))
 
-	require.NoError(t, provideLVMVolumeGroupsPerNode(ctx, cl, cl, logger.NewNop(), monitoring.GetMetrics(""), lvgSet, nodes))
+	require.NoError(t, discardConflicts(provideLVMVolumeGroupsPerNode(ctx, cl, cl, logger.NewNop(), monitoring.GetMetrics(""), lvgSet, nodes)))
 
 	recreated := &v1alpha1.LVMVolumeGroup{}
 	require.NoError(t, cl.Get(ctx, client.ObjectKey{Name: "set-a-0"}, recreated))
