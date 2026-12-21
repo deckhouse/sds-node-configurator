@@ -31,11 +31,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	d8commonapi "github.com/deckhouse/sds-common-lib/api/v1alpha1"
 	"github.com/deckhouse/sds-common-lib/logger"
 	snc "github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 	"github.com/deckhouse/sds-node-configurator/images/sds-common-scheduler-extender/pkg/cache"
 	"github.com/deckhouse/sds-node-configurator/images/sds-common-scheduler-extender/pkg/consts"
+	"github.com/deckhouse/sds-node-configurator/images/sds-common-scheduler-extender/pkg/modulev2"
 	srv "github.com/deckhouse/sds-replicated-volume/api/v1alpha1"
 )
 
@@ -554,7 +554,7 @@ func podPVCNames(pod *corev1.Pod) (names []string, fromSpec map[string]bool) {
 // a PV gone from under a bound PVC) would otherwise turn the hint into a hard
 // requirement and reject every node for a Pod that does not even mount the volume.
 // See extractRequestedSize.
-func getManagedPVCsFromPod(ctx context.Context, cl client.Client, log logger.Logger, pod *corev1.Pod, targetProvisioners []string) (map[string]*corev1.PersistentVolumeClaim, map[string]bool, error) {
+func getManagedPVCsFromPod(ctx context.Context, cl client.Client, log logger.Logger, pod *corev1.Pod, targetProvisioners []string, moduleV2 bool) (map[string]*corev1.PersistentVolumeClaim, map[string]bool, error) {
 	pvcNames, fromSpec := podPVCNames(pod)
 	managedPVCs := make(map[string]*corev1.PersistentVolumeClaim, len(pvcNames))
 	hintOnly := make(map[string]bool, len(pvcNames))
@@ -609,7 +609,7 @@ func getManagedPVCsFromPod(ctx context.Context, cl client.Client, log logger.Log
 
 		if discoveredProvisioner == consts.SdsReplicatedVolumeProvisioner {
 			if newControlPlane == nil {
-				newControlPlane, err = getNewControlPlane(ctx, cl, pvcLog)
+				newControlPlane, err = getNewControlPlane(ctx, cl, pvcLog, moduleV2)
 				if err != nil {
 					return nil, nil, fmt.Errorf("[getManagedPVCsFromPod] error getting newControlPlane: %v", err)
 				}
@@ -716,25 +716,18 @@ func formatDroppedPVCsForLog(dropped []*corev1.PersistentVolumeClaim) (allKeys [
 // getNewControlPlane checks whether the sds-replicated-volume module uses the new control plane
 // (as opposed to LINSTOR). When true, the extender handles replicated PVC scheduling;
 // when false (or MC not found), LINSTOR manages scheduling and the extender skips them.
-func getNewControlPlane(ctx context.Context, cl client.Client, log logger.Logger) (*bool, error) {
+func getNewControlPlane(ctx context.Context, cl client.Client, log logger.Logger, moduleV2 bool) (*bool, error) {
 	_true := true
 	_false := false
-	mc := &d8commonapi.ModuleConfig{}
-	err := cl.Get(ctx, client.ObjectKey{Name: "sds-replicated-volume"}, mc)
+	value, err := modulev2.ReadNewControlPlane(ctx, cl, moduleV2, "sds-replicated-volume")
 	if err != nil {
-		if client.IgnoreNotFound(err) == nil {
-			log.Debug("ModuleConfig sds-replicated-volume not found. Assume newControlPlane is false")
-			return &_false, nil
-		}
 		return &_false, err
 	}
-
-	if value, exists := mc.Spec.Settings["newControlPlane"]; exists && value == true {
-		log.Debug("ModuleConfig sds-replicated-volume found, newControlPlane is true")
+	if value {
+		log.Debug("sds-replicated-volume runtime settings enable the new control plane")
 		return &_true, nil
 	}
-
-	log.Debug("ModuleConfig sds-replicated-volume found, newControlPlane is false")
+	log.Debug("sds-replicated-volume runtime settings leave the new control plane disabled")
 	return &_false, nil
 }
 

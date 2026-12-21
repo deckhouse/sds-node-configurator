@@ -57,6 +57,7 @@ type scheduler struct {
 	cache              *cache.Cache
 	defaultDivisor     float64
 	targetProvisioners []string
+	moduleV2           bool
 	// Request counters for /stat. ServeHTTP runs in a goroutine per connection, so
 	// they are atomic. The dry-run counters are part of the totals and count only
 	// requests decoded with a Pod: the router does not read the body.
@@ -139,7 +140,7 @@ func getTargetProvisioners(log logger.Logger) []string {
 }
 
 // NewHandler return new http.Handler of the scheduler extender
-func NewHandler(ctx context.Context, cl client.Client, log logger.Logger, lvgCache *cache.Cache, defaultDiv float64) (http.Handler, error) {
+func NewHandler(ctx context.Context, cl client.Client, log logger.Logger, lvgCache *cache.Cache, defaultDiv float64, moduleV2 bool) (http.Handler, error) {
 	targetProvisioners := getTargetProvisioners(log)
 	return &scheduler{
 		defaultDivisor:     defaultDiv,
@@ -148,6 +149,7 @@ func NewHandler(ctx context.Context, cl client.Client, log logger.Logger, lvgCac
 		ctx:                ctx,
 		cache:              lvgCache,
 		targetProvisioners: targetProvisioners,
+		moduleV2:           moduleV2,
 	}, nil
 }
 

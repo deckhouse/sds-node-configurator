@@ -75,7 +75,7 @@ func (s *scheduler) prioritize(w http.ResponseWriter, r *http.Request) {
 	}
 	servingLog.Trace(fmt.Sprintf("NodeNames from the request: %+v", nodeNames))
 
-	managedPVCs, hintOnlyPVCs, err := getManagedPVCsFromPod(ctx, s.client, servingLog, inputData.Pod, s.targetProvisioners)
+	managedPVCs, hintOnlyPVCs, err := getManagedPVCsFromPod(ctx, s.client, servingLog, inputData.Pod, s.targetProvisioners, s.moduleV2)
 	if err != nil {
 		servingLog.Error("unable to get managed PVCs from the Pod", logger.Err(err))
 		http.Error(w, "internal server error", http.StatusInternalServerError)

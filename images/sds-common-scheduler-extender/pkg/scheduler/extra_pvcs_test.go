@@ -244,7 +244,7 @@ func TestGetManagedPVCsFromPod_ExtraPVCsAnnotation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cl := newFakeClient(objects()...)
 			managed, hintOnly, err := getManagedPVCsFromPod(ctx, cl, log, tc.pod,
-				[]string{consts.SdsLocalVolumeProvisioner})
+				[]string{consts.SdsLocalVolumeProvisioner}, false)
 
 			if tc.wantError {
 				require.Error(t, err)

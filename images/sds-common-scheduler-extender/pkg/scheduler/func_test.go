@@ -238,7 +238,7 @@ func TestShouldProcessPod(t *testing.T) {
 
 			cl := fake.NewFakeClient(tc.objects...)
 			targetProvisioners := []string{tc.targetProvisioner}
-			managedPVCs, _, err := getManagedPVCsFromPod(ctx, cl, log, tc.pod, targetProvisioners)
+			managedPVCs, _, err := getManagedPVCsFromPod(ctx, cl, log, tc.pod, targetProvisioners, false)
 			if (err != nil) != tc.expectedError {
 				t.Fatalf("Unexpected error: %v", err)
 			}

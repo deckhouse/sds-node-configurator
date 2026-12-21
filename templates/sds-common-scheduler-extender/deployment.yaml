@@ -98,6 +98,10 @@ spec:
           args:
             - --config=/etc/sds-common-scheduler-extender/scheduler-extender-config.yaml
           env:
+            {{- if .Values.global.moduleV2Enabled }}
+            - name: MODULE_V2_ENABLED
+              value: "true"
+            {{- end }}
             {{- /*
               The extender authorizes every scrape itself with a TokenReview and a
               SubjectAccessReview, which its ServiceAccount creates through the

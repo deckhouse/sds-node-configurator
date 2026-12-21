@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -32,7 +33,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
@@ -78,6 +82,7 @@ const (
 	envPodName      = "POD_NAME"
 	envPodNamespace = "POD_NAMESPACE"
 	envPodIP        = "POD_IP"
+	envModuleV2     = "MODULE_V2_ENABLED"
 )
 
 type Config struct {
@@ -89,6 +94,7 @@ type Config struct {
 	KeyFile                string  `json:"key-file"`
 	CAFile                 string  `json:"ca-file"`
 	LeaderServerName       string  `json:"leader-server-name"`
+	ModuleV2Enabled        bool    `json:"module-v2-enabled"`
 }
 
 var cfgFilePath string
@@ -162,6 +168,13 @@ func subMain(ctx context.Context) error {
 	if envLogLevel := os.Getenv(logger.EnvLogLevel); envLogLevel != "" {
 		config.LogLevel = envLogLevel
 	}
+	if envModuleV2Value := os.Getenv(envModuleV2); envModuleV2Value != "" {
+		moduleV2Enabled, err := strconv.ParseBool(envModuleV2Value)
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", envModuleV2, err)
+		}
+		config.ModuleV2Enabled = moduleV2Enabled
+	}
 
 	baseLog, err := logger.NewLogger(logger.Verbosity(config.LogLevel))
 	if err != nil {
@@ -181,7 +194,6 @@ func subMain(ctx context.Context) error {
 		return err
 	}
 	mainLog.Info("kubernetes config has been successfully created.")
-
 	scheme := runtime.NewScheme()
 	for _, f := range resourcesSchemeFuncs {
 		if err := f(scheme); err != nil {
@@ -191,6 +203,20 @@ func subMain(ctx context.Context) error {
 	}
 	mainLog.Info("successfully read scheme CR")
 
+	moduleV2Object := &unstructured.Unstructured{}
+	moduleV2Object.SetGroupVersionKind(schema.GroupVersionKind{
+		Group: "deckhouse.io", Version: "v1beta1", Kind: "Module",
+	})
+	cacheOpts := crcache.Options{
+		DefaultTransform: crcache.TransformStripManagedFields(),
+	}
+	if config.ModuleV2Enabled {
+		cacheOpts.ByObject = map[client.Object]crcache.ByObject{
+			moduleV2Object: {
+				Field: fields.OneTermEqualSelector("metadata.name", "sds-replicated-volume"),
+			},
+		}
+	}
 	managerOpts := manager.Options{
 		Scheme: scheme,
 		Logger: log.GetLogger(),
@@ -202,9 +228,10 @@ func subMain(ctx context.Context) error {
 		Metrics:                metricsauth.ApplyFromEnv(metricsserver.Options{BindAddress: monitoring.BindAddressFromEnvOr(defaultMetricsBindAddress)}),
 		HealthProbeBindAddress: config.HealthProbeBindAddress,
 		BaseContext:            func() context.Context { return ctx },
-		Cache: crcache.Options{
-			DefaultTransform: crcache.TransformStripManagedFields(),
-		},
+		Cache:                  cacheOpts,
+	}
+	if config.ModuleV2Enabled {
+		managerOpts.Client.Cache = &client.CacheOptions{Unstructured: true}
 	}
 
 	mgr, err := manager.New(kConfig, managerOpts)
@@ -249,7 +276,7 @@ func subMain(ctx context.Context) error {
 	schedulerCache := cache.NewCache(log, defaultCleanupInterval)
 	mainLog.Info("scheduler cache was initialized")
 
-	schedulerHandler, err := scheduler.NewHandler(ctx, mgr.GetClient(), log, schedulerCache, config.DefaultDivisor)
+	schedulerHandler, err := scheduler.NewHandler(ctx, mgr.GetClient(), log, schedulerCache, config.DefaultDivisor, config.ModuleV2Enabled)
 	if err != nil {
 		mainLog.Error("unable to create http.Handler of the scheduler extender", logger.Err(err))
 		return err
