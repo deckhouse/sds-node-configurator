@@ -147,7 +147,7 @@ func (r *Reconciler) ensureFileDeviceSpace(ctx context.Context, directory, fileP
 // The whole sequence is online — nothing is unmounted, no logical volume is
 // deactivated, no pod is disturbed:
 //
-//	fallocate -l <new size> <file>   the file grows
+//	fallocate -o <old> -l <delta>    the file grows (see allocateBackingFile)
 //	losetup -c /dev/loopN            LOOP_SET_CAPACITY: the device re-reads it
 //	pvresize /dev/loopN              the PV, and with it the VG, grows
 //
@@ -307,11 +307,7 @@ func (r *Reconciler) growFileDevice(
 
 	log.Info(fmt.Sprintf("growing %s to %d bytes (loop %s) for the LVMVolumeGroup %s", filePath, fd.Size.Value(), loopDev, lvg.Name))
 
-	growCmd, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) (string, error) {
-		return r.commands.CreateFileDevice(ctx, filePath, fd.Size.Value())
-	})
-	r.log.Debug(growCmd)
-	if err != nil {
+	if err := r.allocateBackingFile(ctx, filePath, fd.Size.Value()); err != nil {
 		return fmt.Errorf("grow backing file %s: %w", filePath, err)
 	}
 
@@ -337,6 +333,57 @@ func (r *Reconciler) growFileDevice(
 
 	log.Info(fmt.Sprintf("grew %s and its PV %s", filePath, loopDev))
 	return nil
+}
+
+// allocateBackingFile brings the existing backing file at filePath to target
+// bytes, every one of them allocated.
+//
+// The usual case is a file that is fully allocated and shorter than target: only
+// the missing tail is allocated. `fallocate -l <target>` would do the same on
+// ext4 and btrfs, but on xfs it reserves space for the part that is already
+// there as well (see AllocateFileRange) and fails with ENOSPC on a filesystem
+// that has room for the increment but not for that reservation.
+//
+// A file with holes — discard punched through the loop, or a sparse copy turned
+// up under the managed path — is allocated over its whole length as before, so
+// the holes are filled together with the tail. That keeps the guarantee that a
+// file the agent hands to LVM is backed by real blocks; it is also the one case
+// that can still hit the xfs reservation above.
+//
+// A file that is already as long as target and has no holes is left alone.
+func (r *Reconciler) allocateBackingFile(ctx context.Context, filePath string, target int64) error {
+	type usageResult struct {
+		cmd   string
+		usage internal.FileUsage
+	}
+	res, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) (usageResult, error) {
+		cmd, usage, err := r.commands.GetFileUsage(ctx, filePath)
+		return usageResult{cmd: cmd, usage: usage}, err
+	})
+	r.log.Debug(res.cmd)
+	if err != nil {
+		return fmt.Errorf("unable to measure %s: %w", filePath, err)
+	}
+	usage := res.usage
+
+	var run func(ctx context.Context) (string, error)
+	switch {
+	case usage.HasHoles:
+		r.log.Info(fmt.Sprintf("%s has holes or its extents could not be listed (%d bytes allocated, length %d); allocating it over its whole length of %d bytes", filePath, usage.AllocatedBytes, usage.Length, target))
+		run = func(ctx context.Context) (string, error) {
+			return r.commands.CreateFileDevice(ctx, filePath, target)
+		}
+	case usage.Length < target:
+		run = func(ctx context.Context) (string, error) {
+			return r.commands.AllocateFileRange(ctx, filePath, usage.Length, target-usage.Length)
+		}
+	default:
+		return nil
+	}
+
+	cmd, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, run)
+	r.log.Debug(cmd)
+	return err
 }
 
 // extendFileDevicesIfNeeded provisions any spec.fileDevices entries that are not
@@ -1190,10 +1237,17 @@ func (r *Reconciler) provisionFileDevice(
 	// absent, not on fallocate having succeeded and not on stat having failed:
 	// see fileDeviceRollback.
 	rb = fileDeviceRollback{filePath: filePath, createdFile: fileAbsent}
-	createCmd, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) (string, error) {
-		return r.commands.CreateFileDevice(ctx, filePath, sizeBytes)
-	})
-	r.log.Debug(createCmd)
+	if fileAbsent {
+		var createCmd string
+		createCmd, err = utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) (string, error) {
+			return r.commands.CreateFileDevice(ctx, filePath, sizeBytes)
+		})
+		r.log.Debug(createCmd)
+	} else {
+		// A file left by an earlier attempt: complete it the way growth does,
+		// so a partial file on xfs does not need room for the part it already has.
+		err = r.allocateBackingFile(ctx, filePath, sizeBytes)
+	}
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to create file %s", filePath), logger.Err(err))
 		// A fallocate that failed part-way may still have left a partial file

@@ -280,3 +280,33 @@ func TestRanAndFailed(t *testing.T) {
 		assert.False(t, ranAndFailed(nil))
 	})
 }
+
+// `stat -c "%s %b %B"` is the only source of the file's length and of how much of
+// it is on disk; the growth path decides between "allocate the tail" and
+// "allocate everything" on the difference, so a misparse there means either an
+// xfs ENOSPC or a file whose holes stay unbacked.
+func TestParseStatFileUsage(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    internal.FileUsage
+		wantErr bool
+	}{
+		{in: "1073741824 2097152 512\n", want: internal.FileUsage{Length: 1 << 30, AllocatedBytes: 1 << 30}},
+		{in: "2147483648 1048576 512", want: internal.FileUsage{Length: 2 << 30, AllocatedBytes: 512 << 20}},
+		{in: "0 0 512", want: internal.FileUsage{}},
+		{in: "1073741824 2097152", wantErr: true},
+		{in: "x 2097152 512", wantErr: true},
+		{in: "-1 0 512", wantErr: true},
+		{in: "1024 -8 512", wantErr: true},
+		{in: "", wantErr: true},
+	}
+	for _, tc := range cases {
+		got, err := parseStatFileUsage(tc.in)
+		if tc.wantErr {
+			assert.Error(t, err, "input %q", tc.in)
+			continue
+		}
+		require.NoError(t, err, "input %q", tc.in)
+		assert.Equal(t, tc.want, got, "input %q", tc.in)
+	}
+}

@@ -79,7 +79,8 @@ func TestGrowFileDevicesIfNeeded_GrowsFileThenLoopThenPV(t *testing.T) {
 	gomock.InOrder(
 		mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), path).Return("losetup -j ...", "/dev/loop0", nil),
 		mc.EXPECT().GetFilesystemSpace(gomock.Any(), growDir).Return("stat -f ...", internal.FilesystemSpace{AvailableBytes: int64(1) << 40}, nil),
-		mc.EXPECT().CreateFileDevice(gomock.Any(), path, int64(2)<<30).Return("fallocate ...", nil),
+		mc.EXPECT().GetFileUsage(gomock.Any(), path).Return("stat ...", internal.FileUsage{Length: int64(1) << 30, AllocatedBytes: int64(1) << 30}, nil),
+		mc.EXPECT().AllocateFileRange(gomock.Any(), path, int64(1)<<30, int64(1)<<30).Return("fallocate ...", nil),
 		mc.EXPECT().SetLoopCapacity(gomock.Any(), "/dev/loop0").Return("losetup -c ...", nil),
 		mc.EXPECT().ResizePV(gomock.Any(), "/dev/loop0").Return("pvresize ...", nil),
 	)
@@ -178,7 +179,8 @@ func TestGrowFileDevicesIfNeeded_ChecksTheDeltaAgainstFreeSpace(t *testing.T) {
 			mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), path).Return("losetup -j ...", "/dev/loop0", nil),
 			// 6Gi free: less than the 10Gi total, more than the 5Gi delta.
 			mc.EXPECT().GetFilesystemSpace(gomock.Any(), growDir).Return("stat -f ...", internal.FilesystemSpace{AvailableBytes: int64(6) << 30}, nil),
-			mc.EXPECT().CreateFileDevice(gomock.Any(), path, int64(10)<<30).Return("fallocate ...", nil),
+			mc.EXPECT().GetFileUsage(gomock.Any(), path).Return("stat ...", internal.FileUsage{Length: int64(5) << 30, AllocatedBytes: int64(5) << 30}, nil),
+			mc.EXPECT().AllocateFileRange(gomock.Any(), path, int64(5)<<30, int64(5)<<30).Return("fallocate ...", nil),
 			mc.EXPECT().SetLoopCapacity(gomock.Any(), "/dev/loop0").Return("losetup -c ...", nil),
 			mc.EXPECT().ResizePV(gomock.Any(), "/dev/loop0").Return("pvresize ...", nil),
 		)
@@ -220,7 +222,8 @@ func TestGrowFileDevicesIfNeeded_StopsAtTheFailedStep(t *testing.T) {
 		gomock.InOrder(
 			mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), path).Return("losetup -j ...", "/dev/loop0", nil),
 			mc.EXPECT().GetFilesystemSpace(gomock.Any(), growDir).Return("stat -f ...", internal.FilesystemSpace{AvailableBytes: int64(1) << 40}, nil),
-			mc.EXPECT().CreateFileDevice(gomock.Any(), path, int64(2)<<30).Return("fallocate ...", errors.New("ENOSPC")),
+			mc.EXPECT().GetFileUsage(gomock.Any(), path).Return("stat ...", internal.FileUsage{Length: int64(1) << 30, AllocatedBytes: int64(1) << 30}, nil),
+			mc.EXPECT().AllocateFileRange(gomock.Any(), path, int64(1)<<30, int64(1)<<30).Return("fallocate ...", errors.New("ENOSPC")),
 		)
 		// No SetLoopCapacity, no ResizePV.
 
@@ -238,7 +241,8 @@ func TestGrowFileDevicesIfNeeded_StopsAtTheFailedStep(t *testing.T) {
 		gomock.InOrder(
 			mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), path).Return("losetup -j ...", "/dev/loop0", nil),
 			mc.EXPECT().GetFilesystemSpace(gomock.Any(), growDir).Return("stat -f ...", internal.FilesystemSpace{AvailableBytes: int64(1) << 40}, nil),
-			mc.EXPECT().CreateFileDevice(gomock.Any(), path, int64(2)<<30).Return("fallocate ...", nil),
+			mc.EXPECT().GetFileUsage(gomock.Any(), path).Return("stat ...", internal.FileUsage{Length: int64(1) << 30, AllocatedBytes: int64(1) << 30}, nil),
+			mc.EXPECT().AllocateFileRange(gomock.Any(), path, int64(1)<<30, int64(1)<<30).Return("fallocate ...", nil),
 			mc.EXPECT().SetLoopCapacity(gomock.Any(), "/dev/loop0").Return("losetup -c ...", errors.New("EBUSY")),
 		)
 		// No ResizePV: the device has not grown, so there is nothing to resize onto.
@@ -289,7 +293,8 @@ func TestGrowFileDevicesIfNeeded_ResolvesTheLoopFromTheBackingFile(t *testing.T)
 		gomock.InOrder(
 			mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), path).Return("losetup -j ...", "/dev/loop7", nil),
 			mc.EXPECT().GetFilesystemSpace(gomock.Any(), growDir).Return("stat -f ...", internal.FilesystemSpace{AvailableBytes: int64(1) << 40}, nil),
-			mc.EXPECT().CreateFileDevice(gomock.Any(), path, int64(2)<<30).Return("fallocate ...", nil),
+			mc.EXPECT().GetFileUsage(gomock.Any(), path).Return("stat ...", internal.FileUsage{Length: int64(1) << 30, AllocatedBytes: int64(1) << 30}, nil),
+			mc.EXPECT().AllocateFileRange(gomock.Any(), path, int64(1)<<30, int64(1)<<30).Return("fallocate ...", nil),
 			mc.EXPECT().SetLoopCapacity(gomock.Any(), "/dev/loop7").Return("losetup -c ...", nil),
 			mc.EXPECT().ResizePV(gomock.Any(), "/dev/loop7").Return("pvresize ...", nil),
 		)
@@ -333,7 +338,8 @@ func TestGrowFileDevicesIfNeeded_IgnoresAStaleLoopInTheStatus(t *testing.T) {
 		// The status says /dev/loop0; the file is in fact on /dev/loop9.
 		mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), path).Return("losetup -j ...", "/dev/loop9", nil),
 		mc.EXPECT().GetFilesystemSpace(gomock.Any(), growDir).Return("stat -f ...", internal.FilesystemSpace{AvailableBytes: int64(1) << 40}, nil),
-		mc.EXPECT().CreateFileDevice(gomock.Any(), path, int64(2)<<30).Return("fallocate ...", nil),
+		mc.EXPECT().GetFileUsage(gomock.Any(), path).Return("stat ...", internal.FileUsage{Length: int64(1) << 30, AllocatedBytes: int64(1) << 30}, nil),
+		mc.EXPECT().AllocateFileRange(gomock.Any(), path, int64(1)<<30, int64(1)<<30).Return("fallocate ...", nil),
 		mc.EXPECT().SetLoopCapacity(gomock.Any(), "/dev/loop9").Return("losetup -c ...", nil),
 		mc.EXPECT().ResizePV(gomock.Any(), "/dev/loop9").Return("pvresize ...", nil),
 	)
@@ -359,7 +365,8 @@ func TestGrowFileDevicesIfNeeded_ReportsGrowFailedReason(t *testing.T) {
 	gomock.InOrder(
 		mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), path).Return("losetup -j ...", "/dev/loop0", nil),
 		mc.EXPECT().GetFilesystemSpace(gomock.Any(), growDir).Return("stat -f ...", internal.FilesystemSpace{AvailableBytes: int64(1) << 40}, nil),
-		mc.EXPECT().CreateFileDevice(gomock.Any(), path, int64(2)<<30).Return("fallocate ...", errors.New("ENOSPC")),
+		mc.EXPECT().GetFileUsage(gomock.Any(), path).Return("stat ...", internal.FileUsage{Length: int64(1) << 30, AllocatedBytes: int64(1) << 30}, nil),
+		mc.EXPECT().AllocateFileRange(gomock.Any(), path, int64(1)<<30, int64(1)<<30).Return("fallocate ...", errors.New("ENOSPC")),
 	)
 
 	err := r.growFileDevicesIfNeeded(context.Background(),
@@ -375,4 +382,98 @@ func TestGrowFileDevicesIfNeeded_ReportsGrowFailedReason(t *testing.T) {
 	// And the reason survives the precedence rules that pick what lands on the
 	// condition, instead of being collapsed into the generic one.
 	assert.Equal(t, internal.ReasonFileDeviceGrowFailed, fileDeviceConditionReason("", msg, reason))
+}
+
+// How the file is grown depends on what is already on disk. A fully allocated
+// file gets only its missing tail: `fallocate -l <new size>` would make xfs
+// reserve room for the part that is already there and fail with ENOSPC on a
+// filesystem with less than about 8GiB free, even when the increment fits. A file
+// with holes is allocated over its whole length so the holes are filled too. A
+// file that already reached the size — the previous attempt stopped after
+// fallocate — is not touched again, and the loop and the PV still catch up.
+func TestGrowFileDevicesIfNeeded_AllocatesByWhatIsOnDisk(t *testing.T) {
+	path := utils.BuildFileDevicePath(growDir, "vg-a", "d1")
+	gib := func(n int64) int64 { return n << 30 }
+
+	cases := []struct {
+		name     string
+		usage    internal.FileUsage
+		allocate func(mc *mock_utils.MockCommands) *gomock.Call
+	}{
+		{
+			name:  "dense file: only the tail",
+			usage: internal.FileUsage{Length: gib(1), AllocatedBytes: gib(1)},
+			allocate: func(mc *mock_utils.MockCommands) *gomock.Call {
+				return mc.EXPECT().AllocateFileRange(gomock.Any(), path, gib(1), gib(1)).Return("fallocate -o -l", nil)
+			},
+		},
+		{
+			name:  "file with holes: the whole length",
+			usage: internal.FileUsage{Length: gib(1), AllocatedBytes: gib(1) / 2, HasHoles: true},
+			allocate: func(mc *mock_utils.MockCommands) *gomock.Call {
+				return mc.EXPECT().CreateFileDevice(gomock.Any(), path, gib(2)).Return("fallocate -l", nil)
+			},
+		},
+		{
+			// A hole inside and a preallocated stretch past EOF: the block count
+			// equals the length, and only the extent map shows the hole.
+			name:  "hole hidden by preallocation past EOF: the whole length",
+			usage: internal.FileUsage{Length: gib(1), AllocatedBytes: gib(1), HasHoles: true},
+			allocate: func(mc *mock_utils.MockCommands) *gomock.Call {
+				return mc.EXPECT().CreateFileDevice(gomock.Any(), path, gib(2)).Return("fallocate -l", nil)
+			},
+		},
+		{
+			name:  "file already grown: nothing to allocate",
+			usage: internal.FileUsage{Length: gib(2), AllocatedBytes: gib(2)},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			mc := mock_utils.NewMockCommands(ctrl)
+			r := reconcilerWithMockedCommands(t, mc)
+
+			calls := []any{
+				mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), path).Return("losetup -j ...", "/dev/loop0", nil),
+				mc.EXPECT().GetFilesystemSpace(gomock.Any(), growDir).Return("stat -f ...", internal.FilesystemSpace{AvailableBytes: int64(1) << 40}, nil),
+				mc.EXPECT().GetFileUsage(gomock.Any(), path).Return("stat ...", tc.usage, nil),
+			}
+			if tc.allocate != nil {
+				calls = append(calls, tc.allocate(mc))
+			}
+			calls = append(calls,
+				mc.EXPECT().SetLoopCapacity(gomock.Any(), "/dev/loop0").Return("losetup -c ...", nil),
+				mc.EXPECT().ResizePV(gomock.Any(), "/dev/loop0").Return("pvresize ...", nil),
+			)
+			gomock.InOrder(calls...)
+
+			assert.NoError(t, r.growFileDevicesIfNeeded(context.Background(),
+				growLVG("2Gi", "1020Mi", "/dev/loop0"), growVG(), fileDeviceIssues{}))
+		})
+	}
+}
+
+// Not knowing how long the file is must not turn into a guess: no fallocate, and
+// the loop and the PV are not touched either.
+func TestGrowFileDevicesIfNeeded_StopsWhenTheFileCannotBeMeasured(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mc := mock_utils.NewMockCommands(ctrl)
+	r := reconcilerWithMockedCommands(t, mc)
+
+	path := utils.BuildFileDevicePath(growDir, "vg-a", "d1")
+	gomock.InOrder(
+		mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), path).Return("losetup -j ...", "/dev/loop0", nil),
+		mc.EXPECT().GetFilesystemSpace(gomock.Any(), growDir).Return("stat -f ...", internal.FilesystemSpace{AvailableBytes: int64(1) << 40}, nil),
+		mc.EXPECT().GetFileUsage(gomock.Any(), path).Return("stat ...", internal.FileUsage{}, errors.New("deadline exceeded")),
+	)
+
+	err := r.growFileDevicesIfNeeded(context.Background(),
+		growLVG("2Gi", "1020Mi", "/dev/loop0"), growVG(), fileDeviceIssues{})
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "unable to measure")
+	}
 }

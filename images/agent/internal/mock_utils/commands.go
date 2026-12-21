@@ -61,6 +61,21 @@ func (m *MockCommands) EXPECT() *MockCommandsMockRecorder {
 	return m.recorder
 }
 
+// AllocateFileRange mocks base method.
+func (m *MockCommands) AllocateFileRange(ctx context.Context, path string, offset, length int64) (string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AllocateFileRange", ctx, path, offset, length)
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// AllocateFileRange indicates an expected call of AllocateFileRange.
+func (mr *MockCommandsMockRecorder) AllocateFileRange(ctx, path, offset, length any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AllocateFileRange", reflect.TypeOf((*MockCommands)(nil).AllocateFileRange), ctx, path, offset, length)
+}
+
 // CreateFileDevice mocks base method.
 func (m *MockCommands) CreateFileDevice(ctx context.Context, path string, sizeBytes int64) (string, error) {
 	m.ctrl.T.Helper()
@@ -384,6 +399,22 @@ func (m *MockCommands) GetFileAllocatedBytes(ctx context.Context, path string) (
 func (mr *MockCommandsMockRecorder) GetFileAllocatedBytes(ctx, path any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetFileAllocatedBytes", reflect.TypeOf((*MockCommands)(nil).GetFileAllocatedBytes), ctx, path)
+}
+
+// GetFileUsage mocks base method.
+func (m *MockCommands) GetFileUsage(ctx context.Context, path string) (string, internal.FileUsage, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetFileUsage", ctx, path)
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(internal.FileUsage)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
+}
+
+// GetFileUsage indicates an expected call of GetFileUsage.
+func (mr *MockCommandsMockRecorder) GetFileUsage(ctx, path any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetFileUsage", reflect.TypeOf((*MockCommands)(nil).GetFileUsage), ctx, path)
 }
 
 // GetFilesystemSpace mocks base method.

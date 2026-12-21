@@ -133,6 +133,20 @@ type LoopDeviceEntry struct {
 	Backing LoopBackingFile
 }
 
+// FileUsage is what one `stat` reports about a backing file: how long it is and
+// how much of it is actually on disk.
+type FileUsage struct {
+	// Length is the apparent size (`%s`), the one losetup and the PV see.
+	Length int64
+	// AllocatedBytes is what the file occupies on its filesystem (`%b` × `%B`),
+	// including blocks preallocated past EOF.
+	AllocatedBytes int64
+	// HasHoles is true when some part of [0, Length) is not backed by an
+	// extent, or when that could not be established. AllocatedBytes alone
+	// cannot tell: preallocation past EOF makes up for holes inside.
+	HasHoles bool
+}
+
 // FilesystemSpace is what one `stat -f` reports about the filesystem holding a
 // directory the agent is about to allocate a backing file in.
 type FilesystemSpace struct {

@@ -73,7 +73,8 @@ func TestProvisionFileDevices_ChecksOnlyTheMissingBytesOfAnExistingFile(t *testi
 			// the filesystem has meanwhile fallen below the reserve — quite possibly
 			// because of these very backing files — with no way back through the API,
 			// since `size` cannot be lowered.
-			mc.EXPECT().CreateFileDevice(gomock.Any(), path, int64(50)<<30).Return("fallocate", nil),
+			// Already complete and without holes: nothing to allocate.
+			mc.EXPECT().GetFileUsage(gomock.Any(), path).Return("stat -c %s %b %B", internal.FileUsage{Length: int64(50) << 30, AllocatedBytes: int64(50) << 30}, nil),
 			mc.EXPECT().SetupLoopDevice(gomock.Any(), path).Return("losetup --find", "/dev/loop2", nil),
 			mc.EXPECT().SetLoopDirectIO(gomock.Any(), "/dev/loop2").Return("losetup --direct-io=on", nil),
 		)
@@ -98,7 +99,36 @@ func TestProvisionFileDevices_ChecksOnlyTheMissingBytesOfAnExistingFile(t *testi
 			mc.EXPECT().GetFileAllocatedBytes(gomock.Any(), path).Return("stat -c %b %B", int64(8)<<30, nil),
 			// 3Gi free covers the missing 2Gi even though the total is 10Gi.
 			mc.EXPECT().GetFilesystemSpace(gomock.Any(), fd.Directory).Return("stat -f", internal.FilesystemSpace{AvailableBytes: int64(3) << 30}, nil),
-			mc.EXPECT().CreateFileDevice(gomock.Any(), path, int64(10)<<30).Return("fallocate", nil),
+			// Only the missing tail is allocated: on xfs, allocating the whole 10Gi
+			// would reserve room for the 8Gi already there as well.
+			mc.EXPECT().GetFileUsage(gomock.Any(), path).Return("stat -c %s %b %B", internal.FileUsage{Length: int64(8) << 30, AllocatedBytes: int64(8) << 30}, nil),
+			mc.EXPECT().AllocateFileRange(gomock.Any(), path, int64(8)<<30, int64(2)<<30).Return("fallocate -o -l", nil),
+			mc.EXPECT().SetupLoopDevice(gomock.Any(), path).Return("losetup --find", "/dev/loop2", nil),
+			mc.EXPECT().SetLoopDirectIO(gomock.Any(), "/dev/loop2").Return("losetup --direct-io=on", nil),
+		)
+
+		_, _, err := r.provisionFileDevices(context.Background(), provisionLVG(fd), fileDeviceIssues{}, false)
+		assert.NoError(t, err)
+	})
+
+	t.Run("a sparse file is allocated over its whole length", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		mc := mock_utils.NewMockCommands(ctrl)
+		r := reconcilerWithMockedCommands(t, mc)
+
+		fd := fileEntry("d10g", "10Gi")
+		path := utils.BuildFileDevicePath(fd.Directory, "vg-a", fd.Name)
+
+		gomock.InOrder(
+			mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), path).Return("losetup -j", "", nil),
+			mc.EXPECT().EnsureFileDeviceDirectory(gomock.Any(), fd.Directory).Return("mkdir -p", nil),
+			// A sparse copy turned up under the managed path: full length, 2Gi on disk.
+			mc.EXPECT().GetFileAllocatedBytes(gomock.Any(), path).Return("stat -c %b %B", int64(2)<<30, nil),
+			mc.EXPECT().GetFilesystemSpace(gomock.Any(), fd.Directory).Return("stat -f", internal.FilesystemSpace{AvailableBytes: int64(20) << 30}, nil),
+			mc.EXPECT().GetFileUsage(gomock.Any(), path).Return("stat -c %s %b %B", internal.FileUsage{Length: int64(10) << 30, AllocatedBytes: int64(2) << 30, HasHoles: true}, nil),
+			// The holes have to be backed before LVM gets the device.
+			mc.EXPECT().CreateFileDevice(gomock.Any(), path, int64(10)<<30).Return("fallocate -l", nil),
 			mc.EXPECT().SetupLoopDevice(gomock.Any(), path).Return("losetup --find", "/dev/loop2", nil),
 			mc.EXPECT().SetLoopDirectIO(gomock.Any(), "/dev/loop2").Return("losetup --direct-io=on", nil),
 		)
@@ -152,7 +182,7 @@ func TestProvisionFileDevices_NeverRemovesAPreExistingBackingFile(t *testing.T) 
 		// The file is already there in full — it is not ours to delete, and there is
 		// nothing left to allocate, so the filesystem is not measured.
 		mc.EXPECT().GetFileAllocatedBytes(gomock.Any(), path).Return("stat -c %b %B", int64(10)<<30, nil),
-		mc.EXPECT().CreateFileDevice(gomock.Any(), path, int64(10)<<30).Return("fallocate", nil),
+		mc.EXPECT().GetFileUsage(gomock.Any(), path).Return("stat -c %s %b %B", internal.FileUsage{Length: int64(10) << 30, AllocatedBytes: int64(10) << 30}, nil),
 		mc.EXPECT().SetupLoopDevice(gomock.Any(), path).Return("losetup --find", "", errors.New("EBUSY")),
 		// Rollback: look for a loop the failed command may have bound anyway...
 		mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), path).Return("losetup -j", "", nil),

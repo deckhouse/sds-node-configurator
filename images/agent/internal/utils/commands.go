@@ -79,7 +79,9 @@ type Commands interface {
 	ReTag(ctx context.Context, log logger.Logger, metrics *monitoring.Metrics, ctrlName string, owners VGOwnershipSource, cmdTimeout time.Duration) error
 
 	CreateFileDevice(ctx context.Context, path string, sizeBytes int64) (string, error)
+	AllocateFileRange(ctx context.Context, path string, offset, length int64) (string, error)
 	GetFileAllocatedBytes(ctx context.Context, path string) (string, int64, error)
+	GetFileUsage(ctx context.Context, path string) (string, internal.FileUsage, error)
 	SetupLoopDevice(ctx context.Context, filePath string) (string, string, error)
 	SetLoopDirectIO(ctx context.Context, loopDev string) (string, error)
 	SetLoopCapacity(ctx context.Context, loopDev string) (string, error)
@@ -1124,6 +1126,82 @@ func (commands) CreateFileDevice(ctx context.Context, path string, sizeBytes int
 		return cmd.String(), fmt.Errorf("unable to create file device %s: %w, stderr: %s", path, err, stderr.String())
 	}
 	return cmd.String(), nil
+}
+
+// AllocateFileRange allocates length bytes of path starting at offset, extending
+// the file if the range ends past it: `fallocate -o <offset> -l <length>`.
+//
+// It exists for growth. `fallocate -l <new size>` over a file that is already
+// allocated up to its old size looks like a no-op for the existing part, but xfs
+// reserves space for every stretch it walks — up to the maximum extent length,
+// 8GiB with 4KiB blocks — before finding out that the stretch is already
+// allocated. On an xfs filesystem with less free space than that, growing a
+// backing file fails with ENOSPC even when the increment fits easily. Asking for
+// the tail only makes xfs reserve what is actually being added. ext4 and btrfs
+// behave the same either way.
+func (commands) AllocateFileRange(ctx context.Context, path string, offset, length int64) (string, error) {
+	args := nsentrerExpendedArgs(internal.FallocateCmd,
+		"-o", strconv.FormatInt(offset, 10), "-l", strconv.FormatInt(length, 10), path)
+	cmd := exec.CommandContext(ctx, internal.NSENTERCmd, args...)
+
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		return cmd.String(), fmt.Errorf("unable to allocate %d bytes at offset %d of %s: %w, stderr: %s", length, offset, path, err, stderr.String())
+	}
+	return cmd.String(), nil
+}
+
+// GetFileUsage returns the apparent length of path, how many bytes it occupies on
+// its filesystem (one `stat -c "%s %b %B"`), and whether [0, length) has holes
+// (FIEMAP through the node's root, see fileHasHoles). A file whose extents could
+// not be listed is reported as having holes. Failures of stat come back the same
+// two ways as from GetFileAllocatedBytes.
+func (commands) GetFileUsage(ctx context.Context, path string) (string, internal.FileUsage, error) {
+	args := nsentrerExpendedArgs(internal.StatCmd, "-c", "%s %b %B", path)
+	cmd := exec.CommandContext(ctx, internal.NSENTERCmd, args...)
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		if ranAndFailed(err) {
+			return cmd.String(), internal.FileUsage{}, fmt.Errorf("%w: %q: %w, stderr: %s", ErrFileDeviceAbsent, path, err, stderr.String())
+		}
+		return cmd.String(), internal.FileUsage{}, fmt.Errorf("unable to stat %q: %w, stderr: %s", path, err, stderr.String())
+	}
+
+	usage, err := parseStatFileUsage(stdout.String())
+	if err != nil {
+		return cmd.String(), internal.FileUsage{}, fmt.Errorf("unable to parse the size of %q: %w", path, err)
+	}
+
+	holes, err := hostFileHasHoles(ctx, path, usage.Length)
+	usage.HasHoles = holes || err != nil || usage.AllocatedBytes < usage.Length
+	return cmd.String(), usage, nil
+}
+
+// parseStatFileUsage parses the "<length> <blocks> <block-size>" output of
+// `stat -c "%s %b %B"`.
+func parseStatFileUsage(out string) (internal.FileUsage, error) {
+	fields := strings.Fields(out)
+	if len(fields) != 3 {
+		return internal.FileUsage{}, fmt.Errorf("expected 3 fields, got %q", strings.TrimSpace(out))
+	}
+	length, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil {
+		return internal.FileUsage{}, fmt.Errorf("invalid length %q: %w", fields[0], err)
+	}
+	if length < 0 {
+		return internal.FileUsage{}, fmt.Errorf("negative length %d", length)
+	}
+	allocated, err := parseStatAllocatedBytes(fields[1] + " " + fields[2])
+	if err != nil {
+		return internal.FileUsage{}, err
+	}
+	return internal.FileUsage{Length: length, AllocatedBytes: allocated}, nil
 }
 
 // GetFileAllocatedBytes returns how many bytes path actually occupies on its
