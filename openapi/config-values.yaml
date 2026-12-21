@@ -77,6 +77,54 @@ properties:
 
       Lower it only when `fileDevicesDirectory` points at a dedicated disk that
       nothing else on the node depends on. `0` disables the reserve entirely.
+  fileDevicesOnDemand:
+    type: object
+    default: {}
+    description: |
+      How the agent grows the backing files of `allocation: OnDemand` file
+      devices (`spec.fileDevices[].allocation`). Such a file starts small and
+      grows as the Volume Group's thin pool fills, up to its `sizeLimit` and as
+      far as `fileDevicesMinFreeSpacePercent` allows.
+    properties:
+      pollInterval:
+        type: integer
+        default: 2
+        minimum: 1
+        maximum: 10
+        description: |
+          How often, in seconds, the agent looks at how full the OnDemand thin
+          pools are. A write that overtakes the growth is queued by the pool for
+          up to 60 seconds.
+      initialSize:
+        type: string
+        default: 4Gi
+        pattern: '^[0-9]+(Mi|Gi|Ti)$'
+        description: |
+          The size a backing file starts with. It is raised to what the thin pool
+          needs at least (its metadata, sized for the whole `sizeLimit`, twice,
+          and 1Gi of data) and lowered to `sizeLimit`.
+      growThresholdPercent:
+        type: integer
+        default: 70
+        minimum: 50
+        maximum: 95
+        description: |
+          How full the thin pool's data gets, in percent, before the backing file
+          grows. Its metadata is grown at 50% regardless.
+      growStepPercent:
+        type: integer
+        default: 25
+        minimum: 5
+        maximum: 100
+        description: |
+          One growth step, as a share of the backing file's current size; no less
+          than `growStepMin`.
+      growStepMin:
+        type: string
+        default: 2Gi
+        pattern: '^[0-9]+(Mi|Gi|Ti)$'
+        description: |
+          The smallest growth step.
   missingBlockDeviceRetentionHours:
     type: integer
     default: 24

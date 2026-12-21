@@ -38,6 +38,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/cache"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/controller"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/ondemand"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/repository"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolalloc"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
@@ -188,8 +189,16 @@ type ReconcilerConfig struct {
 	// for the same reason. Zero disables the reserve, which is only defensible
 	// for a filesystem nothing else on the node depends on.
 	FileDevicesMinFreeSpacePercent int
-	ThinPools                      *thinpoolalloc.Locks
-	ClusterTag                     string
+	// FileDevicesOnDemandInitialBytes is the size an OnDemand backing file
+	// starts with (fileDevicesOnDemand.initialSize); see ondemand.InitialFileBytes.
+	FileDevicesOnDemandInitialBytes int64
+	// OnDemandGrowth tells why the OnDemand file device of an LVMVolumeGroup
+	// cannot grow (ondemand.Grower); nil: never.
+	OnDemandGrowth interface {
+		GrowthIssue(lvgName string) (ondemand.Issue, bool)
+	}
+	ThinPools  *thinpoolalloc.Locks
+	ClusterTag string
 }
 
 func NewReconciler(
@@ -961,6 +970,19 @@ func (r *Reconciler) reconcileLVGUpdateFunc(
 		return r.requeueInterval(), err
 	}
 
+	// The growth state of an OnDemand file device is the grower's to change; the
+	// reconcile only must not overwrite it with Applied.
+	if r.cfg.OnDemandGrowth != nil {
+		if issue, ok := r.cfg.OnDemandGrowth.GrowthIssue(lvg.Name); ok {
+			err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, issue.Reason, issue.Message)
+			if err != nil {
+				log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
+				return r.requeueInterval(), err
+			}
+			return 0, nil
+		}
+	}
+
 	log.Debug(fmt.Sprintf("tries to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name))
 	err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionTrue, internal.TypeVGConfigurationApplied, internal.ReasonApplied, "configuration has been applied")
 	if err != nil {
@@ -1104,7 +1126,7 @@ func (r *Reconciler) reconcileLVGCreateFunc(
 		// capacity, mirroring how validateLVGForCreateFunc computes totalVGSize.
 		vgSize := countVGSizeByBlockDevices(blockDevices)
 		vgSize.Add(r.countVGSizeByFileDevices(ctx, lvg))
-		failed, err := r.createThinPools(lvg, vgSize, extentForThinPools)
+		failed, err := r.createThinPools(ctx, lvg, vgSize, extentForThinPools)
 		if err != nil {
 			return false, err
 		}
@@ -1131,11 +1153,18 @@ func (r *Reconciler) reconcileLVGCreateFunc(
 // refused. A thin pool that fails does not stop the others: each is a separate
 // lvcreate, and the ones that fit are usable however the rest went. A thin pool
 // whose size cannot be worked out is a spec error and stops them all.
-func (r *Reconciler) createThinPools(lvg *v1alpha1.LVMVolumeGroup, vgSize, extent resource.Quantity) (string, error) {
+func (r *Reconciler) createThinPools(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, vgSize, extent resource.Quantity) (string, error) {
 	log := r.log
 
 	var failed strings.Builder
 	for _, tp := range lvg.Spec.ThinPools {
+		if onDemandEntry(lvg) != nil {
+			if cmd, err := r.createOnDemandThinPool(ctx, lvg, tp.Name); err != nil {
+				log.Error(fmt.Sprintf("unable to create thin-pool %s of the LVMVolumeGroup %s, cmd: %s", tp.Name, lvg.Name, cmd), logger.Err(err))
+				fmt.Fprintf(&failed, "unable to create thin-pool %s, err: %s. ", tp.Name, err.Error())
+			}
+			continue
+		}
 		tpRequestedSize, err := utils.GetRequestedSizeFromString(tp.Size, vgSize)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to get thin-pool %s requested size of the LVMVolumeGroup %s", tp.Name, lvg.Name), logger.Err(err))
@@ -1887,10 +1916,13 @@ func (r *Reconciler) reconcileThinPoolsIfNeeded(
 				fmt.Fprintf(&errs, "unable to align thin-pool %s size, err: %s. ", specTp.Name, alignErr.Error())
 				continue
 			}
-			if alignedTpSize.Value() >= lvg.Status.VGSize.Value() {
+			switch {
+			case onDemandEntry(lvg) != nil:
+				cmd, err = r.createOnDemandThinPool(ctx, lvg, specTp.Name)
+			case alignedTpSize.Value() >= lvg.Status.VGSize.Value():
 				log.Debug(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s will be created with size 100FREE", specTp.Name, lvg.Name))
 				cmd, err = r.commands.CreateThinPoolFullVGSpace(specTp.Name, vg.VGName)
-			} else {
+			default:
 				log.Debug(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s will be created with size %s", specTp.Name, lvg.Name, alignedTpSize.String()))
 				cmd, err = r.commands.CreateThinPool(specTp.Name, vg.VGName, alignedTpSize.Value())
 			}
@@ -1913,6 +1945,14 @@ func (r *Reconciler) reconcileThinPoolsIfNeeded(
 				if err := r.tagDeclaredThinPool(ctx, lvg, vg.VGName, specTp.Name); err != nil {
 					fmt.Fprintf(&errs, "%s. ", err.Error())
 				}
+			}
+
+			if onDemandEntry(lvg) != nil {
+				// The pool of an OnDemand Volume Group grows with its file, and
+				// only there (ondemand.Grower): the free extents of such a group
+				// are what its metadata grows from, and giving them to data here
+				// would take them away.
+				continue
 			}
 
 			alignedTpSizeForResize, alignErr := utils.AlignSizeToExtent(tpRequestedSize, extentSizeForThinPoolAlign(lvg, &vg))

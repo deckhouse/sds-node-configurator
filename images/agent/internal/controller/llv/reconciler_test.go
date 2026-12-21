@@ -189,6 +189,33 @@ func TestLVMLogicalVolumeWatcher(t *testing.T) {
 			}
 		})
 
+		t.Run("thick_in_an_on_demand_volume_group", func(t *testing.T) {
+			r := setupReconciler()
+			lvg := &v1alpha1.LVMVolumeGroup{
+				ObjectMeta: v1.ObjectMeta{Name: "od-lvg"},
+				Spec: v1alpha1.LVMVolumeGroupSpec{
+					ActualVGNameOnTheNode: "od-vg",
+					FileDevices:           []v1alpha1.LVMVolumeGroupFileDeviceSpec{{Name: "d1", Allocation: "OnDemand"}},
+				},
+			}
+			llv := &v1alpha1.LVMLogicalVolume{
+				Spec: v1alpha1.LVMLogicalVolumeSpec{
+					ActualLVNameOnTheNode: "thick-lv",
+					Type:                  internal.Thick,
+					Size:                  "10M",
+					LVMVolumeGroupName:    lvg.Name,
+				},
+			}
+
+			v, reason := r.validateLVMLogicalVolume(llv, lvg)
+			assert.False(t, v, "a new thick volume is refused")
+			assert.Contains(t, reason, "'allocation: OnDemand'")
+
+			r.sdsCache.StoreLVs([]internal.LVData{{LVName: "thick-lv", VGName: "od-vg", LVAttr: "-wi-a-----"}}, bytes.Buffer{})
+			v, reason = r.validateLVMLogicalVolume(llv, lvg)
+			assert.True(t, v, "an existing one goes on being served: %s", reason)
+		})
+
 		t.Run("thick_all_bad_returns_false", func(t *testing.T) {
 			lvName := "test-lv"
 

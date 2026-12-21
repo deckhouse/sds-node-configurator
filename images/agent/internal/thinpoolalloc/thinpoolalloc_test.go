@@ -60,20 +60,46 @@ func listing(allocated string) listerFunc {
 }
 
 func TestCheckSpaceRefusalIsErrNotEnoughSpace(t *testing.T) {
-	err := CheckSpace(logger.NewNop(), listing("800Mi"), testLVG(), "pool", "new", "", resource.MustParse("400Mi"))
+	err := CheckSpace(logger.NewNop(), listing("800Mi"), nil, testLVG(), "pool", "new", "", resource.MustParse("400Mi"))
 	require.ErrorIs(t, err, ErrNotEnoughSpace)
 	assert.Equal(t,
 		"not enough space: thin pool pool of VG vg has 800Mi allocated out of 1Gi allowed by allocationLimit 100% (pool size 1Gi), 224Mi left, 400Mi requested",
 		err.Error())
 
-	assert.NoError(t, CheckSpace(logger.NewNop(), listing("600Mi"), testLVG(), "pool", "new", "", resource.MustParse("400Mi")))
+	assert.NoError(t, CheckSpace(logger.NewNop(), listing("600Mi"), nil, testLVG(), "pool", "new", "", resource.MustParse("400Mi")))
+}
+
+type potentials map[string]int64
+
+func (p potentials) PotentialDataBytes(vgName, poolName string) (int64, bool) {
+	v, ok := p[vgName+"/"+poolName]
+	return v, ok
+}
+
+func TestCheckSpaceUsesThePotentialSizeOfAnOnDemandPool(t *testing.T) {
+	locks := &Locks{}
+	assert.Error(t, CheckSpace(logger.NewNop(), listing("800Mi"), locks, testLVG(), "pool", "new", "", resource.MustParse("400Mi")),
+		"no source registered: the current size")
+
+	locks.SetPotentialSource(potentials{"vg/pool": 2 << 30})
+	assert.NoError(t, CheckSpace(logger.NewNop(), listing("800Mi"), locks, testLVG(), "pool", "new", "", resource.MustParse("400Mi")))
+	err := CheckSpace(logger.NewNop(), listing("800Mi"), locks, testLVG(), "pool", "new", "", resource.MustParse("1300Mi"))
+	require.ErrorIs(t, err, ErrNotEnoughSpace, "the potential size is a limit too")
+
+	locks.SetPotentialSource(potentials{"vg/pool": 512 << 20})
+	assert.NoError(t, CheckSpace(logger.NewNop(), listing("600Mi"), locks, testLVG(), "pool", "new", "", resource.MustParse("400Mi")),
+		"a potential below the current size does not shrink the limit")
+
+	var none *Locks
+	_, ok := none.PotentialDataBytes("vg", "pool")
+	assert.False(t, ok)
 }
 
 func TestCheckSpaceFailuresOtherThanSpaceAreNotErrNotEnoughSpace(t *testing.T) {
 	failing := listerFunc(func(string) ([]internal.LVData, string, bytes.Buffer, error) {
 		return nil, "lvs", bytes.Buffer{}, errors.New("exit status 5")
 	})
-	err := CheckSpace(logger.NewNop(), failing, testLVG(), "pool", "new", "", resource.MustParse("400Mi"))
+	err := CheckSpace(logger.NewNop(), failing, nil, testLVG(), "pool", "new", "", resource.MustParse("400Mi"))
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, ErrNotEnoughSpace)
 
@@ -81,7 +107,7 @@ func TestCheckSpaceFailuresOtherThanSpaceAreNotErrNotEnoughSpace(t *testing.T) {
 		t.Fatal("lvs ran for a pool the LVMVolumeGroup does not have")
 		return nil, "", bytes.Buffer{}, nil
 	})
-	err = CheckSpace(logger.NewNop(), unlisted, testLVG(), "missing", "new", "", resource.MustParse("400Mi"))
+	err = CheckSpace(logger.NewNop(), unlisted, nil, testLVG(), "missing", "new", "", resource.MustParse("400Mi"))
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, ErrNotEnoughSpace)
 }

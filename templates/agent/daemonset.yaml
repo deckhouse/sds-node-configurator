@@ -224,6 +224,16 @@ spec:
             value: {{ .Values.sdsNodeConfigurator.fileDevicesDirectory | quote }}
           - name: FILE_DEVICES_MIN_FREE_SPACE_PERCENT
             value: {{ .Values.sdsNodeConfigurator.fileDevicesMinFreeSpacePercent | quote }}
+          - name: FILE_DEVICES_ON_DEMAND_POLL_INTERVAL
+            value: {{ .Values.sdsNodeConfigurator.fileDevicesOnDemand.pollInterval | quote }}
+          - name: FILE_DEVICES_ON_DEMAND_INITIAL_SIZE
+            value: {{ .Values.sdsNodeConfigurator.fileDevicesOnDemand.initialSize | quote }}
+          - name: FILE_DEVICES_ON_DEMAND_GROW_THRESHOLD_PERCENT
+            value: {{ .Values.sdsNodeConfigurator.fileDevicesOnDemand.growThresholdPercent | quote }}
+          - name: FILE_DEVICES_ON_DEMAND_GROW_STEP_PERCENT
+            value: {{ .Values.sdsNodeConfigurator.fileDevicesOnDemand.growStepPercent | quote }}
+          - name: FILE_DEVICES_ON_DEMAND_GROW_STEP_MIN
+            value: {{ .Values.sdsNodeConfigurator.fileDevicesOnDemand.growStepMin | quote }}
           - name: MISSING_BLOCK_DEVICE_RETENTION_HOURS
             value: {{ .Values.sdsNodeConfigurator.missingBlockDeviceRetentionHours | quote }}
 {{- /* The same define the controller container gets its level from, in place of a

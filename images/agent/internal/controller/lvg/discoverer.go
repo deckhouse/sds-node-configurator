@@ -42,6 +42,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/controller"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/repository"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolalloc"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
@@ -178,6 +179,10 @@ type DiscovererConfig struct {
 	// path its own validation will accept; see buildSpecFileDevicesFromCandidate.
 	// Empty means "no restriction", matching ReconcilerConfig.
 	FileDevicesDirectory string
+	// ThinPools are the agent's shared thin pool locks; through them the
+	// discoverer learns the potential sizes of OnDemand thin pools for
+	// status.thinPools[].potentialSize and availableSpace. Nil: none.
+	ThinPools *thinpoolalloc.Locks
 }
 
 // UncachedReader is a reader that does not go through the informer cache —
@@ -445,7 +450,7 @@ func (d *Discoverer) LVMVolumeGroupDiscoverReconcile(ctx context.Context) bool {
 			log.Trace(fmt.Sprintf("candidate: %+v", candidate))
 			log.Trace(fmt.Sprintf("lvg: %+v", lvg))
 
-			if !hasLVMVolumeGroupDiff(d.log, lvg, candidate) {
+			if !hasLVMVolumeGroupDiff(d.log, lvg, candidate, d.potentials()) {
 				log.Debug(fmt.Sprintf("no data to update for LVMVolumeGroup, name: \"%s\"", lvg.Name))
 				// The published verdict, not an unconditional True: a candidate with an
 				// unnamed PV reaches this branch on every pass once its status has settled,
@@ -1154,6 +1159,10 @@ func (d *Discoverer) CreateLVMVolumeGroupByCandidate(
 	if err != nil {
 		return nil, false, err
 	}
+	thinPools, err = withPotentials(thinPools, candidate.ActualVGNameOnTheNode, d.potentials())
+	if err != nil {
+		return nil, false, err
+	}
 
 	// Reconstruct spec.fileDevices from the backing files found on the node. The
 	// basename encodes the owning LVMVolumeGroup and the entry name, and the
@@ -1270,6 +1279,9 @@ func (d *Discoverer) UpdateLVMVolumeGroupByCandidate(
 	}
 
 	thinPools, err := convertStatusThinPools(*lvg, candidate.StatusThinPools)
+	if err == nil {
+		thinPools, err = withPotentials(thinPools, lvg.Spec.ActualVGNameOnTheNode, d.potentials())
+	}
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to convert status thin pools for the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
 		return err
@@ -2198,8 +2210,11 @@ func filterLVGsByNode(lvgs map[string]v1alpha1.LVMVolumeGroup, currentNode strin
 	return filtered
 }
 
-func hasLVMVolumeGroupDiff(log logger.Logger, lvg v1alpha1.LVMVolumeGroup, candidate internal.LVMVolumeGroupCandidate) bool {
+func hasLVMVolumeGroupDiff(log logger.Logger, lvg v1alpha1.LVMVolumeGroup, candidate internal.LVMVolumeGroupCandidate, potentials thinpoolalloc.PotentialSource) bool {
 	convertedStatusPools, err := convertStatusThinPools(lvg, candidate.StatusThinPools)
+	if err == nil {
+		convertedStatusPools, err = withPotentials(convertedStatusPools, lvg.Spec.ActualVGNameOnTheNode, potentials)
+	}
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to identify candidate difference for the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
 		return false
@@ -2307,7 +2322,8 @@ func hasStatusPoolDiff(first, second []v1alpha1.LVMVolumeGroupThinPoolStatus) bo
 			first[i].AllocatedSize.Value() != second[i].AllocatedSize.Value() ||
 			first[i].Ready != second[i].Ready ||
 			first[i].Message != second[i].Message ||
-			first[i].AvailableSpace.Value() != second[i].AvailableSpace.Value() {
+			first[i].AvailableSpace.Value() != second[i].AvailableSpace.Value() ||
+			first[i].PotentialSize.Value() != second[i].PotentialSize.Value() {
 			return true
 		}
 	}
@@ -2742,6 +2758,43 @@ func convertStatusThinPools(lvg v1alpha1.LVMVolumeGroup, thinPools []internal.LV
 	}
 
 	return result, nil
+}
+
+// potentialStatusUnit is what status.thinPools[].potentialSize is rounded down
+// to. The potential follows the free space of the filesystem, which changes with
+// every write on the node; unrounded, it would rewrite the status on every pass.
+const potentialStatusUnit = int64(1) << 30
+
+// potentials is where the discoverer reads the potential sizes of OnDemand
+// thin pools from; nil when the agent has none.
+func (d *Discoverer) potentials() thinpoolalloc.PotentialSource {
+	if d.cfg.ThinPools == nil {
+		return nil
+	}
+	return d.cfg.ThinPools
+}
+
+// withPotentials sets potentialSize on the thin pools of vgName that grow with
+// an OnDemand file device and computes their availableSpace from it: rounded
+// down to potentialStatusUnit, and never below the pool's actual size.
+func withPotentials(pools []v1alpha1.LVMVolumeGroupThinPoolStatus, vgName string, src thinpoolalloc.PotentialSource) ([]v1alpha1.LVMVolumeGroupThinPoolStatus, error) {
+	if src == nil {
+		return pools, nil
+	}
+	for i := range pools {
+		potential, ok := src.PotentialDataBytes(vgName, pools[i].Name)
+		if !ok {
+			continue
+		}
+		potential = max(potential/potentialStatusUnit*potentialStatusUnit, pools[i].ActualSize.Value())
+		pools[i].PotentialSize = *resource.NewQuantity(potential, resource.BinarySI)
+		available, err := utils.GetThinPoolAvailableSpace(pools[i].PotentialSize, pools[i].AllocatedSize, pools[i].AllocationLimit)
+		if err != nil {
+			return nil, err
+		}
+		pools[i].AvailableSpace = available
+	}
+	return pools, nil
 }
 
 // importRefusalReason explains why a Volume Group whose owner tag names an existing

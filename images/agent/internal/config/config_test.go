@@ -349,3 +349,48 @@ func TestNewConfig_ThrottleInterval(t *testing.T) {
 		})
 	}
 }
+
+func TestNewConfig_FileDevicesOnDemand(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		t.Setenv(NodeName, "test-node")
+		t.Setenv(MachineID, "test-id")
+		cfg, err := NewConfig()
+		require.NoError(t, err)
+		assert.Equal(t, FileDevicesOnDemandConfig{
+			PollInterval:         2 * time.Second,
+			InitialSizeBytes:     4 << 30,
+			GrowThresholdPercent: 70,
+			GrowStepPercent:      25,
+			GrowStepMinBytes:     2 << 30,
+		}, cfg.FileDevicesOnDemand)
+	})
+
+	for _, tc := range []struct {
+		name, env, value string
+		ok               bool
+	}{
+		{"poll interval in range", FileDevicesOnDemandPollInterval, "10", true},
+		{"poll interval above the bound", FileDevicesOnDemandPollInterval, "11", false},
+		{"poll interval zero", FileDevicesOnDemandPollInterval, "0", false},
+		{"initial size", FileDevicesOnDemandInitialSize, "8Gi", true},
+		{"initial size not a size", FileDevicesOnDemandInitialSize, "lots", false},
+		{"initial size below a mebibyte", FileDevicesOnDemandInitialSize, "1Ki", false},
+		{"threshold below the bound", FileDevicesOnDemandGrowThresholdPercent, "49", false},
+		{"threshold above the bound", FileDevicesOnDemandGrowThresholdPercent, "96", false},
+		{"step percent", FileDevicesOnDemandGrowStepPercent, "100", true},
+		{"step percent below the bound", FileDevicesOnDemandGrowStepPercent, "4", false},
+		{"step min", FileDevicesOnDemandGrowStepMin, "512Mi", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(NodeName, "test-node")
+			t.Setenv(MachineID, "test-id")
+			t.Setenv(tc.env, tc.value)
+			_, err := NewConfig()
+			if tc.ok {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}

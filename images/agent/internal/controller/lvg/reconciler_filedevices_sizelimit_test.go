@@ -83,7 +83,7 @@ func TestValidateFileDevices_SizeLimit(t *testing.T) {
 			name: "share of the filesystem",
 			lvg:  slLVG(slEntry("40%"), ""),
 			fs: func(mc *mock_utils.MockCommands) {
-				mc.EXPECT().GetFilesystemTotal(gomock.Any(), slDir).Return(100*gibibyte, nil).AnyTimes()
+				mc.EXPECT().GetFilesystemInfo(gomock.Any(), slDir).Return(internal.FilesystemInfo{TotalBytes: 100 * gibibyte, AvailableBytes: 100 * gibibyte, ID: "fs"}, nil).AnyTimes()
 			},
 			total: 40 * gibibyte,
 		},
@@ -93,8 +93,8 @@ func TestValidateFileDevices_SizeLimit(t *testing.T) {
 			name: "directory not there yet: measured through its parent",
 			lvg:  slLVG(slEntry("40%"), ""),
 			fs: func(mc *mock_utils.MockCommands) {
-				mc.EXPECT().GetFilesystemTotal(gomock.Any(), slDir).Return(int64(0), fmt.Errorf("absent: %w", fs.ErrNotExist)).AnyTimes()
-				mc.EXPECT().GetFilesystemTotal(gomock.Any(), "/var/lib/deckhouse/sds").Return(100*gibibyte, nil).AnyTimes()
+				mc.EXPECT().GetFilesystemInfo(gomock.Any(), slDir).Return(internal.FilesystemInfo{}, fmt.Errorf("absent: %w", fs.ErrNotExist)).AnyTimes()
+				mc.EXPECT().GetFilesystemInfo(gomock.Any(), "/var/lib/deckhouse/sds").Return(internal.FilesystemInfo{TotalBytes: 100 * gibibyte, AvailableBytes: 100 * gibibyte, ID: "fs"}, nil).AnyTimes()
 			},
 			total: 40 * gibibyte,
 		},
@@ -102,7 +102,7 @@ func TestValidateFileDevices_SizeLimit(t *testing.T) {
 			name: "a share of a small filesystem below the minimum",
 			lvg:  slLVG(slEntry("1%"), ""),
 			fs: func(mc *mock_utils.MockCommands) {
-				mc.EXPECT().GetFilesystemTotal(gomock.Any(), slDir).Return(50*gibibyte, nil).AnyTimes()
+				mc.EXPECT().GetFilesystemInfo(gomock.Any(), slDir).Return(internal.FilesystemInfo{TotalBytes: 50 * gibibyte, AvailableBytes: 50 * gibibyte, ID: "fs"}, nil).AnyTimes()
 			},
 			reason: "less than the minimum",
 		},
@@ -112,7 +112,7 @@ func TestValidateFileDevices_SizeLimit(t *testing.T) {
 			name: "a share below the file device already on the node",
 			lvg:  slLVG(slEntry("10%"), "399Gi"),
 			fs: func(mc *mock_utils.MockCommands) {
-				mc.EXPECT().GetFilesystemTotal(gomock.Any(), slDir).Return(1024*gibibyte, nil).AnyTimes()
+				mc.EXPECT().GetFilesystemInfo(gomock.Any(), slDir).Return(internal.FilesystemInfo{TotalBytes: 1024 * gibibyte, AvailableBytes: 1024 * gibibyte, ID: "fs"}, nil).AnyTimes()
 			},
 			reason: "file devices do not shrink",
 		},
@@ -126,7 +126,7 @@ func TestValidateFileDevices_SizeLimit(t *testing.T) {
 				return l
 			}(),
 			fs: func(mc *mock_utils.MockCommands) {
-				mc.EXPECT().GetFilesystemTotal(gomock.Any(), slDir).Return(1024*gibibyte, nil).AnyTimes()
+				mc.EXPECT().GetFilesystemInfo(gomock.Any(), slDir).Return(internal.FilesystemInfo{TotalBytes: 1024 * gibibyte, AvailableBytes: 1024 * gibibyte, ID: "fs"}, nil).AnyTimes()
 			},
 			reason: "file devices do not shrink",
 		},
@@ -134,7 +134,7 @@ func TestValidateFileDevices_SizeLimit(t *testing.T) {
 			name: "the filesystem cannot be measured",
 			lvg:  slLVG(slEntry("40%"), ""),
 			fs: func(mc *mock_utils.MockCommands) {
-				mc.EXPECT().GetFilesystemTotal(gomock.Any(), slDir).Return(int64(0), errors.New("EIO")).AnyTimes()
+				mc.EXPECT().GetFilesystemInfo(gomock.Any(), slDir).Return(internal.FilesystemInfo{}, errors.New("EIO")).AnyTimes()
 				// No call for the parent: an I/O error is not absence, and the
 				// parent may be another, larger filesystem.
 			},
@@ -172,7 +172,7 @@ func TestGrowFileDevicesIfNeeded_ShareFollowsTheFilesystem(t *testing.T) {
 	r := reconcilerWithMockedCommands(t, mc)
 	path := utils.BuildFileDevicePath(slDir, "vg-a", "d1")
 
-	mc.EXPECT().GetFilesystemTotal(gomock.Any(), slDir).Return(200*gibibyte, nil).AnyTimes()
+	mc.EXPECT().GetFilesystemInfo(gomock.Any(), slDir).Return(internal.FilesystemInfo{TotalBytes: 200 * gibibyte, AvailableBytes: 200 * gibibyte, ID: "fs"}, nil).AnyTimes()
 	mc.EXPECT().GetFilesystemSpace(gomock.Any(), slDir).Return("stat -f", fsOf(200*gibibyte), nil).AnyTimes()
 	gomock.InOrder(
 		mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), path).Return("losetup -j", "/dev/loop0", nil),
@@ -194,7 +194,7 @@ func TestProvisionFileDevices_ShareSizesTheNewFile(t *testing.T) {
 	fd := slEntry("25%")
 	path := utils.BuildFileDevicePath(slDir, "vg-a", "d1")
 
-	mc.EXPECT().GetFilesystemTotal(gomock.Any(), slDir).Return(100*gibibyte, nil).AnyTimes()
+	mc.EXPECT().GetFilesystemInfo(gomock.Any(), slDir).Return(internal.FilesystemInfo{TotalBytes: 100 * gibibyte, AvailableBytes: 100 * gibibyte, ID: "fs"}, nil).AnyTimes()
 	mc.EXPECT().GetFilesystemSpace(gomock.Any(), slDir).Return("stat -f", fsOf(100*gibibyte), nil).AnyTimes()
 	gomock.InOrder(
 		mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), path).Return("losetup -j", "", nil),

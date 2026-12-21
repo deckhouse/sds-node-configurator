@@ -80,7 +80,7 @@ func TestHasLVMVolumeGroupDiff_ThinPoolUsedSize(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			lvg, candidate := usedSizeLVG(t, actual, tc.from)
 			candidate.StatusThinPools[0].UsedSize = *resource.NewQuantity(tc.to, resource.BinarySI)
-			assert.Equal(t, tc.diff, hasLVMVolumeGroupDiff(logger.NewNop(), lvg, candidate))
+			assert.Equal(t, tc.diff, hasLVMVolumeGroupDiff(logger.NewNop(), lvg, candidate, nil))
 		})
 	}
 
@@ -88,6 +88,6 @@ func TestHasLVMVolumeGroupDiff_ThinPoolUsedSize(t *testing.T) {
 		lvg, candidate := usedSizeLVG(t, actual, published)
 		candidate.StatusThinPools[0].UsedSize = *resource.NewQuantity(published+1024*1024, resource.BinarySI)
 		candidate.StatusThinPools[0].AllocatedSize = *resource.NewQuantity(actual+gi, resource.BinarySI)
-		assert.True(t, hasLVMVolumeGroupDiff(logger.NewNop(), lvg, candidate))
+		assert.True(t, hasLVMVolumeGroupDiff(logger.NewNop(), lvg, candidate, nil))
 	})
 }

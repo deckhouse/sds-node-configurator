@@ -944,7 +944,7 @@ func TestLVMVolumeGroupDiscover(t *testing.T) {
 				},
 			}
 
-			assert.False(t, hasLVMVolumeGroupDiff(testLogger, lvmVolumeGroup, candidate))
+			assert.False(t, hasLVMVolumeGroupDiff(testLogger, lvmVolumeGroup, candidate, nil))
 		})
 
 		t.Run("should_return_true", func(t *testing.T) {
@@ -1010,7 +1010,7 @@ func TestLVMVolumeGroupDiscover(t *testing.T) {
 				},
 			}
 
-			assert.True(t, hasLVMVolumeGroupDiff(logger.NewNop(), lvmVolumeGroup, candidate))
+			assert.True(t, hasLVMVolumeGroupDiff(logger.NewNop(), lvmVolumeGroup, candidate, nil))
 		})
 
 		t.Run("should_return_true_when_extent_size_differs", func(t *testing.T) {
@@ -1029,7 +1029,7 @@ func TestLVMVolumeGroupDiscover(t *testing.T) {
 				},
 			}
 
-			assert.True(t, hasLVMVolumeGroupDiff(logger.NewNop(), lvmVolumeGroup, candidate))
+			assert.True(t, hasLVMVolumeGroupDiff(logger.NewNop(), lvmVolumeGroup, candidate, nil))
 		})
 	})
 

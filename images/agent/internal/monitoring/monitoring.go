@@ -229,6 +229,21 @@ var (
 		Help:      "Bytes of a spec.fileDevices backing file not backed by the filesystem (holes the agent could not allocate again).",
 	}, []string{"node", "lvg_name", "volume_group", "file_device"})
 
+	fileDeviceSizeLimitBytes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "file_device_size_limit_bytes",
+		Help:      "sizeLimit of an OnDemand spec.fileDevices entry, in bytes (a share of the filesystem resolved to bytes).",
+	}, []string{"node", "lvg_name", "file_device"})
+
+	// One sample per pass in which an OnDemand pool needed to grow: ok (grew),
+	// limit (at sizeLimit), blocked (no room above the reserve) or error (a step
+	// failed).
+	fileDeviceGrowTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "file_device_grow_total",
+		Help:      "Growth attempts of OnDemand spec.fileDevices backing files, by result: ok, limit, blocked, error.",
+	}, []string{"node", "lvg_name", "result"})
+
 	fileDevicesDirectoryFreeBytes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespace,
 		Name:      "file_devices_directory_free_bytes",
@@ -362,6 +377,8 @@ func init() {
 	metrics.Registry.MustRegister(apiMethodsErrorsCount)
 	metrics.Registry.MustRegister(noOperationalResourcesCount)
 	metrics.Registry.MustRegister(lvmVolumeGroupSizeBytes)
+	metrics.Registry.MustRegister(fileDeviceSizeLimitBytes)
+	metrics.Registry.MustRegister(fileDeviceGrowTotal)
 	metrics.Registry.MustRegister(lvmVolumeGroupFreeBytes)
 	metrics.Registry.MustRegister(lvmVolumeGroupUsedBytes)
 	metrics.Registry.MustRegister(lvmVolumeGroupUsedPercent)
@@ -406,8 +423,11 @@ type Metrics struct {
 	previousLVs       map[string]bool
 	previousLVGVGs    map[string]bool
 	previousLVGTPs    map[string]bool
-	previousFileDevs  map[string]bool
-	previousFileDirs  map[string]bool
+	// previousSizeLimits are the OnDemand file devices whose sizeLimit was
+	// published last time.
+	previousSizeLimits map[[2]string]bool
+	previousFileDevs   map[string]bool
+	previousFileDirs   map[string]bool
 	// Reasons SetBlockDevicesMissing has published for this node, so a reason
 	// that no longer occurs drops to zero instead of keeping its last count.
 	missingReasons map[string]struct{}
@@ -950,6 +970,31 @@ type FileDeviceBacking struct {
 //
 // backing carries the unbacked bytes of the file devices that were measured this
 // pass; a file device missing from it keeps its previous sample.
+// FileDeviceGrowth counts one growth attempt of an OnDemand file device.
+func (m *Metrics) FileDeviceGrowth(lvgName, result string) {
+	fileDeviceGrowTotal.WithLabelValues(m.node, lvgName, result).Inc()
+}
+
+// SetFileDeviceSizeLimits publishes the sizeLimit of every OnDemand file device
+// of the node, keyed by LVMVolumeGroup name and entry name, and drops the ones
+// that are gone.
+func (m *Metrics) SetFileDeviceSizeLimits(limits map[[2]string]int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key, v := range limits {
+		fileDeviceSizeLimitBytes.WithLabelValues(m.node, key[0], key[1]).Set(float64(v))
+	}
+	for key := range m.previousSizeLimits {
+		if _, ok := limits[key]; !ok {
+			fileDeviceSizeLimitBytes.DeleteLabelValues(m.node, key[0], key[1])
+		}
+	}
+	m.previousSizeLimits = make(map[[2]string]bool, len(limits))
+	for key := range limits {
+		m.previousSizeLimits[key] = true
+	}
+}
+
 func (m *Metrics) UpdateFileDeviceMetrics(lvgs map[string]v1alpha1.LVMVolumeGroup, usage []FileDeviceDirectoryUsage, backing []FileDeviceBacking) {
 	currentDevs := make(map[string]bool)
 	currentDirs := make(map[string]bool)

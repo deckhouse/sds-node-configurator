@@ -17,6 +17,7 @@ limitations under the License.
 package lvg
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -54,7 +55,7 @@ func TestCreateThinPoolsGoesOnAfterAFailure(t *testing.T) {
 		mc.EXPECT().CreateThinPool("fits", thinPoolTestVG, gomock.Any()).Return("lvcreate", nil),
 	)
 
-	failed, err := r.createThinPools(lvg, resource.MustParse("10Gi"), resource.MustParse("4Mi"))
+	failed, err := r.createThinPools(context.Background(), lvg, resource.MustParse("10Gi"), resource.MustParse("4Mi"))
 	require.NoError(t, err)
 	assert.Contains(t, failed, "too-big")
 	assert.Contains(t, failed, "insufficient free space")
@@ -74,7 +75,7 @@ func TestCreateThinPoolsReportsNothingWhenAllAreCreated(t *testing.T) {
 	mc.EXPECT().CreateThinPool("a", thinPoolTestVG, gomock.Any()).Return("lvcreate", nil)
 	mc.EXPECT().CreateThinPoolFullVGSpace("b", thinPoolTestVG).Return("lvcreate", nil)
 
-	failed, err := r.createThinPools(lvg, resource.MustParse("10Gi"), resource.MustParse("4Mi"))
+	failed, err := r.createThinPools(context.Background(), lvg, resource.MustParse("10Gi"), resource.MustParse("4Mi"))
 	require.NoError(t, err)
 	assert.Empty(t, failed)
 }
@@ -88,6 +89,6 @@ func TestCreateThinPoolsStopsOnASizeItCannotRead(t *testing.T) {
 
 	lvg := createThinPoolsLVG(v1alpha1.LVMVolumeGroupThinPoolSpec{Name: "bad", Size: "lots"})
 
-	_, err := r.createThinPools(lvg, resource.MustParse("10Gi"), resource.MustParse("4Mi"))
+	_, err := r.createThinPools(context.Background(), lvg, resource.MustParse("10Gi"), resource.MustParse("4Mi"))
 	assert.Error(t, err)
 }

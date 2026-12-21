@@ -275,7 +275,7 @@ func TestFillHostFileHoles_NothingToDo(t *testing.T) {
 // The filesystem is measured below the node's root; a directory that is not
 // there is reported as such — and only then — so that the caller can measure its
 // parent without mistaking another failure for absence.
-func TestGetFilesystemTotal(t *testing.T) {
+func TestGetFilesystemInfo(t *testing.T) {
 	root := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "var", "lib"), 0o755))
 
@@ -283,20 +283,22 @@ func TestGetFilesystemTotal(t *testing.T) {
 	hostRoot = root
 	t.Cleanup(func() { hostRoot = saved })
 
-	total, err := commands{}.GetFilesystemTotal(context.Background(), "/var/lib")
+	info, err := commands{}.GetFilesystemInfo(context.Background(), "/var/lib")
 	if err != nil && errors.Is(err, unix.ENOSYS) {
 		t.Skip("openat2 is not available on this kernel")
 	}
 	require.NoError(t, err)
-	require.Positive(t, total)
+	require.Positive(t, info.TotalBytes)
+	require.LessOrEqual(t, info.AvailableBytes, info.TotalBytes)
+	require.NotEmpty(t, info.ID)
 
 	// The root itself, the last step of a walk up from a directory that does
 	// not exist yet (a new /data/sds).
-	rootTotal, err := commands{}.GetFilesystemTotal(context.Background(), "/")
+	rootInfo, err := commands{}.GetFilesystemInfo(context.Background(), "/")
 	require.NoError(t, err)
-	require.Positive(t, rootTotal)
+	require.Equal(t, info.ID, rootInfo.ID, "a directory and the root of the same filesystem share its ID")
 
-	_, err = commands{}.GetFilesystemTotal(context.Background(), "/var/lib/absent")
+	_, err = commands{}.GetFilesystemInfo(context.Background(), "/var/lib/absent")
 	require.ErrorIs(t, err, fs.ErrNotExist)
 	require.Eventually(t, func() bool { return len(holeChecks) == 0 }, time.Second, time.Millisecond)
 }

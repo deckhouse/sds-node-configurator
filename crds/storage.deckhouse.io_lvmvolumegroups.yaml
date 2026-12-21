@@ -164,10 +164,20 @@ spec:
                       default: Preallocated
                       description: |-
                         When the space within sizeLimit is taken from the filesystem.
-                        `Preallocated` (the only mode for now): the backing file is allocated in
-                        full right away, as with `size`.
+
+                        - `Preallocated` (default): the backing file is allocated in full right
+                          away, as with `size`.
+                        - `OnDemand`: the backing file starts small and the agent grows it as the
+                          Volume Group's thin pool fills, up to sizeLimit and as far as the
+                          filesystem's free-space reserve allows. The file stays fully allocated
+                          at every size it reaches; it does not shrink. Thin volumes only: a
+                          Volume Group with an OnDemand entry has exactly one thin pool, sized
+                          100%, and no thick volumes; at most one OnDemand entry per Volume Group.
+                          The thin pool's metadata is sized for the whole sizeLimit when the pool
+                          is created.
                       enum:
                       - Preallocated
+                      - OnDemand
                       type: string
                     directory:
                       description: |-
@@ -298,6 +308,10 @@ spec:
                   - message: A fileDevices entry that uses 'sizeLimit' cannot go back
                       to the deprecated 'size'.
                     rule: '!has(oldSelf.sizeLimit) || !has(self.size)'
+                  - message: '''allocation: OnDemand'' needs ''sizeLimit''; the deprecated
+                      ''size'' is always preallocated.'
+                    rule: '!has(self.allocation) || self.allocation != ''OnDemand''
+                      || has(self.sizeLimit)'
                 maxItems: 32
                 type: array
                 x-kubernetes-list-map-keys:
@@ -418,6 +432,13 @@ spec:
                 be specified.
               rule: has(self.blockDeviceSelector) || (has(self.fileDevices) && size(self.fileDevices)
                 > 0)
+            - message: A Volume Group may have at most one 'OnDemand' file device,
+                and then exactly one thin pool, sized 100%.
+              rule: '!has(self.fileDevices) || self.fileDevices.filter(f, has(f.allocation)
+                && f.allocation == ''OnDemand'').size() == 0 || (self.fileDevices.filter(f,
+                has(f.allocation) && f.allocation == ''OnDemand'').size() == 1 &&
+                has(self.thinPools) && size(self.thinPools) == 1 && self.thinPools[0].size
+                == ''100%'')'
           status:
             properties:
               allocatedSize:
@@ -637,6 +658,18 @@ spec:
                     name:
                       description: Thin pool name.
                       type: string
+                    potentialSize:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      description: |-
+                        Size the thin pool's data can reach right now by growing an OnDemand file
+                        device: its current data size, what its volumes are already promised, and
+                        its share of the free space of the filesystem (above the reserve). Set
+                        only for a pool in a Volume Group with an OnDemand file device;
+                        availableSpace is computed from it.
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
                     ready:
                       description: Thin pool health status.
                       type: boolean

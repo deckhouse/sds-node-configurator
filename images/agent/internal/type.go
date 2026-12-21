@@ -147,6 +147,40 @@ type FileUsage struct {
 	HasHoles bool
 }
 
+// FilesystemInfo is what fstatfs reports about the filesystem holding a
+// directory on the node.
+type FilesystemInfo struct {
+	// TotalBytes is the size of the filesystem.
+	TotalBytes int64
+	// AvailableBytes is what an unprivileged writer can still allocate.
+	AvailableBytes int64
+	// ID identifies the filesystem (the f_fsid of statfs), so that directories
+	// on the same one can be told apart from directories on another.
+	ID string
+}
+
+// ThinPoolUsage is a fresh reading of one thin pool.
+type ThinPoolUsage struct {
+	// DataBytes and MetadataBytes are the sizes of the pool's data and metadata.
+	DataBytes, MetadataBytes int64
+	// DataPercent and MetadataPercent are how full they are.
+	DataPercent, MetadataPercent float64
+	// ChunkBytes is the pool's chunk size.
+	ChunkBytes int64
+	// WhenFull is lv_when_full: "queue" or "error" (empty on old LVM: queue).
+	WhenFull string
+	// VGFreeBytes is the free space of the pool's Volume Group, and
+	// ExtentBytes its extent size: LVM rounds every size up to it.
+	VGFreeBytes, ExtentBytes int64
+	// SpareBytes is the size of the Volume Group's spare metadata volume
+	// (lvol0_pmspare), which `lvconvert --repair` writes into; zero when there
+	// is none.
+	SpareBytes int64
+	// AllocatedBytes is the total size of the thin volumes and snapshots in
+	// the pool.
+	AllocatedBytes int64
+}
+
 // HoleFill is what one pass of filling the holes of a backing file found and
 // left behind.
 type HoleFill struct {

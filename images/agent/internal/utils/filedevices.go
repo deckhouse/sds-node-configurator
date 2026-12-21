@@ -17,10 +17,14 @@ limitations under the License.
 package utils
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -222,4 +226,26 @@ func FileDeviceSizeBytes(fd v1alpha1.LVMVolumeGroupFileDeviceSpec, filesystemTot
 		return 0, fmt.Errorf("sizeLimit %q: %w", fd.SizeLimit, err)
 	}
 	return q.Value(), nil
+}
+
+// FilesystemOf reports the filesystem holding dir on the node. A directory that
+// does not exist yet — the agent creates it when it provisions the first entry
+// there — is measured through its nearest existing ancestor, which is the
+// filesystem it will be created on. Only absence moves the measurement up: any
+// other failure is returned as it is. Walking up past an I/O error or a timeout
+// would measure the filesystem the directory's own mount sits on, and a share of
+// the wrong, larger filesystem grows the file device past what was asked —
+// irreversibly, since file devices do not shrink.
+func FilesystemOf(ctx context.Context, commands Commands, timeout time.Duration, dir string) (internal.FilesystemInfo, error) {
+	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
+		info, err := RunWithTimeout(ctx, timeout, func(ctx context.Context) (internal.FilesystemInfo, error) {
+			return commands.GetFilesystemInfo(ctx, d)
+		})
+		switch {
+		case err == nil:
+			return info, nil
+		case !errors.Is(err, fs.ErrNotExist) || d == "/" || d == ".":
+			return internal.FilesystemInfo{}, fmt.Errorf("unable to measure the filesystem holding %s: %w", dir, err)
+		}
+	}
 }

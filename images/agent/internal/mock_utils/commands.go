@@ -91,6 +91,21 @@ func (mr *MockCommandsMockRecorder) CreateFileDevice(ctx, path, sizeBytes any) *
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateFileDevice", reflect.TypeOf((*MockCommands)(nil).CreateFileDevice), ctx, path, sizeBytes)
 }
 
+// CreateOnDemandThinPool mocks base method.
+func (m *MockCommands) CreateOnDemandThinPool(ctx context.Context, vgName, poolName string, chunkBytes, metadataBytes int64) (string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CreateOnDemandThinPool", ctx, vgName, poolName, chunkBytes, metadataBytes)
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CreateOnDemandThinPool indicates an expected call of CreateOnDemandThinPool.
+func (mr *MockCommandsMockRecorder) CreateOnDemandThinPool(ctx, vgName, poolName, chunkBytes, metadataBytes any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateOnDemandThinPool", reflect.TypeOf((*MockCommands)(nil).CreateOnDemandThinPool), ctx, vgName, poolName, chunkBytes, metadataBytes)
+}
+
 // CreatePV mocks base method.
 func (m *MockCommands) CreatePV(ctx context.Context, path string) (string, error) {
 	m.ctrl.T.Helper()
@@ -301,6 +316,36 @@ func (mr *MockCommandsMockRecorder) ExtendLVFullVGSpace(vgName, lvName any) *gom
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExtendLVFullVGSpace", reflect.TypeOf((*MockCommands)(nil).ExtendLVFullVGSpace), vgName, lvName)
 }
 
+// ExtendThinPoolMetadata mocks base method.
+func (m *MockCommands) ExtendThinPoolMetadata(ctx context.Context, vgName, poolName string, addBytes int64) (string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ExtendThinPoolMetadata", ctx, vgName, poolName, addBytes)
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ExtendThinPoolMetadata indicates an expected call of ExtendThinPoolMetadata.
+func (mr *MockCommandsMockRecorder) ExtendThinPoolMetadata(ctx, vgName, poolName, addBytes any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExtendThinPoolMetadata", reflect.TypeOf((*MockCommands)(nil).ExtendThinPoolMetadata), ctx, vgName, poolName, addBytes)
+}
+
+// ExtendThinPoolToFreeSpace mocks base method.
+func (m *MockCommands) ExtendThinPoolToFreeSpace(ctx context.Context, vgName, poolName string) (string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ExtendThinPoolToFreeSpace", ctx, vgName, poolName)
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ExtendThinPoolToFreeSpace indicates an expected call of ExtendThinPoolToFreeSpace.
+func (mr *MockCommandsMockRecorder) ExtendThinPoolToFreeSpace(ctx, vgName, poolName any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExtendThinPoolToFreeSpace", reflect.TypeOf((*MockCommands)(nil).ExtendThinPoolToFreeSpace), ctx, vgName, poolName)
+}
+
 // ExtendVG mocks base method.
 func (m *MockCommands) ExtendVG(vgName string, paths []string) (string, error) {
 	m.ctrl.T.Helper()
@@ -447,6 +492,21 @@ func (mr *MockCommandsMockRecorder) GetFileUsage(ctx, path any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetFileUsage", reflect.TypeOf((*MockCommands)(nil).GetFileUsage), ctx, path)
 }
 
+// GetFilesystemInfo mocks base method.
+func (m *MockCommands) GetFilesystemInfo(ctx context.Context, directory string) (internal.FilesystemInfo, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetFilesystemInfo", ctx, directory)
+	ret0, _ := ret[0].(internal.FilesystemInfo)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetFilesystemInfo indicates an expected call of GetFilesystemInfo.
+func (mr *MockCommandsMockRecorder) GetFilesystemInfo(ctx, directory any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetFilesystemInfo", reflect.TypeOf((*MockCommands)(nil).GetFilesystemInfo), ctx, directory)
+}
+
 // GetFilesystemSpace mocks base method.
 func (m *MockCommands) GetFilesystemSpace(ctx context.Context, directory string) (string, internal.FilesystemSpace, error) {
 	m.ctrl.T.Helper()
@@ -461,21 +521,6 @@ func (m *MockCommands) GetFilesystemSpace(ctx context.Context, directory string)
 func (mr *MockCommandsMockRecorder) GetFilesystemSpace(ctx, directory any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetFilesystemSpace", reflect.TypeOf((*MockCommands)(nil).GetFilesystemSpace), ctx, directory)
-}
-
-// GetFilesystemTotal mocks base method.
-func (m *MockCommands) GetFilesystemTotal(ctx context.Context, directory string) (int64, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetFilesystemTotal", ctx, directory)
-	ret0, _ := ret[0].(int64)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// GetFilesystemTotal indicates an expected call of GetFilesystemTotal.
-func (mr *MockCommandsMockRecorder) GetFilesystemTotal(ctx, directory any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetFilesystemTotal", reflect.TypeOf((*MockCommands)(nil).GetFilesystemTotal), ctx, directory)
 }
 
 // GetLV mocks base method.
@@ -526,6 +571,21 @@ func (m *MockCommands) GetPV(pvName string) (internal.PVData, string, bytes.Buff
 func (mr *MockCommandsMockRecorder) GetPV(pvName any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPV", reflect.TypeOf((*MockCommands)(nil).GetPV), pvName)
+}
+
+// GetThinPoolUsage mocks base method.
+func (m *MockCommands) GetThinPoolUsage(ctx context.Context, vgName, poolName string) (internal.ThinPoolUsage, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetThinPoolUsage", ctx, vgName, poolName)
+	ret0, _ := ret[0].(internal.ThinPoolUsage)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetThinPoolUsage indicates an expected call of GetThinPoolUsage.
+func (mr *MockCommandsMockRecorder) GetThinPoolUsage(ctx, vgName, poolName any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetThinPoolUsage", reflect.TypeOf((*MockCommands)(nil).GetThinPoolUsage), ctx, vgName, poolName)
 }
 
 // GetVG mocks base method.
@@ -801,6 +861,21 @@ func (m *MockCommands) SetThinPoolDiscards(ctx context.Context, vgName, poolName
 func (mr *MockCommandsMockRecorder) SetThinPoolDiscards(ctx, vgName, poolName, mode any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetThinPoolDiscards", reflect.TypeOf((*MockCommands)(nil).SetThinPoolDiscards), ctx, vgName, poolName, mode)
+}
+
+// SetThinPoolQueueWhenFull mocks base method.
+func (m *MockCommands) SetThinPoolQueueWhenFull(ctx context.Context, vgName, poolName string) (string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetThinPoolQueueWhenFull", ctx, vgName, poolName)
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// SetThinPoolQueueWhenFull indicates an expected call of SetThinPoolQueueWhenFull.
+func (mr *MockCommandsMockRecorder) SetThinPoolQueueWhenFull(ctx, vgName, poolName any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetThinPoolQueueWhenFull", reflect.TypeOf((*MockCommands)(nil).SetThinPoolQueueWhenFull), ctx, vgName, poolName)
 }
 
 // SetupLoopDevice mocks base method.

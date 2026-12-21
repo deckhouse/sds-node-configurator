@@ -51,6 +51,8 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/kubutils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/metricsauth"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/ondemand"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/repository"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/scanner"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolalloc"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
@@ -229,6 +231,11 @@ func run() int {
 		return 1
 	}
 
+	// One set of thin pool locks for the agent: everything that allocates from a
+	// thin pool or grows it serializes on them, and through them the space checks
+	// and the status see the potential sizes of OnDemand pools.
+	thinPoolLocks := &thinpoolalloc.Locks{}
+
 	rediscoverLVGs, err := controller.AddDiscoverer(
 		mgr,
 		log,
@@ -248,6 +255,7 @@ func run() int {
 				VolumeGroupScanInterval: cfgParams.VolumeGroupScanInterval,
 				CmdDeadlineDuration:     cfgParams.CmdDeadlineDuration,
 				FileDevicesDirectory:    cfgParams.FileDevicesDirectory,
+				ThinPools:               thinPoolLocks,
 			},
 		),
 	)
@@ -296,7 +304,25 @@ func run() int {
 		return 1
 	}
 
-	thinPoolCfgs := newThinPoolReconcilerConfigs(cfgParams)
+	thinPoolCfgs := newThinPoolReconcilerConfigs(cfgParams, thinPoolLocks)
+
+	grower := ondemand.NewGrower(mgr.GetClient(), log, metrics, commands, sdsCache, thinPoolLocks,
+		repository.NewLVGClient(mgr.GetClient(), mgr.GetAPIReader(), log, metrics, cfgParams.NodeName, ondemand.Name, internal.NewEventRecorder(mgr, ondemand.Name)),
+		ondemand.Config{
+			NodeName:            cfgParams.NodeName,
+			Interval:            cfgParams.FileDevicesOnDemand.PollInterval,
+			InitialBytes:        cfgParams.FileDevicesOnDemand.InitialSizeBytes,
+			ThresholdPercent:    float64(cfgParams.FileDevicesOnDemand.GrowThresholdPercent),
+			StepPercent:         int64(cfgParams.FileDevicesOnDemand.GrowStepPercent),
+			StepMinBytes:        cfgParams.FileDevicesOnDemand.GrowStepMinBytes,
+			MinFreeSpacePercent: int64(cfgParams.FileDevicesMinFreeSpacePercent),
+			CmdTimeout:          cfgParams.CmdDeadlineDuration,
+		})
+	thinPoolLocks.SetPotentialSource(grower)
+	if err := mgr.Add(grower); err != nil {
+		log.Error("unable to add the OnDemand file device grower", logger.Err(err))
+		return 1
+	}
 
 	err = controller.AddReconciler(
 		mgr,
@@ -316,9 +342,11 @@ func run() int {
 				CmdDeadlineDuration:     cfgParams.CmdDeadlineDuration,
 				FileDevicesDirectory:    cfgParams.FileDevicesDirectory,
 
-				FileDevicesMinFreeSpacePercent: cfgParams.FileDevicesMinFreeSpacePercent,
-				ThinPools:                      thinPoolCfgs.llv.ThinPools,
-				ClusterTag:                     clusterTag,
+				FileDevicesMinFreeSpacePercent:  cfgParams.FileDevicesMinFreeSpacePercent,
+				FileDevicesOnDemandInitialBytes: cfgParams.FileDevicesOnDemand.InitialSizeBytes,
+				OnDemandGrowth:                  grower,
+				ThinPools:                       thinPoolCfgs.llv.ThinPools,
+				ClusterTag:                      clusterTag,
 			},
 		),
 	)
@@ -509,8 +537,7 @@ type thinPoolReconcilerConfigs struct {
 	llvs        llvsReconcilerConfig
 }
 
-func newThinPoolReconcilerConfigs(cfgParams *config.Config) thinPoolReconcilerConfigs {
-	thinPools := &thinpoolalloc.Locks{}
+func newThinPoolReconcilerConfigs(cfgParams *config.Config, thinPools *thinpoolalloc.Locks) thinPoolReconcilerConfigs {
 	return thinPoolReconcilerConfigs{
 		llv: llv.ReconcilerConfig{
 			NodeName:                cfgParams.NodeName,

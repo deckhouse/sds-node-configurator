@@ -66,6 +66,10 @@ const SdsLVGConditionsWatcherCtrlName = "sds-conditions-watcher-controller"
 //   - ReasonFileDeviceGrowFailed — raising an entry's size did not go through.
 //     The growth sequence fails towards the smaller size at every step, so the
 //     Volume Group is still the size it was and still serving every volume.
+//   - ReasonFileDeviceGrowthLimitReached, ReasonFileDeviceGrowthBlocked — the
+//     thin pool of an OnDemand file device needs room its backing file cannot
+//     get. The pool serves on at the size it has; a write that overtakes it is
+//     queued by dm-thin, not failed.
 //   - ReasonThinPoolHasVolumes — a thin pool was removed from the spec while it
 //     still holds thin volumes. The pool and its volumes stay until those are
 //     deleted; the rest of the Volume Group is untouched.
@@ -97,6 +101,8 @@ var (
 		internal.ReasonFileDeviceNotApplied,
 		internal.ReasonAliasResolutionFailed,
 		internal.ReasonFileDeviceGrowFailed,
+		internal.ReasonFileDeviceGrowthLimitReached,
+		internal.ReasonFileDeviceGrowthBlocked,
 		internal.ReasonCacheStale,
 		internal.ReasonBlockDeviceNotFound,
 		internal.ReasonThinPoolHasVolumes,

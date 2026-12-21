@@ -18,10 +18,6 @@ package lvg
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"io/fs"
-	"path/filepath"
 	"time"
 
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
@@ -44,24 +40,9 @@ func (d *Discoverer) fileDeviceSize(ctx context.Context, fd v1alpha1.LVMVolumeGr
 	})
 }
 
-// filesystemTotal is the size of the filesystem holding dir. A directory that
-// does not exist yet — the agent creates it when it provisions the first entry
-// there — is measured through its nearest existing ancestor, which is the
-// filesystem it will be created on. Only absence moves the measurement up: any
-// other failure is returned as it is. Walking up past an I/O error or a timeout
-// would measure the filesystem the directory's own mount sits on, and a share of
-// the wrong, larger filesystem grows the file device past what was asked —
-// irreversibly, since file devices do not shrink.
+// filesystemTotal is the size of the filesystem holding dir; see
+// utils.FilesystemOf.
 func filesystemTotal(ctx context.Context, commands utils.Commands, timeout time.Duration, dir string) (int64, error) {
-	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
-		total, err := utils.RunWithTimeout(ctx, timeout, func(ctx context.Context) (int64, error) {
-			return commands.GetFilesystemTotal(ctx, d)
-		})
-		switch {
-		case err == nil:
-			return total, nil
-		case !errors.Is(err, fs.ErrNotExist) || d == "/" || d == ".":
-			return 0, fmt.Errorf("unable to measure the filesystem holding %s: %w", dir, err)
-		}
-	}
+	info, err := utils.FilesystemOf(ctx, commands, timeout, dir)
+	return info.TotalBytes, err
 }

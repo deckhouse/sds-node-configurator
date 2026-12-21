@@ -51,7 +51,9 @@ var wantSurface = []string{
 	"sds_node_configurator_api_methods_execution_count_total                COUNTER controller,method,node",
 	"sds_node_configurator_block_devices_missing                            GAUGE   node,reason",
 	"sds_node_configurator_custom_utils_commands_duration_seconds           SUMMARY command,controller,node",
+	"sds_node_configurator_file_device_grow_total                           COUNTER lvg_name,node,result",
 	"sds_node_configurator_file_device_size_bytes                           GAUGE   file_device,lvg_name,node,volume_group",
+	"sds_node_configurator_file_device_size_limit_bytes                     GAUGE   file_device,lvg_name,node",
 	"sds_node_configurator_file_device_unbacked_bytes                       GAUGE   file_device,lvg_name,node,volume_group",
 	"sds_node_configurator_file_devices_directory_allocated_bytes           GAUGE   directory,node",
 	"sds_node_configurator_file_devices_directory_free_bytes                GAUGE   directory,node",
@@ -120,6 +122,8 @@ func touchEverySeries(m *Metrics) {
 	m.LVMActivationTotal("vg", "success").Inc()
 	m.LVMVolumeGroupImportRefusedTotal("vg", "lvg").Inc()
 	m.SetBlockDevicesMissing(map[string]int{v1alpha1.ReasonDeviceNotFound: 1})
+	m.FileDeviceGrowth("lvg", "ok")
+	m.SetFileDeviceSizeLimits(map[[2]string]int64{{"lvg", "fd"}: 1})
 	m.SetUnreadableMultipathMaps(1)
 	m.LVMScanAbandoned("lvs")
 	m.SetLVMScanOutstanding("lvs", true)

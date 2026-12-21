@@ -83,6 +83,7 @@ type LVMVolumeGroupSetSpec struct {
 
 // +k8s:deepcopy-gen=true
 // +kubebuilder:validation:XValidation:rule="has(self.blockDeviceSelector) || (has(self.fileDevices) && size(self.fileDevices) > 0)",message="At least one of 'blockDeviceSelector' or 'fileDevices' must be specified."
+// +kubebuilder:validation:XValidation:rule="!has(self.fileDevices) || self.fileDevices.filter(f, has(f.allocation) && f.allocation == 'OnDemand').size() == 0 || (self.fileDevices.filter(f, has(f.allocation) && f.allocation == 'OnDemand').size() == 1 && has(self.thinPools) && size(self.thinPools) == 1 && self.thinPools[0].size == '100%')",message="A Volume Group may have at most one 'OnDemand' file device, and then exactly one thin pool, sized 100%."
 type LVMVolumeGroupTemplate struct {
 	// Metadata of LVMVolumeGroup resources.
 	// +optional

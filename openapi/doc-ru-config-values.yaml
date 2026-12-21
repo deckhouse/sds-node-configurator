@@ -50,6 +50,33 @@ properties:
       Уменьшать значение имеет смысл, только если `fileDevicesDirectory` указывает
       на отдельный диск, от которого больше ничего на узле не зависит. `0`
       полностью отключает резерв.
+  fileDevicesOnDemand:
+    description: |
+      Как агент увеличивает файлы-подложки записей с `allocation: OnDemand`
+      (`spec.fileDevices[].allocation`). Такой файл создаётся небольшим и растёт
+      по мере заполнения тонкого пула группы томов — до `sizeLimit` и пока это
+      позволяет `fileDevicesMinFreeSpacePercent`.
+    properties:
+      pollInterval:
+        description: |
+          Как часто (в секундах) агент проверяет заполнение OnDemand-пулов. Запись,
+          обогнавшую рост, пул удерживает в очереди до 60 секунд.
+      initialSize:
+        description: |
+          Начальный размер файла-подложки. Увеличивается до минимума, нужного
+          тонкому пулу (метаданные, рассчитанные на весь `sizeLimit`, дважды и
+          1Gi данных), и уменьшается до `sizeLimit`.
+      growThresholdPercent:
+        description: |
+          Заполнение данных тонкого пула (в процентах), при котором файл-подложка
+          растёт. Метаданные увеличиваются при заполнении 50% независимо от этого.
+      growStepPercent:
+        description: |
+          Шаг роста — доля текущего размера файла-подложки, но не меньше
+          `growStepMin`.
+      growStepMin:
+        description: |
+          Минимальный шаг роста.
   missingBlockDeviceRetentionHours:
     description: |
       Сколько часов хранится ресурс BlockDevice, устройство которого пропало с

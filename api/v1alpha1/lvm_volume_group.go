@@ -66,6 +66,7 @@ type LVMVolumeGroup struct {
 // +k8s:deepcopy-gen=true
 // +kubebuilder:validation:XValidation:rule="(self.type == \"Local\" && has(self.local)) || self.type != \"Local\"",message="The 'local' field is required when the 'type' field is 'Local'."
 // +kubebuilder:validation:XValidation:rule="has(self.blockDeviceSelector) || (has(self.fileDevices) && size(self.fileDevices) > 0)",message="At least one of 'blockDeviceSelector' or 'fileDevices' must be specified."
+// +kubebuilder:validation:XValidation:rule="!has(self.fileDevices) || self.fileDevices.filter(f, has(f.allocation) && f.allocation == 'OnDemand').size() == 0 || (self.fileDevices.filter(f, has(f.allocation) && f.allocation == 'OnDemand').size() == 1 && has(self.thinPools) && size(self.thinPools) == 1 && self.thinPools[0].size == '100%')",message="A Volume Group may have at most one 'OnDemand' file device, and then exactly one thin pool, sized 100%."
 type LVMVolumeGroupSpec struct {
 	// Desired name of a Volume Group. Must be unique for the node it is on.
 	// Must be a valid LVM Volume Group name: up to 127 characters from a-z, A-Z, 0-9, +, _, . and -, not starting with a hyphen, and other than `.` and `..`.
@@ -203,6 +204,7 @@ type LVMVolumeGroupSpec struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.sizeLimit) || !has(oldSelf.sizeLimit) || !self.sizeLimit.endsWith('%') || !oldSelf.sizeLimit.endsWith('%') || int(self.sizeLimit.substring(0, size(self.sizeLimit) - 1)) >= int(oldSelf.sizeLimit.substring(0, size(oldSelf.sizeLimit) - 1))",message="A fileDevices entry's 'sizeLimit' can only be increased. Shrinking a Volume Group is not supported."
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.size) || !has(self.sizeLimit) || self.sizeLimit.endsWith('%') || quantity(self.sizeLimit).compareTo(quantity(oldSelf.size)) >= 0",message="A fileDevices entry's 'sizeLimit' must not be smaller than the 'size' it replaces."
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.sizeLimit) || !has(self.size)",message="A fileDevices entry that uses 'sizeLimit' cannot go back to the deprecated 'size'."
+// +kubebuilder:validation:XValidation:rule="!has(self.allocation) || self.allocation != 'OnDemand' || has(self.sizeLimit)",message="'allocation: OnDemand' needs 'sizeLimit'; the deprecated 'size' is always preallocated."
 type LVMVolumeGroupFileDeviceSpec struct {
 	// Name is the entry's primary key (x-kubernetes-list-map-keys) and the only
 	// part of the backing file's path the user controls, which is what keeps
@@ -306,9 +308,18 @@ type LVMVolumeGroupFileDeviceSpec struct {
 	// +optional
 	SizeLimit string `json:"sizeLimit,omitempty"`
 	// When the space within sizeLimit is taken from the filesystem.
-	// `Preallocated` (the only mode for now): the backing file is allocated in
-	// full right away, as with `size`.
-	// +kubebuilder:validation:Enum=Preallocated
+	//
+	// - `Preallocated` (default): the backing file is allocated in full right
+	//   away, as with `size`.
+	// - `OnDemand`: the backing file starts small and the agent grows it as the
+	//   Volume Group's thin pool fills, up to sizeLimit and as far as the
+	//   filesystem's free-space reserve allows. The file stays fully allocated
+	//   at every size it reaches; it does not shrink. Thin volumes only: a
+	//   Volume Group with an OnDemand entry has exactly one thin pool, sized
+	//   100%, and no thick volumes; at most one OnDemand entry per Volume Group.
+	//   The thin pool's metadata is sized for the whole sizeLimit when the pool
+	//   is created.
+	// +kubebuilder:validation:Enum=Preallocated;OnDemand
 	// +kubebuilder:default=Preallocated
 	// +optional
 	Allocation string `json:"allocation,omitempty"`
@@ -439,6 +450,13 @@ type LVMVolumeGroupFileDevice struct {
 type LVMVolumeGroupThinPoolStatus struct {
 	// Thin pool name.
 	Name string `json:"name"`
+	// Size the thin pool's data can reach right now by growing an OnDemand file
+	// device: its current data size, what its volumes are already promised, and
+	// its share of the free space of the filesystem (above the reserve). Set
+	// only for a pool in a Volume Group with an OnDemand file device;
+	// availableSpace is computed from it.
+	// +optional
+	PotentialSize resource.Quantity `json:"potentialSize,omitzero"`
 	// Thin pool capacity.
 	ActualSize resource.Quantity `json:"actualSize"`
 	// Thin pool used size.

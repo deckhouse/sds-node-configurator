@@ -232,6 +232,16 @@ const (
 	// would take an LVMVolumeGroup out of service over capacity that has not
 	// arrived — the same mistake VGExtendFailed used to make.
 	ReasonFileDeviceGrowFailed = "FileDeviceGrowFailed"
+	// ReasonFileDeviceGrowthLimitReached is set when the thin pool of an OnDemand
+	// file device is above the growth threshold and the backing file is already
+	// at its sizeLimit. The pool works on; it fills up unless sizeLimit is raised
+	// or volumes are freed.
+	ReasonFileDeviceGrowthLimitReached = "FileDeviceGrowthLimitReached"
+	// ReasonFileDeviceGrowthBlocked is set when the thin pool of an OnDemand file
+	// device needs to grow and cannot: the filesystem is down to its free-space
+	// reserve, or a step of the growth failed. Every step fails towards the
+	// smaller size, so the pool works on at the size it has.
+	ReasonFileDeviceGrowthBlocked = "FileDeviceGrowthBlocked"
 	// ReasonCacheStale is set when the node has a Volume Group that the agent's
 	// own LVM cache does not know about yet, so neither the create path (refused,
 	// the VG is there) nor the update path (no cached VG to work from) can run.

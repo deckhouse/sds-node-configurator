@@ -39,6 +39,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/cache"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/controller"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/ondemand"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/repository"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolalloc"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
@@ -962,6 +963,15 @@ func (r *Reconciler) validateLVMLogicalVolume(llv *v1alpha1.LVMLogicalVolume, lv
 
 	// if a specified Thick LV name matches the existing Thin one
 	lv := r.sdsCache.FindLV(lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode)
+
+	// A Volume Group with an OnDemand file device has no extents outside its
+	// thin pool to spare: the free ones are what the pool's metadata grows from.
+	// Only a new thick volume is refused; one that exists already (the entry was
+	// switched to OnDemand later) goes on being served.
+	if llv.Spec.Type == internal.Thick && (lv == nil || !lv.Exist) && hasOnDemandFileDevice(lvg) {
+		reason.WriteString("Thick LVs are not supported in an LVMVolumeGroup with an 'allocation: OnDemand' file device: use a thin pool, or 'allocation: Preallocated'. ")
+	}
+
 	if lv != nil && !checkIfLVBelongsToLLV(llv, &lv.Data) {
 		fmt.Fprintf(&reason, "Specified LV %s is already created and it is doesn't match the one on the node.", lv.Data.LVName)
 	}
@@ -1003,4 +1013,13 @@ func foreignFinalizers(llv *v1alpha1.LVMLogicalVolume) []string {
 		}
 	}
 	return foreign
+}
+
+func hasOnDemandFileDevice(lvg *v1alpha1.LVMVolumeGroup) bool {
+	for _, fd := range lvg.Spec.FileDevices {
+		if fd.Allocation == ondemand.AllocationOnDemand {
+			return true
+		}
+	}
+	return false
 }

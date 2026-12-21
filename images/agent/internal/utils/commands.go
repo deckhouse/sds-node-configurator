@@ -95,7 +95,12 @@ type Commands interface {
 	RemoveFileDevice(ctx context.Context, path string) (string, error)
 	EnsureFileDeviceDirectory(ctx context.Context, directory string) (string, error)
 	GetFilesystemSpace(ctx context.Context, directory string) (string, internal.FilesystemSpace, error)
-	GetFilesystemTotal(ctx context.Context, directory string) (int64, error)
+	GetFilesystemInfo(ctx context.Context, directory string) (internal.FilesystemInfo, error)
+	GetThinPoolUsage(ctx context.Context, vgName, poolName string) (internal.ThinPoolUsage, error)
+	CreateOnDemandThinPool(ctx context.Context, vgName, poolName string, chunkBytes, metadataBytes int64) (string, error)
+	ExtendThinPoolMetadata(ctx context.Context, vgName, poolName string, addBytes int64) (string, error)
+	ExtendThinPoolToFreeSpace(ctx context.Context, vgName, poolName string) (string, error)
+	SetThinPoolQueueWhenFull(ctx context.Context, vgName, poolName string) (string, error)
 }
 
 type commands struct {
@@ -664,6 +669,175 @@ func (commands) ExtendLVFullVGSpace(vgName, lvName string) (string, error) {
 		return cmd.String(), err
 	}
 
+	return cmd.String(), nil
+}
+
+// GetThinPoolUsage reads vgName/poolName afresh — sizes, how full the data and
+// the metadata are, the chunk size and lv_when_full — for the on-demand growth
+// of file devices, which cannot wait for the next scan.
+func (commands) GetThinPoolUsage(ctx context.Context, vgName, poolName string) (internal.ThinPoolUsage, error) {
+	args := []string{"lvs", "--reportformat", "json", "--units", "B", "--nosuffix",
+		"-o", "lv_size,data_percent,lv_metadata_size,metadata_percent,chunk_size,lv_when_full,vg_free,vg_extent_size", vgName + "/" + poolName}
+	out, err := runLVMOutput(ctx, args)
+	if err != nil {
+		return internal.ThinPoolUsage{}, err
+	}
+	u, err := parseThinPoolUsage(out)
+	if err != nil {
+		return u, err
+	}
+	// The volumes in the pool and the spare metadata volume: all LVs of the
+	// Volume Group, hidden ones included.
+	out, err = runLVMOutput(ctx, []string{"lvs", "-a", "--reportformat", "json", "--units", "B", "--nosuffix",
+		"-o", "lv_name,lv_size,pool_lv", vgName})
+	if err != nil {
+		return u, err
+	}
+	u.AllocatedBytes, u.SpareBytes, err = parsePoolVolumes(out, poolName)
+	return u, err
+}
+
+func runLVMOutput(ctx context.Context, args []string) ([]byte, error) {
+	cmd := lvmCommandContext(ctx, args)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("unable to run cmd: %s, err: %w, stdErr: %s", cmd.String(), err, stderr.String())
+	}
+	return stdout.Bytes(), nil
+}
+
+// parsePoolVolumes sums the sizes of the LVs in poolName and finds the size of
+// the spare metadata volume in the output of `lvs -a -o lv_name,lv_size,pool_lv`.
+func parsePoolVolumes(out []byte, poolName string) (allocated, spare int64, err error) {
+	var report struct {
+		Report []struct {
+			LV []map[string]string `json:"lv"`
+		} `json:"report"`
+	}
+	if err := json.Unmarshal(out, &report); err != nil {
+		return 0, 0, fmt.Errorf("unable to parse lvs output: %w", err)
+	}
+	for _, r := range report.Report {
+		for _, lv := range r.LV {
+			size, err := strconv.ParseInt(strings.TrimSpace(lv["lv_size"]), 10, 64)
+			if err != nil {
+				return 0, 0, fmt.Errorf("lv_size of %s: %w", lv["lv_name"], err)
+			}
+			name := strings.Trim(lv["lv_name"], "[]")
+			switch {
+			case strings.TrimSpace(lv["pool_lv"]) == poolName:
+				allocated += size
+			case strings.HasSuffix(name, "_pmspare"):
+				spare = size
+			}
+		}
+	}
+	return allocated, spare, nil
+}
+
+func parseThinPoolUsage(out []byte) (internal.ThinPoolUsage, error) {
+	var report struct {
+		Report []struct {
+			LV []map[string]string `json:"lv"`
+		} `json:"report"`
+	}
+	if err := json.Unmarshal(out, &report); err != nil {
+		return internal.ThinPoolUsage{}, fmt.Errorf("unable to parse lvs output: %w", err)
+	}
+	if len(report.Report) == 0 || len(report.Report[0].LV) != 1 {
+		return internal.ThinPoolUsage{}, fmt.Errorf("lvs reported no single thin pool: %s", strings.TrimSpace(string(out)))
+	}
+	lv := report.Report[0].LV[0]
+	num := func(key string) (int64, error) {
+		v := strings.TrimSpace(lv[key])
+		if v == "" {
+			return 0, nil
+		}
+		return strconv.ParseInt(v, 10, 64)
+	}
+	pct := func(key string) (float64, error) {
+		v := strings.TrimSpace(lv[key])
+		if v == "" {
+			return 0, nil
+		}
+		return strconv.ParseFloat(v, 64)
+	}
+	var u internal.ThinPoolUsage
+	var err error
+	if u.DataBytes, err = num("lv_size"); err != nil {
+		return u, fmt.Errorf("lv_size: %w", err)
+	}
+	if u.MetadataBytes, err = num("lv_metadata_size"); err != nil {
+		return u, fmt.Errorf("lv_metadata_size: %w", err)
+	}
+	if u.ChunkBytes, err = num("chunk_size"); err != nil {
+		return u, fmt.Errorf("chunk_size: %w", err)
+	}
+	if u.VGFreeBytes, err = num("vg_free"); err != nil {
+		return u, fmt.Errorf("vg_free: %w", err)
+	}
+	if u.ExtentBytes, err = num("vg_extent_size"); err != nil {
+		return u, fmt.Errorf("vg_extent_size: %w", err)
+	}
+	if u.DataPercent, err = pct("data_percent"); err != nil {
+		return u, fmt.Errorf("data_percent: %w", err)
+	}
+	if u.MetadataPercent, err = pct("metadata_percent"); err != nil {
+		return u, fmt.Errorf("metadata_percent: %w", err)
+	}
+	u.WhenFull = strings.TrimSpace(lv["lv_when_full"])
+	return u, nil
+}
+
+// CreateOnDemandThinPool creates the thin pool of a Volume Group with an OnDemand
+// file device: on all the free space, with the chunk size and metadata size
+// worked out for the size the pool will grow to rather than for the small file
+// it starts on (LVM would size both for the latter, and metadata cannot be
+// shrunk to fit a larger chunk later), and --errorwhenfull n so that a write
+// that overtakes the growth queues instead of failing.
+func (commands) CreateOnDemandThinPool(ctx context.Context, vgName, poolName string, chunkBytes, metadataBytes int64) (string, error) {
+	args := []string{"lvcreate", "-ay", "-l", "100%FREE", "-T",
+		"--chunksize", fmt.Sprintf("%dk", chunkBytes/1024),
+		"--poolmetadatasize", fmt.Sprintf("%dk", metadataBytes/1024),
+		"--errorwhenfull", "n",
+		vgName + "/" + poolName}
+	return runLVM(ctx, args)
+}
+
+// ExtendThinPoolMetadata adds addBytes to the metadata of vgName/poolName (and
+// to the pool's spare metadata volume, which LVM keeps the same size).
+func (commands) ExtendThinPoolMetadata(ctx context.Context, vgName, poolName string, addBytes int64) (string, error) {
+	return runLVM(ctx, []string{"lvextend", "--poolmetadatasize", fmt.Sprintf("+%dk", addBytes/1024), vgName + "/" + poolName})
+}
+
+// ExtendThinPoolToFreeSpace gives all the free space of the Volume Group to the
+// data of vgName/poolName. Nothing to give is not an error.
+func (commands) ExtendThinPoolToFreeSpace(ctx context.Context, vgName, poolName string) (string, error) {
+	args := []string{"lvextend", "-l", "+100%FREE", vgName + "/" + poolName}
+	cmd := lvmCommandContext(ctx, args)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := errIfNotBenign(cmd.String(), cmd.Run(), stderr, benignResizeStdErr, silentExitIsBenign); err != nil {
+		return cmd.String(), err
+	}
+	return cmd.String(), nil
+}
+
+// SetThinPoolQueueWhenFull makes vgName/poolName queue writes when its data is
+// full instead of failing them.
+func (commands) SetThinPoolQueueWhenFull(ctx context.Context, vgName, poolName string) (string, error) {
+	return runLVM(ctx, []string{"lvchange", "--errorwhenfull", "n", vgName + "/" + poolName})
+}
+
+func runLVM(ctx context.Context, args []string) (string, error) {
+	cmd := lvmCommandContext(ctx, args)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stdErr: %s", cmd.String(), err, stderr.String())
+	}
 	return cmd.String(), nil
 }
 

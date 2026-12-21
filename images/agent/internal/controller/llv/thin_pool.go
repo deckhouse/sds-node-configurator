@@ -35,5 +35,5 @@ func (r *Reconciler) lockThinPool(ctx context.Context, llv *v1alpha1.LVMLogicalV
 }
 
 func (r *Reconciler) checkThinPoolSpace(lvg *v1alpha1.LVMVolumeGroup, poolName, lvName, sourceLVName string, size resource.Quantity) error {
-	return thinpoolalloc.CheckSpace(r.log, r.commands, lvg, poolName, lvName, sourceLVName, size)
+	return thinpoolalloc.CheckSpace(r.log, r.commands, r.thinPools, lvg, poolName, lvName, sourceLVName, size)
 }

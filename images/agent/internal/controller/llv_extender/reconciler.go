@@ -284,7 +284,7 @@ func (r *Reconciler) extendLV(
 		}
 		defer unlock()
 
-		err = thinpoolalloc.CheckSpace(log, r.commands, lvg, llv.Spec.Thin.PoolName, llv.Spec.ActualLVNameOnTheNode, "", size)
+		err = thinpoolalloc.CheckSpace(log, r.commands, r.thinPools, lvg, llv.Spec.Thin.PoolName, llv.Spec.ActualLVNameOnTheNode, "", size)
 		if errors.Is(err, thinpoolalloc.ErrNotEnoughSpace) {
 			log.Error(fmt.Sprintf("unable to extend the LV %s of the LVMLogicalVolume %s to %s", llv.Spec.ActualLVNameOnTheNode, llv.Name, size.String()), logger.Err(err))
 			return fmt.Sprintf("unable to extend LV, err: %s", err.Error()), nil

@@ -37,6 +37,7 @@ import (
 	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/ondemand"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
@@ -202,6 +203,11 @@ func (r *Reconciler) growFileDevicesIfNeeded(
 
 	for _, fd := range lvg.Spec.FileDevices {
 		if issues.shouldSkip(fd.Name) {
+			continue
+		}
+
+		if fd.Allocation == ondemand.AllocationOnDemand {
+			// Grown as its thin pool fills, by ondemand.Grower.
 			continue
 		}
 
@@ -1143,6 +1149,14 @@ func (r *Reconciler) provisionFileDevice(
 	if err != nil {
 		return "", fileDeviceRollback{}, fmt.Errorf("unable to work out the size of the fileDevices entry %q: %w", fd.Name, err)
 	}
+	onDemand := fd.Allocation == ondemand.AllocationOnDemand
+	if onDemand {
+		// An OnDemand file starts small; sizeBytes is its sizeLimit.
+		_, metadataBytes := ondemand.PoolGeometry(sizeBytes)
+		if sizeBytes, err = ondemand.InitialFileBytes(sizeBytes, r.cfg.FileDevicesOnDemandInitialBytes, metadataBytes); err != nil {
+			return "", fileDeviceRollback{}, fmt.Errorf("fileDevices entry %q: %w", fd.Name, err)
+		}
+	}
 
 	type findResult struct {
 		cmd     string
@@ -1215,6 +1229,11 @@ func (r *Reconciler) provisionFileDevice(
 	switch {
 	case statErr == nil:
 		existingBytes = allocatedBytes
+		if onDemand {
+			// An OnDemand file left from before may have grown past its initial
+			// size; it is completed as it is, never cut to the initial size.
+			sizeBytes = max(sizeBytes, existingBytes)
+		}
 	case errors.Is(statErr, utils.ErrFileDeviceAbsent):
 		fileAbsent = true
 		log.Debug(fmt.Sprintf("no existing backing file at %s; nothing is allocated yet", filePath))

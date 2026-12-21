@@ -72,6 +72,12 @@ const (
 	// Volume Group is still the size it was and still serving every volume on it.
 	// This is capacity that has not arrived, not storage that has broken.
 	ReasonFileDeviceGrowFailed = "FileDeviceGrowFailed"
+	// ReasonFileDeviceGrowthLimitReached and ReasonFileDeviceGrowthBlocked mirror
+	// the agent-side constants: the thin pool of an OnDemand file device needs to
+	// grow and its backing file is at sizeLimit, or cannot grow for want of space
+	// or because a step failed. The pool keeps serving at the size it has.
+	ReasonFileDeviceGrowthLimitReached = "FileDeviceGrowthLimitReached"
+	ReasonFileDeviceGrowthBlocked      = "FileDeviceGrowthBlocked"
 	// ReasonCacheStale mirrors the agent-side constant of the same name: the node
 	// has a Volume Group the agent's LVM cache does not know about yet, so the
 	// reconcile has nothing to work from and waits. Nothing is wrong with the

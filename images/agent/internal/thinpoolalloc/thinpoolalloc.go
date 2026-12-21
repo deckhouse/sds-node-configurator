@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 
@@ -37,6 +38,12 @@ type LVLister interface {
 	GetVGLVs(vgName string) ([]internal.LVData, string, bytes.Buffer, error)
 }
 
+// PotentialSource tells the size the data of a thin pool can reach by growing
+// an OnDemand file device (ondemand.Grower); ok is false for any other pool.
+type PotentialSource interface {
+	PotentialDataBytes(vgName, poolName string) (int64, bool)
+}
+
 type key struct {
 	vgName, poolName string
 }
@@ -49,6 +56,28 @@ type entry struct {
 type Locks struct {
 	mu    sync.Mutex
 	locks map[key]*entry
+
+	// potentials is the PotentialSource the agent's Grower registers.
+	potentials atomic.Pointer[PotentialSource]
+}
+
+// SetPotentialSource registers where the potential sizes of OnDemand thin pools
+// come from. Everything that shares these locks shares the source.
+func (l *Locks) SetPotentialSource(src PotentialSource) {
+	l.potentials.Store(&src)
+}
+
+// PotentialDataBytes implements PotentialSource for whoever holds the locks; a
+// nil Locks or no source registered reports no pool.
+func (l *Locks) PotentialDataBytes(vgName, poolName string) (int64, bool) {
+	if l == nil {
+		return 0, false
+	}
+	src := l.potentials.Load()
+	if src == nil || *src == nil {
+		return 0, false
+	}
+	return (*src).PotentialDataBytes(vgName, poolName)
 }
 
 func (l *Locks) Lock(ctx context.Context, vgName, poolName string) (func(), error) {
@@ -110,7 +139,10 @@ func (l *Locks) Refs(vgName, poolName string) int {
 	return e.refs
 }
 
-func CheckSpace(log logger.Logger, lister LVLister, lvg *v1alpha1.LVMVolumeGroup, poolName, lvName, sourceLVName string, size resource.Quantity) error {
+// For a thin pool that grows with an OnDemand file device the limit is computed
+// from the larger of its current size and the size it can reach (potentials,
+// which may be nil).
+func CheckSpace(log logger.Logger, lister LVLister, potentials PotentialSource, lvg *v1alpha1.LVMVolumeGroup, poolName, lvName, sourceLVName string, size resource.Quantity) error {
 	var pool *v1alpha1.LVMVolumeGroupThinPoolStatus
 	for i := range lvg.Status.ThinPools {
 		if lvg.Status.ThinPools[i].Name == poolName {
@@ -146,6 +178,12 @@ func CheckSpace(log logger.Logger, lister LVLister, lvg *v1alpha1.LVMVolumeGroup
 			if lv.LVName == lvName {
 				current = lv.LVSize.Value()
 			}
+		}
+	}
+
+	if potentials != nil {
+		if potential, ok := potentials.PotentialDataBytes(vgName, poolName); ok && potential > poolSize.Value() {
+			poolSize = *resource.NewQuantity(potential, resource.BinarySI)
 		}
 	}
 

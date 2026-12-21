@@ -26,6 +26,8 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/resource"
+
 	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-common-lib/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
@@ -69,6 +71,13 @@ const (
 	// not work"; the apiserver rejects it too, and this is the second line.
 	MaxFileDevicesMinFreeSpacePercent = 90
 
+	// The fileDevicesOnDemand settings of the module.
+	FileDevicesOnDemandPollInterval         = "FILE_DEVICES_ON_DEMAND_POLL_INTERVAL"
+	FileDevicesOnDemandInitialSize          = "FILE_DEVICES_ON_DEMAND_INITIAL_SIZE"
+	FileDevicesOnDemandGrowThresholdPercent = "FILE_DEVICES_ON_DEMAND_GROW_THRESHOLD_PERCENT"
+	FileDevicesOnDemandGrowStepPercent      = "FILE_DEVICES_ON_DEMAND_GROW_STEP_PERCENT"
+	FileDevicesOnDemandGrowStepMin          = "FILE_DEVICES_ON_DEMAND_GROW_STEP_MIN"
+
 	MissingBlockDeviceRetentionHours = "MISSING_BLOCK_DEVICE_RETENTION_HOURS"
 	// DefaultMissingBlockDeviceRetentionHours is how long a BlockDevice may stay
 	// Missing=True before the agent deletes it, when nothing references it. A
@@ -110,6 +119,8 @@ type Config struct {
 	// the reserve, which is the right setting only for a filesystem the node does
 	// not otherwise depend on.
 	FileDevicesMinFreeSpacePercent int
+	// FileDevicesOnDemand is how OnDemand file devices grow.
+	FileDevicesOnDemand FileDevicesOnDemandConfig
 	// MissingBlockDeviceRetention is how long a BlockDevice may stay
 	// Missing=True before the agent deletes it. Zero disables the deletion and
 	// keeps such records forever, as before the setting existed.
@@ -173,6 +184,12 @@ func NewConfig() (*Config, error) {
 			cfg.FileDevicesMinFreeSpacePercent = parsed
 		}
 	}
+
+	onDemand, err := newFileDevicesOnDemandConfig()
+	if err != nil {
+		return nil, err
+	}
+	cfg.FileDevicesOnDemand = onDemand
 
 	cfg.MissingBlockDeviceRetention = DefaultMissingBlockDeviceRetentionHours * time.Hour
 	if raw := os.Getenv(MissingBlockDeviceRetentionHours); raw != "" {
@@ -300,4 +317,78 @@ func validateFileDevicesDirectory(dir string) error {
 		return fmt.Errorf("[NewConfig] %s must not be the filesystem root: every absolute path would be a valid subdirectory of it, which disables the confinement it exists to provide", FileDevicesDirectory)
 	}
 	return nil
+}
+
+// FileDevicesOnDemandConfig is the module's fileDevicesOnDemand settings.
+type FileDevicesOnDemandConfig struct {
+	// PollInterval is how often the OnDemand thin pools are looked at.
+	PollInterval time.Duration
+	// InitialSizeBytes is the smallest size a backing file starts with.
+	InitialSizeBytes int64
+	// GrowThresholdPercent is how full a pool's data gets before its file grows.
+	GrowThresholdPercent int
+	// GrowStepPercent and GrowStepMinBytes size one growth step.
+	GrowStepPercent  int
+	GrowStepMinBytes int64
+}
+
+// The defaults and bounds of fileDevicesOnDemand, the same as in the module's
+// OpenAPI schema; the agent checks them again, as it does every other setting.
+const (
+	DefaultFileDevicesOnDemandPollInterval         = 2
+	DefaultFileDevicesOnDemandInitialSize          = "4Gi"
+	DefaultFileDevicesOnDemandGrowThresholdPercent = 70
+	DefaultFileDevicesOnDemandGrowStepPercent      = 25
+	DefaultFileDevicesOnDemandGrowStepMin          = "2Gi"
+)
+
+func newFileDevicesOnDemandConfig() (FileDevicesOnDemandConfig, error) {
+	intIn := func(name string, def, lo, hi int) (int, error) {
+		raw := os.Getenv(name)
+		if raw == "" {
+			return def, nil
+		}
+		v, err := strconv.Atoi(raw)
+		if err != nil {
+			return 0, fmt.Errorf("[NewConfig] %s must be an integer, got %q: %w", name, raw, err)
+		}
+		if v < lo || v > hi {
+			return 0, fmt.Errorf("[NewConfig] %s must be between %d and %d, got %d", name, lo, hi, v)
+		}
+		return v, nil
+	}
+	size := func(name, def string) (int64, error) {
+		raw := os.Getenv(name)
+		if raw == "" {
+			raw = def
+		}
+		q, err := resource.ParseQuantity(raw)
+		if err != nil {
+			return 0, fmt.Errorf("[NewConfig] %s must be a size such as 4Gi, got %q: %w", name, raw, err)
+		}
+		if q.Value() < 1<<20 {
+			return 0, fmt.Errorf("[NewConfig] %s must be at least 1Mi, got %q", name, raw)
+		}
+		return q.Value(), nil
+	}
+
+	var c FileDevicesOnDemandConfig
+	poll, err := intIn(FileDevicesOnDemandPollInterval, DefaultFileDevicesOnDemandPollInterval, 1, 10)
+	if err != nil {
+		return c, err
+	}
+	c.PollInterval = time.Duration(poll) * time.Second
+	if c.InitialSizeBytes, err = size(FileDevicesOnDemandInitialSize, DefaultFileDevicesOnDemandInitialSize); err != nil {
+		return c, err
+	}
+	if c.GrowThresholdPercent, err = intIn(FileDevicesOnDemandGrowThresholdPercent, DefaultFileDevicesOnDemandGrowThresholdPercent, 50, 95); err != nil {
+		return c, err
+	}
+	if c.GrowStepPercent, err = intIn(FileDevicesOnDemandGrowStepPercent, DefaultFileDevicesOnDemandGrowStepPercent, 5, 100); err != nil {
+		return c, err
+	}
+	if c.GrowStepMinBytes, err = size(FileDevicesOnDemandGrowStepMin, DefaultFileDevicesOnDemandGrowStepMin); err != nil {
+		return c, err
+	}
+	return c, nil
 }

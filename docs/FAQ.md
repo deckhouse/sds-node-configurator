@@ -639,7 +639,7 @@ File-backed devices allow you to allocate part of an existing filesystem for LVM
 - **Growth**: `sizeLimit` (or the deprecated `size`) can be increased on an existing entry; a share of the filesystem (`sizeLimit: 40%`) also grows when the filesystem is enlarged — the backing file, the loop device and the Physical Volume grow in place, online, without unmounting anything. `directory` cannot be changed; to take capacity from a different filesystem, add a new entry under a new `name` (at most 32 entries).
 - **No shrink**: `sizeLimit` and `size` cannot be lowered, and the edit is rejected at admission. Returning capacity means shrinking the Volume Group (`pvmove` + `vgreduce`), which can be impossible when the remaining Physical Volumes have no room and is destructive when it is not; for block devices the module only removes a Physical Volume that is already empty (see [Extracting a BlockDevice resource from LVMVolumeGroup](./resources.html#extracting-a-blockdevice-resource-from-lvmvolumegroup)). Space freed inside a volume stays with the backing file (see [Reclaiming space](#reclaiming-space-the-usual-answer-to-how-do-i-shrink-it)).
 - **Removing an entry**: An entry that was never provisioned can be removed from the spec. Removing one that backs a live Physical Volume is reported as drift on the `VGConfigurationApplied` condition (reason `FileDeviceDrift`) and never acted upon. The Volume Group keeps working and stays `Ready` — the reason is treated as an acceptable state, so the report does not take the node's storage out of service. To resolve the drift, either restore the entry or remove the Physical Volume by hand: `pvmove` + `vgreduce` + `pvremove`.
-- **Preallocated only**: Files are created with `fallocate`, which preallocates space on the filesystem. The agent refuses to create or grow a backing file that would leave the filesystem with less free space than the `fileDevicesMinFreeSpacePercent` module setting reserves (15% by default), so a too-large entry is reported on the resource instead of pushing the node into `DiskPressure`. Lower the setting only when `fileDevicesDirectory` points at a disk nothing else on the node depends on.
+- **Allocated, never sparse**: Files are created with `fallocate`, which preallocates space on the filesystem — all of `sizeLimit` at once, or, with `allocation: OnDemand`, as the thin pool fills (see [Growing on demand](#growing-on-demand-allocation-ondemand)). The agent refuses to create or grow a backing file that would leave the filesystem with less free space than the `fileDevicesMinFreeSpacePercent` module setting reserves (15% by default), so a too-large entry is reported on the resource instead of pushing the node into `DiskPressure`. Lower the setting only when `fileDevicesDirectory` points at a disk nothing else on the node depends on.
 - **Minimum size**: Each file device must be at least 1Gi.
 - **Performance overhead**: LVM on a loop device over a filesystem adds double indirection. Use file-backed devices only when dedicated disks are not available. The agent asks the loop driver for direct I/O to avoid caching every page twice; on a backing filesystem that does not support `O_DIRECT` (for example tmpfs) the kernel refuses, the agent logs a warning and continues with buffered I/O.
 - **Host LVM filter**: NodeGroupConfiguration adds loop devices to the host-wide LVM `global_filter`, so `lvm`/`pvs` run on the node do not see them (the filter is in `lvm.conf` and applies regardless of privileges). The agent re-attaches managed backing files at startup and passes its own `--config` for managed Volume Groups.
@@ -647,6 +647,28 @@ File-backed devices allow you to allocate part of an existing filesystem for LVM
 - **A stray `losetup` on the node is left alone**: The agent recognises a loop-backed Volume Group as its own only when the backing file's basename matches `sds-<lvgName>.<entryName>.img`, and it will not activate, re-tag, adopt or reconcile one that does not. That matters for images that carry the module's own LVM tags — a backup of a node disk attached with `losetup -f` for a restore, or a nested cluster on a rawfile-backed volume: the tag alone would make such a Volume Group look managed, and one sharing a name with a live Volume Group would then be reported as a duplicate. Nothing on the host needs to be done about it, but the agent log names any Volume Group it skips for this reason.
 - **Never `rm` a backing file while its loop device is attached**: The Physical Volume stays live on the unlinked inode — `losetup -a` shows the path as `(deleted)` — while the path itself resolves to nothing. The agent detects this and refuses to provision the entry, reporting `FileDeviceNotApplied` rather than creating a second file at the same path (which would add a second Physical Volume and double the Volume Group). Recover by restoring the file, or by moving the Physical Volume out with `pvmove` + `vgreduce` + `pvremove` and then removing the entry.
 - **Never `losetup` a managed backing file yourself**: Two loop devices over one backing file are two Physical Volumes of the same size over the same blocks. The agent refuses to act on such a file at all — it will not provision, grow or clean it up, and deleting the LVMVolumeGroup stops with the loop devices named on the condition rather than detaching one of the two and removing the file the other is still reading from. Detach the extra device with `losetup -d` and the reconcile continues on its own.
+
+### Growing on demand (`allocation: OnDemand`)
+
+With `allocation: OnDemand` the backing file does not take its whole `sizeLimit` at once. It starts small and grows as the Volume Group's thin pool fills, up to `sizeLimit` and as far as the `fileDevicesMinFreeSpacePercent` reserve allows. Every size the file reaches is fully allocated, so there is still no sparse file under the thin pool; it never shrinks.
+
+```yaml
+spec:
+  fileDevices:
+    - name: data
+      sizeLimit: 40%
+      allocation: OnDemand
+  thinPools:
+    - name: data
+      size: 100%
+```
+
+- **Shape of the Volume Group**: at most one `OnDemand` entry, and then exactly one thin pool, sized `100%`. Other entries and disks may be in the same Volume Group. Thick volumes are not created in it: the Volume Group's free extents are what the pool's metadata grows from. Use `Preallocated` for thick volumes or several thin pools.
+- **Start**: the file is created at `fileDevicesOnDemand.initialSize` (4Gi by default), raised to what the thin pool needs at least — its metadata, sized for the whole `sizeLimit`, twice (LVM keeps a spare copy), and 1Gi of data. A `sizeLimit` too small for that is refused (`FileDeviceNotApplied`).
+- **Growth**: the agent looks at the pool every `fileDevicesOnDemand.pollInterval` seconds (2 by default). When its data is `growThresholdPercent` full (70% by default) or its metadata is 50% full, the file grows by `growStepPercent` of its size (25%), at least `growStepMin` (2Gi): the new tail is allocated, then the loop device and the Physical Volume are resized, and the new extents go to the pool's metadata first, if it needs any, and then to its data. A write that overtakes the growth is queued by the pool (`--errorwhenfull n`, for up to 60 seconds) rather than failed.
+- **Metadata**: the pool's chunk size and metadata are worked out for the whole `sizeLimit` when the pool is created, as LVM would size them for a pool that large, with double headroom; they are not grown along with the data. With a share (`40%`), metadata follows when the filesystem is enlarged.
+- **Capacity for scheduling**: `status.thinPools[].potentialSize` is how large the pool's data can grow right now: what it has, what its volumes have already been promised, and its share of the free space above the reserve. The free space of a filesystem is divided between the `OnDemand` pools on it: what their volumes were promised comes first, then the rest is shared in proportion to how much each still lacks to reach its `sizeLimit`. `availableSpace` and the agent's own check when it creates a thin volume are computed from `potentialSize`, so a volume larger than the pool's current size is accepted when the file can grow to hold it. A thin volume with a size in percent is still a share of the pool's current size.
+- **When it cannot grow**: `VGConfigurationApplied` reports `FileDeviceGrowthLimitReached` (the file is at `sizeLimit` and the pool above the threshold) or `FileDeviceGrowthBlocked` (no room left above the reserve, a growth step failed, or the metadata is half full and cannot grow — the one way to run the metadata out, which needs an offline repair). The Volume Group stays `Ready` either way.
 
 ### Backing files created before the base directory moved
 
@@ -698,6 +720,8 @@ The reasons the agent reports on this condition while the Volume Group keeps wor
 | `ValidationFailed` | An entry is malformed (a directory outside the base path, a size below 1Gi). | Fix the entry. |
 | `FileDeviceNotApplied` | The node could not bring an entry up. | Free space in `directory`, or check the agent log for the exact command that failed. |
 | `FileDeviceGrowFailed` | Raising an entry's `size` did not go through. Every step of the growth sequence fails towards the smaller size, so the Volume Group is still the size it was. | Free space in `directory`; the round is retried. |
+| `FileDeviceGrowthLimitReached` | The thin pool of an `OnDemand` entry is above the growth threshold and its backing file is at `sizeLimit`. | Raise `sizeLimit`, or free volumes. |
+| `FileDeviceGrowthBlocked` | The thin pool of an `OnDemand` entry needs to grow and its backing file cannot: no room above the reserve, a growth step failed, or the metadata is half full and cannot grow. | Free space in `directory`, or check the agent log; treat the metadata case as urgent. |
 | `AliasResolutionFailed` | The agent cannot canonicalize the PV paths LVM reported and so cannot tell whether a loop device is already in the Volume Group. New file devices will not join until it clears. | Check the agent's `nsenter` binary and the `/dev/disk/by-id` links on the node. |
 | `FileDeviceDrift` | An entry backing a live Physical Volume was removed from the spec. | Restore the entry, or remove the Physical Volume by hand. |
 | `CacheStale` | The node has a Volume Group the agent's LVM cache does not know about yet, so the reconcile has nothing to work from. Clears itself. | Nothing; it resolves on the next scan. |
@@ -729,12 +753,14 @@ To actually give space back to the node, move the data off the file device: add 
 
 ### Monitoring
 
-The agent exports five gauges per node for file-backed devices:
+The agent exports these metrics per node for file-backed devices:
 
 | Metric | Labels | Meaning |
 |---|---|---|
 | `sds_node_configurator_file_device_size_bytes` | `node`, `lvg_name`, `volume_group`, `file_device` | size of the Physical Volume created on one backing file |
 | `sds_node_configurator_file_device_unbacked_bytes` | `node`, `lvg_name`, `volume_group`, `file_device` | bytes of the backing file not backed by the filesystem: holes the agent could not allocate again. Anything above zero means a write into that part can fail under the Volume Group; alert on it |
+| `sds_node_configurator_file_device_size_limit_bytes` | `node`, `lvg_name`, `file_device` | `sizeLimit` of an `OnDemand` entry, in bytes |
+| `sds_node_configurator_file_device_grow_total` | `node`, `lvg_name`, `result` | counter of passes in which an `OnDemand` thin pool needed to grow, by result: `ok`, `limit`, `blocked`, `error`. A rising `blocked` or `limit` is worth an alert |
 | `sds_node_configurator_file_devices_directory_allocated_bytes` | `node`, `directory` | total size the module has preallocated in the directory |
 | `sds_node_configurator_file_devices_directory_free_bytes` | `node`, `directory` | free space left on the filesystem holding the directory |
 | `sds_node_configurator_file_devices_directory_total_bytes` | `node`, `directory` | size of that filesystem |

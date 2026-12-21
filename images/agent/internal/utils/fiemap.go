@@ -346,43 +346,43 @@ func sumRanges(rs []fileRange) int64 {
 	return n
 }
 
-// GetFilesystemTotal returns the size of the filesystem holding directory on the
-// node: fstatfs on the directory opened below the node's root (see
-// openInHostRoot). A directory that does not exist comes back as an error
-// wrapping fs.ErrNotExist — told apart from every other failure, unlike the exit
-// status of `stat -f` — so that a caller may measure its parent instead without
-// mistaking an I/O error or a timeout for absence. Bounded by ctx and by
-// holeChecks in the same way as hostFileHasHoles.
-func (commands) GetFilesystemTotal(ctx context.Context, directory string) (int64, error) {
+// GetFilesystemInfo reports the filesystem holding directory on the node:
+// fstatfs on the directory opened below the node's root (see openInHostRoot). A
+// directory that does not exist comes back as an error wrapping fs.ErrNotExist —
+// told apart from every other failure, unlike the exit status of `stat -f` — so
+// that a caller may measure its parent instead without mistaking an I/O error or
+// a timeout for absence. Bounded by ctx and by holeChecks in the same way as
+// hostFileHasHoles.
+func (commands) GetFilesystemInfo(ctx context.Context, directory string) (internal.FilesystemInfo, error) {
 	select {
 	case holeChecks <- struct{}{}:
 	case <-ctx.Done():
-		return 0, fmt.Errorf("waiting to measure the filesystem of %s: %w", directory, ctx.Err())
+		return internal.FilesystemInfo{}, fmt.Errorf("waiting to measure the filesystem of %s: %w", directory, ctx.Err())
 	}
 
 	type result struct {
-		total int64
-		err   error
+		info internal.FilesystemInfo
+		err  error
 	}
 	done := make(chan result, 1)
 	go func() {
 		defer func() { <-holeChecks }()
-		total, err := filesystemTotalInHostRoot(directory)
-		done <- result{total: total, err: err}
+		info, err := filesystemInfoInHostRoot(directory)
+		done <- result{info: info, err: err}
 	}()
 
 	select {
 	case r := <-done:
-		return r.total, r.err
+		return r.info, r.err
 	case <-ctx.Done():
-		return 0, fmt.Errorf("measuring the filesystem of %s: %w", directory, ctx.Err())
+		return internal.FilesystemInfo{}, fmt.Errorf("measuring the filesystem of %s: %w", directory, ctx.Err())
 	}
 }
 
-func filesystemTotalInHostRoot(directory string) (int64, error) {
+func filesystemInfoInHostRoot(directory string) (internal.FilesystemInfo, error) {
 	root, err := unix.Open(hostRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return 0, fmt.Errorf("open %s: %w", hostRoot, err)
+		return internal.FilesystemInfo{}, fmt.Errorf("open %s: %w", hostRoot, err)
 	}
 	defer unix.Close(root)
 
@@ -398,18 +398,22 @@ func filesystemTotalInHostRoot(directory string) (int64, error) {
 	})
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return 0, fmt.Errorf("%s does not exist on the node: %w", directory, fs.ErrNotExist)
+			return internal.FilesystemInfo{}, fmt.Errorf("%s does not exist on the node: %w", directory, fs.ErrNotExist)
 		}
-		return 0, fmt.Errorf("open %s on the node: %w", directory, err)
+		return internal.FilesystemInfo{}, fmt.Errorf("open %s on the node: %w", directory, err)
 	}
 	defer unix.Close(fd)
 
 	var st unix.Statfs_t
 	if err := unix.Fstatfs(fd, &st); err != nil {
-		return 0, fmt.Errorf("statfs %s: %w", directory, err)
+		return internal.FilesystemInfo{}, fmt.Errorf("statfs %s: %w", directory, err)
 	}
 	if st.Bsize <= 0 || st.Blocks == 0 {
-		return 0, fmt.Errorf("statfs %s: the filesystem reports no size", directory)
+		return internal.FilesystemInfo{}, fmt.Errorf("statfs %s: the filesystem reports no size", directory)
 	}
-	return int64(st.Blocks) * st.Bsize, nil //nolint:gosec // block counts of a real filesystem fit in int64
+	return internal.FilesystemInfo{
+		TotalBytes:     int64(st.Blocks) * st.Bsize, //nolint:gosec // block counts of a real filesystem fit in int64
+		AvailableBytes: int64(st.Bavail) * st.Bsize, //nolint:gosec // same
+		ID:             fmt.Sprintf("%x:%x", st.Fsid.Val[0], st.Fsid.Val[1]),
+	}, nil
 }
