@@ -35,6 +35,15 @@ const (
 	// so a restart of the controller does not start the period over.
 	NodeMissingSinceAnnotation = "storage.deckhouse.io/node-missing-since"
 
+	// DedicatedVolumeGroupAnnotation, set to DedicatedVolumeGroupValue on an
+	// LVMVolumeGroup, says that the module owning the group allocates its whole
+	// Volume Group by design, for example to one thick volume sized 100%FREE.
+	// The free space of such a group is not a capacity signal, so the
+	// D8SdsNodeConfiguratorLVMVolumeGroupSpace* alerts skip it; the thin pool
+	// alerts still apply.
+	DedicatedVolumeGroupAnnotation = "storage.deckhouse.io/dedicated-volume-group"
+	DedicatedVolumeGroupValue      = "true"
+
 	blockDeviceLabelPrefix                = "status.blockdevice.storage.deckhouse.io"
 	BlockDeviceTypeLabelKey               = blockDeviceLabelPrefix + "/type"
 	BlockDeviceFSTypeLabelKey             = blockDeviceLabelPrefix + "/fstype"

@@ -172,6 +172,12 @@ var (
 		Help:      "VG free space from LVMVolumeGroup status in bytes.",
 	}, []string{"node", "lvg_name", "volume_group"})
 
+	lvgDedicated = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "lvg_dedicated",
+		Help:      "1 for an LVMVolumeGroup annotated as dedicated: its owner allocates the whole Volume Group by design. Absent for other groups.",
+	}, []string{"node", "lvg_name", "volume_group"})
+
 	lvgThinPoolActualSizeBytes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespace,
 		Name:      "lvg_thin_pool_actual_size_bytes",
@@ -358,6 +364,7 @@ func init() {
 	metrics.Registry.MustRegister(lvmLogicalVolumeUsedPercent)
 	metrics.Registry.MustRegister(lvgVGSizeBytes)
 	metrics.Registry.MustRegister(lvgVGFreeBytes)
+	metrics.Registry.MustRegister(lvgDedicated)
 	metrics.Registry.MustRegister(lvgThinPoolActualSizeBytes)
 	metrics.Registry.MustRegister(lvgThinPoolAllocatedSizeBytes)
 	metrics.Registry.MustRegister(lvgThinPoolUsedSizeBytes)
@@ -500,6 +507,10 @@ func (m *Metrics) LVGVGSizeBytes(lvgName, volumeGroup string) prometheus.Gauge {
 
 func (m *Metrics) LVGVGFreeBytes(lvgName, volumeGroup string) prometheus.Gauge {
 	return lvgVGFreeBytes.WithLabelValues(m.node, lvgName, volumeGroup)
+}
+
+func (m *Metrics) LVGDedicated(lvgName, volumeGroup string) prometheus.Gauge {
+	return lvgDedicated.WithLabelValues(m.node, lvgName, volumeGroup)
 }
 
 func (m *Metrics) LVGThinPoolActualSizeBytes(lvgName, volumeGroup, thinPool string) prometheus.Gauge {
@@ -822,6 +833,11 @@ func (m *Metrics) UpdateLVGStatusMetrics(lvgs map[string]v1alpha1.LVMVolumeGroup
 		// Update VG metrics from LVG status
 		m.LVGVGSizeBytes(lvg.Name, vgName).Set(float64(lvg.Status.VGSize.Value()))
 		m.LVGVGFreeBytes(lvg.Name, vgName).Set(float64(lvg.Status.VGFree.Value()))
+		if lvg.Annotations[v1alpha1.DedicatedVolumeGroupAnnotation] == v1alpha1.DedicatedVolumeGroupValue {
+			m.LVGDedicated(lvg.Name, vgName).Set(1)
+		} else {
+			lvgDedicated.DeleteLabelValues(m.node, lvg.Name, vgName)
+		}
 
 		// Update thin pool metrics from LVG status
 		for _, tp := range lvg.Status.ThinPools {
@@ -862,6 +878,7 @@ func (m *Metrics) UpdateLVGStatusMetrics(lvgs map[string]v1alpha1.LVMVolumeGroup
 			if len(parts) == 3 {
 				lvgVGSizeBytes.DeleteLabelValues(parts[0], parts[1], parts[2])
 				lvgVGFreeBytes.DeleteLabelValues(parts[0], parts[1], parts[2])
+				lvgDedicated.DeleteLabelValues(parts[0], parts[1], parts[2])
 			}
 		}
 	}

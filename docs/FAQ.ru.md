@@ -239,6 +239,12 @@ d8 k get lvg %lvg-name% -o jsonpath='{range .status.thinPools[*]}{.name}{"\t"}{.
 
 Предел действует на тома модуля `sds-local-volume`. Модуль `sds-replicated-volume` его не использует: overprovisioning в его LVMThin-пулах ограничивает LINSTOR.
 
+## Почему для некоторых LVMVolumeGroup не срабатывают алерты о месте в группе томов?
+
+`D8SdsNodeConfiguratorLVMVolumeGroupSpaceLow` и `D8SdsNodeConfiguratorLVMVolumeGroupSpaceCritical` пропускают LVMVolumeGroup с аннотацией `storage.deckhouse.io/dedicated-volume-group: "true"`. Её ставит модуль, который по замыслу отдаёт под свои тома всю группу томов: например, sds-elastic выделяет каждому OSD один thick-том размером `100%FREE`. Заполненная группа томов здесь — штатное состояние, а не нехватка места. Алерты по thin-пулам для такой группы продолжают работать.
+
+Агент публикует для каждой такой группы метрику `sds_node_configurator_lvg_dedicated` со значением `1`. Не ставьте аннотацию на группу с обычными томами: место в ней закончится без алерта.
+
 ## Что происходит, если один thin pool в LVMVolumeGroup не удаётся создать?
 
 LVMVolumeGroup остаётся `Ready`, а остальные thin pool продолжают принимать тома. Условие `VGConfigurationApplied` — `False` с причиной `ThinPoolCreationFailed` (группа томов создавалась) или `ThinPoolReconcileFailed` (thin pool существующей группы томов не удалось создать, расширить или удалить), а в сообщении перечислены thin pool, на которых произошла ошибка, и ошибка `lvcreate`. Несозданного thin pool нет в `status.thinPools`, а `status.thinPoolReady` показывает, сколько из заявленных thin pool существует. Тома, которым нужен этот thin pool, на узел не планируются. Агент повторяет попытку при каждом проходе, поэтому thin pool появится, как только причина будет устранена, например когда в группе томов появится достаточно свободного места.

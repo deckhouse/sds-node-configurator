@@ -10,6 +10,8 @@
                > clamp_min(max by (node, lvg_name, volume_group) (sds_node_configurator_lvg_vg_size_bytes) * 0.1, 1073741824))
           ) * 100, 0, 100)
           >= 85
+        unless on (node, lvg_name, volume_group)
+          max by (node, lvg_name, volume_group) (sds_node_configurator_lvg_dedicated)
       for: 5m
       keep_firing_for: 5m
       labels:
@@ -24,7 +26,7 @@
         description: |
           The space of the Volume Group `{{ $labels.volume_group }}` of the LVMVolumeGroup `{{ $labels.lvg_name }}` on node `{{ $labels.node }}` that is not taken by thin pools is 85% used or more. Current usage: {{ printf "%.1f" $value }}%.
 
-          A thin pool takes its whole size from the Volume Group when it is created, so the space of the pools is left out here: the free space of a Volume Group that is entirely given to a thin pool is zero by design, and the fullness of the pools themselves is reported by `D8SdsNodeConfiguratorThinPoolSpace*`. This alert measures what is left for thick volumes, and for growing the thin pools. When the thin pools take 90% of the Volume Group or more, or less than 1 GiB is left outside them, this alert stays silent: the remainder is too small to measure reliably, and its exhaustion only shows when a thin pool cannot be extended.
+          A thin pool takes its whole size from the Volume Group when it is created, so the space of the pools is left out here: the free space of a Volume Group that is entirely given to a thin pool is zero by design, and the fullness of the pools themselves is reported by `D8SdsNodeConfiguratorThinPoolSpace*`. This alert measures what is left for thick volumes, and for growing the thin pools. When the thin pools take 90% of the Volume Group or more, or less than 1 GiB is left outside them, this alert stays silent: the remainder is too small to measure reliably, and its exhaustion only shows when a thin pool cannot be extended. It is also silent for an LVMVolumeGroup with the `storage.deckhouse.io/dedicated-volume-group: "true"` annotation, which the module owning the group sets when it allocates the whole Volume Group by design, such as the OSD groups of sds-elastic.
 
           The volumes already in the group keep working, writes included. What runs out is room for new thick volumes and for extending thin pools: a volume that does not fit in the free space is not created on this LVMVolumeGroup.
 
@@ -44,6 +46,8 @@
                > clamp_min(max by (node, lvg_name, volume_group) (sds_node_configurator_lvg_vg_size_bytes) * 0.1, 1073741824))
           ) * 100, 0, 100)
           >= 95
+        unless on (node, lvg_name, volume_group)
+          max by (node, lvg_name, volume_group) (sds_node_configurator_lvg_dedicated)
       for: 5m
       keep_firing_for: 5m
       labels:
@@ -58,7 +62,7 @@
         description: |
           The space of the Volume Group `{{ $labels.volume_group }}` of the LVMVolumeGroup `{{ $labels.lvg_name }}` on node `{{ $labels.node }}` that is not taken by thin pools is 95% used or more. Current usage: {{ printf "%.1f" $value }}%.
 
-          A thin pool takes its whole size from the Volume Group when it is created, so the space of the pools is left out here: the free space of a Volume Group that is entirely given to a thin pool is zero by design, and the fullness of the pools themselves is reported by `D8SdsNodeConfiguratorThinPoolSpace*`. This alert measures what is left for thick volumes, and for growing the thin pools. When the thin pools take 90% of the Volume Group or more, or less than 1 GiB is left outside them, this alert stays silent: the remainder is too small to measure reliably, and its exhaustion only shows when a thin pool cannot be extended.
+          A thin pool takes its whole size from the Volume Group when it is created, so the space of the pools is left out here: the free space of a Volume Group that is entirely given to a thin pool is zero by design, and the fullness of the pools themselves is reported by `D8SdsNodeConfiguratorThinPoolSpace*`. This alert measures what is left for thick volumes, and for growing the thin pools. When the thin pools take 90% of the Volume Group or more, or less than 1 GiB is left outside them, this alert stays silent: the remainder is too small to measure reliably, and its exhaustion only shows when a thin pool cannot be extended. It is also silent for an LVMVolumeGroup with the `storage.deckhouse.io/dedicated-volume-group: "true"` annotation, which the module owning the group sets when it allocates the whole Volume Group by design, such as the OSD groups of sds-elastic.
 
           Almost nothing is left for new thick volumes, for growing the existing ones or for extending a thin pool or its metadata. A thin pool that cannot be extended runs into the same wall as a full one.
 

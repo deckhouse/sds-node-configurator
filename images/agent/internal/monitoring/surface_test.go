@@ -56,6 +56,7 @@ var wantSurface = []string{
 	"sds_node_configurator_file_devices_directory_free_bytes                GAUGE   directory,node",
 	"sds_node_configurator_file_devices_directory_total_bytes               GAUGE   directory,node",
 	"sds_node_configurator_foreign_loop_udev_events_skipped_total           COUNTER node",
+	"sds_node_configurator_lvg_dedicated                                    GAUGE   lvg_name,node,volume_group",
 	"sds_node_configurator_lvg_thin_pool_actual_size_bytes                  GAUGE   lvg_name,node,thin_pool,volume_group",
 	"sds_node_configurator_lvg_thin_pool_allocated_size_bytes               GAUGE   lvg_name,node,thin_pool,volume_group",
 	"sds_node_configurator_lvg_thin_pool_allocation_limit_bytes             GAUGE   lvg_name,node,thin_pool,volume_group",
@@ -110,6 +111,7 @@ func touchEverySeries(m *Metrics) {
 	m.LVMLogicalVolumeUsedPercent("vg", "lv").Set(1)
 	m.LVGVGSizeBytes("lvg", "vg").Set(1)
 	m.LVGVGFreeBytes("lvg", "vg").Set(1)
+	m.LVGDedicated("lvg", "vg").Set(1)
 	m.LVGThinPoolActualSizeBytes("lvg", "vg", "tp").Set(1)
 	m.LVGThinPoolAllocatedSizeBytes("lvg", "vg", "tp").Set(1)
 	m.LVGThinPoolUsedSizeBytes("lvg", "vg", "tp").Set(1)

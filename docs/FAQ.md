@@ -239,6 +239,12 @@ A thin LVMLogicalVolume whose `size` is set in percent takes that share of the p
 
 The limit applies to the volumes of `sds-local-volume`. `sds-replicated-volume` does not use it: overprovisioning of its LVMThin pools is limited by LINSTOR.
 
+## Why do the Volume Group space alerts not fire for some LVMVolumeGroups?
+
+`D8SdsNodeConfiguratorLVMVolumeGroupSpaceLow` and `D8SdsNodeConfiguratorLVMVolumeGroupSpaceCritical` skip an LVMVolumeGroup with the `storage.deckhouse.io/dedicated-volume-group: "true"` annotation. A module that allocates the whole Volume Group by design sets it: sds-elastic, for example, gives each OSD one thick volume of `100%FREE`. A full Volume Group of such a group is the intended state, not a lack of space. The thin pool alerts still apply to it.
+
+The agent publishes `sds_node_configurator_lvg_dedicated` with the value `1` for every such group. Do not set the annotation on a group that holds ordinary volumes: its free space would then run out without an alert.
+
 ## What happens when one thin pool of an LVMVolumeGroup cannot be created?
 
 The LVMVolumeGroup stays `Ready`, and its other thin pools keep receiving volumes. The `VGConfigurationApplied` condition is `False` with the reason `ThinPoolCreationFailed` (the Volume Group was being created) or `ThinPoolReconcileFailed` (a thin pool of an existing Volume Group could not be created, extended or removed), and its message names the thin pools that failed and the `lvcreate` error. A thin pool that was not created is absent from `status.thinPools`, and `status.thinPoolReady` shows how many of the declared thin pools exist. Volumes that ask for that thin pool are not scheduled to the node. The agent retries on every reconcile, so the thin pool appears once its cause is fixed, for example once there is enough free space in the Volume Group.
