@@ -306,6 +306,64 @@ func TestUpdateLVMVolumeGroupByConfiguredFromSetComparesValues(t *testing.T) {
 	}
 }
 
+// A template may leave `directory` out; the module's webhook stores one on each
+// group when the entry is created. That stored value is not a difference from
+// the template: writing the template back on every pass would ask the webhook to
+// repair the same request each time and fail whenever it is down. A new entry is
+// written without a directory, for the webhook to fill, and the template itself
+// is not touched.
+func TestUpdateLVMVolumeGroupByConfiguredFromSetKeepsStoredDirectories(t *testing.T) {
+	ctx := context.Background()
+	node := v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-0"}}
+
+	lvgSet := blockLVGSet("set-a", "vg")
+	lvgSet.Spec.LVGTemplate.FileDevices = []v1alpha1.LVMVolumeGroupFileDeviceSpec{
+		{Name: "d1", Size: resource.MustParse("4Gi")},
+	}
+
+	stored := configureLVGBySet(lvgSet, node)
+	stored.Name = "set-a-0"
+	stored.Spec.FileDevices = []v1alpha1.LVMVolumeGroupFileDeviceSpec{
+		{Name: "d1", Directory: "/var/lib/deckhouse/sds/file-devices", Size: resource.MustParse("4Gi")},
+	}
+
+	t.Run("in line apart from the stored directory: no write", func(t *testing.T) {
+		cl := NewFakeClient()
+		existing := stored.DeepCopy()
+		require.NoError(t, cl.Create(ctx, existing))
+		resourceVersion := existing.ResourceVersion
+
+		updated, err := updateLVMVolumeGroupByConfiguredFromSet(ctx, cl, existing, configureLVGBySet(lvgSet, node))
+		require.NoError(t, err)
+		assert.False(t, updated)
+		assert.Equal(t, resourceVersion, existing.ResourceVersion)
+	})
+
+	t.Run("a grown entry keeps its directory, a new one is left for the webhook", func(t *testing.T) {
+		cl := NewFakeClient()
+		existing := stored.DeepCopy()
+		require.NoError(t, cl.Create(ctx, existing))
+
+		grown := lvgSet.DeepCopy()
+		grown.Spec.LVGTemplate.FileDevices = []v1alpha1.LVMVolumeGroupFileDeviceSpec{
+			{Name: "d1", Size: resource.MustParse("8Gi")},
+			{Name: "d2", Size: resource.MustParse("4Gi")},
+		}
+		updated, err := updateLVMVolumeGroupByConfiguredFromSet(ctx, cl, existing, configureLVGBySet(grown, node))
+		require.NoError(t, err)
+		assert.True(t, updated)
+
+		got := &v1alpha1.LVMVolumeGroup{}
+		require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(existing), got))
+		require.Len(t, got.Spec.FileDevices, 2)
+		assert.Equal(t, "/var/lib/deckhouse/sds/file-devices", got.Spec.FileDevices[0].Directory)
+		assert.Equal(t, resource.MustParse("8Gi"), got.Spec.FileDevices[0].Size)
+		assert.Empty(t, got.Spec.FileDevices[1].Directory)
+
+		assert.Empty(t, grown.Spec.LVGTemplate.FileDevices[0].Directory, "the template is not modified")
+	})
+}
+
 // A set already Created for its spec stays Created through the passes its
 // groups trigger; Pending is written only for a spec not acted on yet.
 func TestReconcileLVMVolumeGroupSetWritesPendingOnlyForANewSpec(t *testing.T) {

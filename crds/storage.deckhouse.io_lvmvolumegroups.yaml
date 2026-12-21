@@ -165,6 +165,11 @@ spec:
                         Absolute directory on the node's filesystem where the backing file
                         will be created.
 
+                        Optional. When omitted, the module's admission webhook sets it to the
+                        current value of the module setting fileDevicesDirectory when the entry
+                        is created, and the value is stored in the resource: changing the module
+                        setting later does not move existing entries.
+
                         Must be the module's configured base directory
                         (fileDevicesDirectory, default /var/lib/deckhouse/sds/file-devices) or a
                         subdirectory of it; the agent rejects paths outside that subtree so a
@@ -219,7 +224,6 @@ spec:
                       pattern: ^[0-9]+(Mi|Gi|Ti|Pi|Ei)$
                       type: string
                   required:
-                  - directory
                   - name
                   - size
                   type: object
@@ -227,7 +231,8 @@ spec:
                   - message: A fileDevices entry's 'size' must be at least 1Gi.
                     rule: quantity(self.size).compareTo(quantity('1Gi')) >= 0
                   - message: A fileDevices entry's 'directory' is immutable.
-                    rule: self.directory == oldSelf.directory
+                    rule: '!has(oldSelf.directory) || (has(self.directory) && self.directory
+                      == oldSelf.directory)'
                   - message: A fileDevices entry's 'size' can only be increased. Shrinking
                       a Volume Group is not supported.
                     rule: quantity(self.size).compareTo(quantity(oldSelf.size)) >=

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/deckhouse/sds-common-lib/logger"
@@ -30,9 +31,17 @@ import (
 const (
 	LLVSValidatorID = "LLVSValidator"
 	LVGValidatorID  = "LVGValidator"
+	LVGMutatorID    = "LVGMutator"
+
+	// FileDevicesDirectoryEnv carries the module setting fileDevicesDirectory,
+	// the directory an LVMVolumeGroup fileDevices entry without one gets.
+	FileDevicesDirectoryEnv = "FILE_DEVICES_DIRECTORY"
 )
 
-func Handlers(log logger.Logger, cl client.Reader) (map[string]http.Handler, error) {
+// Handlers builds the admission handlers. fileDevicesDirectory is the module
+// setting of the same name; empty leaves fileDevices entries without a directory
+// as they are, for the agent to report.
+func Handlers(log logger.Logger, cl client.Reader, fileDevicesDirectory string) (map[string]http.Handler, error) {
 	kwhLog := kwhlogger.New(log)
 
 	llvs, err := GetValidatingWebhookHandler(LLVSValidate, LLVSValidatorID, &cn.LVMLogicalVolumeSnapshot{}, kwhLog)
@@ -43,6 +52,11 @@ func Handlers(log logger.Logger, cl client.Reader) (map[string]http.Handler, err
 	if err != nil {
 		return nil, fmt.Errorf("creating the LVMVolumeGroup validator: %w", err)
 	}
+	// Unstructured, not the typed object: see LVGDefaultFileDeviceDirectory.
+	lvgMutate, err := GetMutatingWebhookHandler(LVGDefaultFileDeviceDirectory(fileDevicesDirectory, log.Named("lvg-mutate")), LVGMutatorID, &unstructured.Unstructured{}, kwhLog)
+	if err != nil {
+		return nil, fmt.Errorf("creating the LVMVolumeGroup mutator: %w", err)
+	}
 	return map[string]http.Handler{
 		// Kept for one transition release: during a Helm upgrade the webhook
 		// Deployment updates before the old ValidatingWebhookConfiguration (which
@@ -51,5 +65,6 @@ func Handlers(log logger.Logger, cl client.Reader) (map[string]http.Handler, err
 		// ValidatingAdmissionPolicy; this route can be dropped in a later release.
 		"/llvs-validate": llvs,
 		"/lvg-validate":  lvg,
+		"/lvg-mutate":    lvgMutate,
 	}, nil
 }

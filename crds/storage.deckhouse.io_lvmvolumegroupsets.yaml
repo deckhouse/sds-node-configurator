@@ -150,7 +150,9 @@ spec:
                         directory:
                           description: |-
                             Absolute directory on the node's filesystem where the backing file
-                            will be created. The agent creates the directory automatically
+                            will be created. Optional: when omitted, each LVMVolumeGroup of the set gets the
+                            module setting fileDevicesDirectory as it is when the entry is added to that
+                            LVMVolumeGroup, and keeps it. The agent creates the directory automatically
                             (mkdir -p) if it does not exist; the path must be absolute and
                             must not contain '..' segments.
                           maxLength: 4096
@@ -177,7 +179,6 @@ spec:
                           pattern: ^[0-9]+(Mi|Gi|Ti|Pi|Ei)$
                           type: string
                       required:
-                      - directory
                       - name
                       - size
                       type: object
@@ -185,7 +186,8 @@ spec:
                       - message: A fileDevices entry's 'size' must be at least 1Gi.
                         rule: quantity(self.size).compareTo(quantity('1Gi')) >= 0
                       - message: A fileDevices entry's 'directory' is immutable.
-                        rule: self.directory == oldSelf.directory
+                        rule: '!has(oldSelf.directory) || (has(self.directory) &&
+                          self.directory == oldSelf.directory)'
                       - message: A fileDevices entry's 'size' can only be increased.
                           Shrinking a Volume Group is not supported.
                         rule: quantity(self.size).compareTo(quantity(oldSelf.size))

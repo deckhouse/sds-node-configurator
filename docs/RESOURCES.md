@@ -214,7 +214,7 @@ All selected block devices must belong to the same node for [LVMVolumeGroup](./c
 
 When dedicated block devices are not available, you can allocate part of an existing filesystem for LVM by using file-backed devices (`spec.fileDevices`). The agent will create a preallocated file, attach it as a loop device, and use it as an LVM Physical Volume.
 
-Each `spec.fileDevices[].directory` must be inside the base directory configured by the `fileDevicesDirectory` module setting (default `/var/lib/deckhouse/sds/file-devices`); the agent rejects paths outside it so a stray entry cannot fill an arbitrary host path. To place backing files on a dedicated data disk, mount the disk on the node and set `fileDevicesDirectory` to its mount point in the module configuration.
+`spec.fileDevices[].directory` may be omitted: the module's admission webhook then sets it to the current `fileDevicesDirectory` when the entry is created, and the value is stored in the resource, so a later change of the setting does not move existing entries. A directory that is given must be inside the base directory configured by the `fileDevicesDirectory` module setting (default `/var/lib/deckhouse/sds/file-devices`); the agent rejects paths outside it so a stray entry cannot fill an arbitrary host path. To place backing files on a dedicated data disk, mount the disk on the node and set `fileDevicesDirectory` to its mount point in the module configuration.
 
 Creating a Volume Group backed by a 50Gi file on an existing filesystem:
 
@@ -230,7 +230,6 @@ spec:
   actualVGNameOnTheNode: "vg-file"
   fileDevices:
     - name: data-0
-      directory: /var/lib/deckhouse/sds/file-devices
       size: 50Gi
 ```
 

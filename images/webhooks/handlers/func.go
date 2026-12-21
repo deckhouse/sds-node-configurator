@@ -23,6 +23,7 @@ import (
 	kwhhttp "github.com/slok/kubewebhook/v2/pkg/http"
 	"github.com/slok/kubewebhook/v2/pkg/log"
 	"github.com/slok/kubewebhook/v2/pkg/model"
+	kwhmutating "github.com/slok/kubewebhook/v2/pkg/webhook/mutating"
 	kwhvalidating "github.com/slok/kubewebhook/v2/pkg/webhook/validating"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -45,4 +46,17 @@ func GetValidatingWebhookHandler(validationFunc func(ctx context.Context, _ *mod
 	validatingWebhookHandler, err := kwhhttp.HandlerFor(kwhhttp.HandlerConfig{Webhook: validatingWebhook, Logger: logger})
 
 	return validatingWebhookHandler, err
+}
+
+func GetMutatingWebhookHandler(mutator kwhmutating.Mutator, mutatorID string, obj metav1.Object, logger log.Logger) (http.Handler, error) {
+	mutatingWebhook, err := kwhmutating.NewWebhook(kwhmutating.WebhookConfig{
+		ID:      mutatorID,
+		Obj:     obj,
+		Mutator: mutator,
+		Logger:  logger,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return kwhhttp.HandlerFor(kwhhttp.HandlerConfig{Webhook: mutatingWebhook, Logger: logger})
 }

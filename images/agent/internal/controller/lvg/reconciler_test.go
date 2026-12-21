@@ -1719,7 +1719,7 @@ func TestValidateFileDevice(t *testing.T) {
 			ObjectMeta: v1.ObjectMeta{Name: "vg-a"},
 			Spec:       v1alpha1.LVMVolumeGroupSpec{FileDevices: []v1alpha1.LVMVolumeGroupFileDeviceSpec{fd}},
 		}, &reason, &totalSize)
-		assert.Contains(t, reason.String(), "directory is empty")
+		assert.Contains(t, reason.String(), "directory is not set")
 	})
 
 	t.Run("size_too_small", func(t *testing.T) {

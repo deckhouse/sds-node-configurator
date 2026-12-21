@@ -1,0 +1,35 @@
+{{- /* MutatingWebhookConfiguration for LVMVolumeGroups: a fileDevices entry without a directory
+       gets the one it already has, or fileDevicesDirectory. Only requests that have such an entry
+       are sent (matchConditions), so the module's own writes to LVMVolumeGroups do not depend on
+       the webhook; status updates go to the subresource, which is not matched. */ -}}
+{{- $lvgMutateCA := .Values.sdsNodeConfigurator.internal.customWebhookCert.ca }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: "d8-{{ .Chart.Name }}-lvg-mutation"
+  annotations:
+    werf.io/deploy-dependency-controller: state=ready,kind=Deployment,name=controller,namespace=d8-{{ .Chart.Name }}
+    werf.io/deploy-dependency-service: state=present,kind=Service,name=webhooks,namespace=d8-{{ .Chart.Name }}
+  {{- include "helm_lib_module_labels" (list .) | nindent 2 }}
+webhooks:
+  - name: "d8-{{ .Chart.Name }}-lvg-mutation.deckhouse.io"
+    rules:
+      - apiGroups: ["storage.deckhouse.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["lvmvolumegroups"]
+        scope: Cluster
+    matchConditions:
+      - name: file-device-without-directory
+        expression: "has(object.spec.fileDevices) && object.spec.fileDevices.exists(f, !has(f.directory) || f.directory == '')"
+    clientConfig:
+      service:
+        namespace: "d8-{{ .Chart.Name }}"
+        name: "webhooks"
+        path: "/lvg-mutate"
+      caBundle: {{ $lvgMutateCA | b64enc | quote }}
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    reinvocationPolicy: Never
+    timeoutSeconds: 5

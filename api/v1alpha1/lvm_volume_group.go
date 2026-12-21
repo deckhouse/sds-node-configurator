@@ -195,7 +195,7 @@ type LVMVolumeGroupSpec struct {
 
 // +k8s:deepcopy-gen=true
 // +kubebuilder:validation:XValidation:rule="quantity(self.size).compareTo(quantity('1Gi')) >= 0",message="A fileDevices entry's 'size' must be at least 1Gi."
-// +kubebuilder:validation:XValidation:rule="self.directory == oldSelf.directory",message="A fileDevices entry's 'directory' is immutable."
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.directory) || (has(self.directory) && self.directory == oldSelf.directory)",message="A fileDevices entry's 'directory' is immutable."
 // +kubebuilder:validation:XValidation:rule="quantity(self.size).compareTo(quantity(oldSelf.size)) >= 0",message="A fileDevices entry's 'size' can only be increased. Shrinking a Volume Group is not supported."
 type LVMVolumeGroupFileDeviceSpec struct {
 	// Name is the entry's primary key (x-kubernetes-list-map-keys) and the only
@@ -228,6 +228,11 @@ type LVMVolumeGroupFileDeviceSpec struct {
 	// Absolute directory on the node's filesystem where the backing file
 	// will be created.
 	//
+	// Optional. When omitted, the module's admission webhook sets it to the
+	// current value of the module setting fileDevicesDirectory when the entry
+	// is created, and the value is stored in the resource: changing the module
+	// setting later does not move existing entries.
+	//
 	// Must be the module's configured base directory
 	// (fileDevicesDirectory, default /var/lib/deckhouse/sds/file-devices) or a
 	// subdirectory of it; the agent rejects paths outside that subtree so a
@@ -243,7 +248,8 @@ type LVMVolumeGroupFileDeviceSpec struct {
 	// enough free space for the requested size.
 	// +kubebuilder:validation:MaxLength=4096
 	// +kubebuilder:validation:Pattern=`^/[^/]+(/[^/]+)*$`
-	Directory string `json:"directory"`
+	// +optional
+	Directory string `json:"directory,omitempty"`
 	// Size of the preallocated backing file. Must be at least 1Gi;
 	// a smaller value is rejected at admission, because `size` cannot
 	// be lowered afterwards and an entry accepted below the minimum is

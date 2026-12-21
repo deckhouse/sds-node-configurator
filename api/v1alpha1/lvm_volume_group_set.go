@@ -159,7 +159,7 @@ type LVMVolumeGroupTemplate struct {
 	// +listType=map
 	// +listMapKey=name
 	// +crd-enricher:raw:items.properties.name.description="Identifier of this file device within each Volume Group the set creates.\nBecomes part of the backing file's name on the node."
-	// +crd-enricher:raw:items.properties.directory.description="Absolute directory on the node's filesystem where the backing file\nwill be created. The agent creates the directory automatically\n(mkdir -p) if it does not exist; the path must be absolute and\nmust not contain '..' segments."
+	// +crd-enricher:raw:items.properties.directory.description="Absolute directory on the node's filesystem where the backing file\nwill be created. Optional: when omitted, each LVMVolumeGroup of the set gets the\nmodule setting fileDevicesDirectory as it is when the entry is added to that\nLVMVolumeGroup, and keeps it. The agent creates the directory automatically\n(mkdir -p) if it does not exist; the path must be absolute and\nmust not contain '..' segments."
 	// +crd-enricher:raw:items.properties.size.description="Size of the preallocated backing file. Must be at least 1Gi;\na smaller value is rejected at admission, since `size` cannot be\nlowered afterwards.\n\nOnly binary units are accepted; `1G` (10^9 bytes) is below the\n1Gi (2^30 bytes) minimum and is rejected at admission. The value\nmust be a whole number of the unit it names — `1536Mi`, not\n`1.5Gi`; see the same field on LVMVolumeGroup for why."
 	FileDevices []LVMVolumeGroupFileDeviceSpec `json:"fileDevices,omitempty"`
 	// Lets the agent take a block device out of the Volume Group once it no longer

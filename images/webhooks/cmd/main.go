@@ -86,7 +86,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	hs, err := handlers.Handlers(log, cl)
+	hs, err := handlers.Handlers(log, cl, os.Getenv(handlers.FileDevicesDirectoryEnv))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error creating the webhook handlers: %s", err)
 		os.Exit(1)

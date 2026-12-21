@@ -384,20 +384,55 @@ func matchConfiguredLVGWithExistingOne(lvg *v1alpha1.LVMVolumeGroup, lvgs map[st
 // updateLVMVolumeGroupByConfiguredFromSet brings the fields the set manages back
 // to the template. They are compared by value: the API server drops an empty
 // fileDevices list and writes sizes back in their canonical form.
+//
+// A template entry without a directory takes the one the LVMVolumeGroup already
+// stores for the entry of the same name (see inheritFileDeviceDirectories).
 func updateLVMVolumeGroupByConfiguredFromSet(ctx context.Context, cl client.Client, existing, configured *v1alpha1.LVMVolumeGroup) (bool, error) {
+	fileDevices := inheritFileDeviceDirectories(configured.Spec.FileDevices, existing.Spec.FileDevices)
+
 	if equality.Semantic.DeepEqual(existing.Spec.ThinPools, configured.Spec.ThinPools) &&
 		equality.Semantic.DeepEqual(existing.Spec.BlockDeviceSelector, configured.Spec.BlockDeviceSelector) &&
-		equality.Semantic.DeepEqual(existing.Spec.FileDevices, configured.Spec.FileDevices) &&
+		equality.Semantic.DeepEqual(existing.Spec.FileDevices, fileDevices) &&
 		existing.Spec.ReleaseEmptyBlockDevices == configured.Spec.ReleaseEmptyBlockDevices {
 		return false, nil
 	}
 
 	existing.Spec.ThinPools = configured.Spec.ThinPools
 	existing.Spec.BlockDeviceSelector = configured.Spec.BlockDeviceSelector
-	existing.Spec.FileDevices = configured.Spec.FileDevices
+	existing.Spec.FileDevices = fileDevices
 	existing.Spec.ReleaseEmptyBlockDevices = configured.Spec.ReleaseEmptyBlockDevices
 
 	return true, cl.Update(ctx, existing)
+}
+
+// inheritFileDeviceDirectories returns the template's fileDevices with every
+// entry that names no directory given the directory of the stored entry with the
+// same name.
+//
+// A template may leave `directory` out; the module's mutating webhook fills it in
+// on each LVMVolumeGroup when the entry is created. Compared as they are, the
+// template and the LVMVolumeGroup would then differ forever, and every pass would
+// write the template back — a request the webhook would have to repair each
+// time, and one that fails while the webhook is down. Entries new to the
+// LVMVolumeGroup stay without a directory and get it from the webhook. The
+// template is not modified.
+func inheritFileDeviceDirectories(template, stored []v1alpha1.LVMVolumeGroupFileDeviceSpec) []v1alpha1.LVMVolumeGroupFileDeviceSpec {
+	if !slices.ContainsFunc(template, func(fd v1alpha1.LVMVolumeGroupFileDeviceSpec) bool { return fd.Directory == "" }) {
+		return template
+	}
+	dirs := make(map[string]string, len(stored))
+	for _, fd := range stored {
+		if fd.Directory != "" {
+			dirs[fd.Name] = fd.Directory
+		}
+	}
+	out := slices.Clone(template)
+	for i := range out {
+		if out[i].Directory == "" {
+			out[i].Directory = dirs[out[i].Name]
+		}
+	}
+	return out
 }
 
 // updateLVMVolumeGroupSetLVGsIfNeeded records in the status the LVMVolumeGroups

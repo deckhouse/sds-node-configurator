@@ -199,7 +199,7 @@ func main() {
 			log.Error("unable to create the Kubernetes client for the webhooks", logger.Err(err))
 			os.Exit(1)
 		}
-		hs, err := handlers.Handlers(baseLog.Named("webhooks"), cl)
+		hs, err := handlers.Handlers(baseLog.Named("webhooks"), cl, os.Getenv(handlers.FileDevicesDirectoryEnv))
 		if err != nil {
 			log.Error("unable to create the webhook handlers", logger.Err(err))
 			os.Exit(1)

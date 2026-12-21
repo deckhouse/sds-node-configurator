@@ -114,7 +114,12 @@ func (r *Reconciler) validateFileDevice(
 	reason *strings.Builder,
 ) {
 	if fd.Directory == "" {
-		fmt.Fprintf(reason, "fileDevices[%d].directory is empty. ", index)
+		// The module's mutating webhook sets an omitted directory when the entry is
+		// created; an entry stored without one got past it (the webhook was
+		// disabled or the setting was empty). The agent does not pick a directory
+		// itself: whatever it picked would have to stay that way, and only a
+		// stored value can.
+		fmt.Fprintf(reason, "fileDevices[%d].directory is not set; it is filled in by the module's admission webhook from fileDevicesDirectory when the entry is created, so check that the webhook is running and set the directory explicitly. ", index)
 		return
 	}
 

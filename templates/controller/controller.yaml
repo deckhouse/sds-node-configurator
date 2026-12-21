@@ -17,6 +17,7 @@
   (dict "name" "AGENT_NAMESPACE" "valueFrom" (dict "fieldRef" (dict "fieldPath" "metadata.namespace")))
   (dict "name" "MISSING_BLOCK_DEVICE_RETENTION_HOURS" "value" (.Values.sdsNodeConfigurator.missingBlockDeviceRetentionHours | toString))
   (dict "name" "MISSING_NODE_GRACE_PERIOD_MINUTES" "value" (.Values.sdsNodeConfigurator.missingNodeGracePeriodMinutes | toString))
+  (dict "name" "FILE_DEVICES_DIRECTORY" "value" (.Values.sdsNodeConfigurator.fileDevicesDirectory | toString))
 }}
 
 {{- $config := dict
