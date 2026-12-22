@@ -18,11 +18,15 @@ package scheduler
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/deckhouse/sds-node-configurator/images/sds-common-scheduler-extender/pkg/cache"
 	"github.com/deckhouse/sds-node-configurator/images/sds-common-scheduler-extender/pkg/consts"
 	srv "github.com/deckhouse/sds-replicated-volume/api/v1alpha1"
 )
@@ -182,5 +186,44 @@ func TestFilter_PoolMustHoldReplicatedAndSharedClaims(t *testing.T) {
 			assert.Contains(t, filterNodeA(t, tc.pvcs, dryRun, tc.objects(tc.tight)...), tc.reason, "%s, dry run %v", tc.name, dryRun)
 			assert.Empty(t, filterNodeA(t, tc.pvcs, dryRun, tc.objects(tc.roomy)...), "%s, dry run %v", tc.name, dryRun)
 		}
+	}
+}
+
+// Reservations of other volumes can take more than the pool has free. A bound EventuallyLocal
+// volume that does not grow asks nothing of the pool, so the node with its replica passes; a
+// growing volume still needs its delta.
+func TestFilter_ZeroClaimPassesOverReservedPool(t *testing.T) {
+	for _, tc := range []struct {
+		request string
+		passes  bool
+	}{{"40Gi", true}, {"41Gi", false}} {
+		t.Run(tc.request, func(t *testing.T) {
+			pvc := testBoundPVC("pvc-bound", "default", "repl-sc", "pv1")
+			pvc.Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse(tc.request)
+			pv := testPV("pv1", "pv1")
+			pv.Spec.Capacity[corev1.ResourceStorage] = resource.MustParse("40Gi")
+			cl := newFakeClient(
+				testSC("repl-sc", consts.SdsReplicatedVolumeProvisioner),
+				testRSC("repl-sc", srv.VolumeAccessEventuallyLocal, "repl-pool"),
+				testRSP("repl-pool", srv.ReplicatedStoragePoolTypeLVM, "lvg-a"),
+				readyLVGOnNode("lvg-a", "node-a", hundredGiB, 10*oneGiB),
+				testNode("node-a", true),
+				pvc, pv, testRV("pv1", []srv.DatameshMember{diskfulMember("node-a")}),
+				testNewControlPlaneMC(),
+			)
+			c := newTestCache()
+			c.AddReservation("default/other", time.Minute, 20*oneGiB, []cache.StoragePoolKey{{LVGName: "lvg-a"}})
+			s := newTestScheduler(cl, c)
+			s.targetProvisioners = []string{consts.SdsReplicatedVolumeProvisioner}
+			nodeNames := []string{"node-a"}
+
+			res := callFilter(t, s, ExtenderArgs{Pod: podWithPVCs("", "pvc-bound"), NodeNames: &nodeNames})
+			require.NotNil(t, res.NodeNames)
+			if tc.passes {
+				assert.Equal(t, nodeNames, *res.NodeNames, "failed nodes: %v", res.FailedNodes)
+				return
+			}
+			assert.Contains(t, res.FailedNodes["node-a"], "does not have enough space")
+		})
 	}
 }

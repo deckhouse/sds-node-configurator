@@ -462,6 +462,12 @@ func checkPodClaims(
 		}
 		checked[c.key] = true
 
+		// Nothing is asked of the pool: the volumes already exist. Other volumes' reservations
+		// can exceed its free space, and that must not reject the node.
+		if podClaims[c.key] == 0 {
+			continue
+		}
+
 		hasSpace, err := checkPoolHasSpace(ctx, cl, schedulerCache, c.key, podClaims[c.key], podReservationIDs...)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to check space for %s", c.key.String()), logger.Err(err))
