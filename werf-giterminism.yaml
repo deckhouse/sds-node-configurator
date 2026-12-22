@@ -1,5 +1,7 @@
 giterminismConfigVersion: 1
 config:
+  allowUncommittedTemplates:
+    - .werf/ssdlc-svace.tmpl
   goTemplateRendering: # The rules for the Go-template functions to be able to pass build context to the release
     allowEnvVariables:
       - /CI_.+/
@@ -11,8 +13,6 @@ config:
       - DISTRO_PACKAGES_PROXY
       - MODULE_EDITION
       - SVACE_ENABLED
-      - SVACE_ANALYZE_HOST
-      - SVACE_ANALYZE_SSH_USER
       - ACTIONS_ID_TOKEN_REQUEST_TOKEN
       - VAULT_KEY
       - WERF_SIGN_KEY
@@ -25,6 +25,7 @@ config:
       - DISTRO_PACKAGES_PROXY
       - GO_PRIVATE_TOKEN
     allowEnvVariables:
+      - SSDLC_SVACE_S3_KEY
       - REGISTRY_USER
       - REGISTRY_PASSWORD
       - VAULT_ADDR

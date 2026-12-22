@@ -15,6 +15,8 @@ git:
     stageDependencies:
       install:
         - '**/*'
+      beforeSetup: []
+      setup: []
     excludePaths:
       - images/{{ $.ImageName }}/werf.yaml
       - images/webhooks/werf.inc.yaml
@@ -29,7 +31,7 @@ from: {{ index $.Images "builder/golang" }}
 final: false
 
 import:
-  - image: {{ .ModuleNamePrefix }}{{ .ImageName }}-src-artifact
+  - from: {{ .ModuleNamePrefix }}{{ .ImageName }}-src-artifact
     add: /src
     to: /src
     before: install
@@ -38,13 +40,19 @@ mount:
 {{ include "mount points for golang builds" . }}
 
 secrets:
+{{- if eq $.SVACE_ENABLED "true" }}
+{{ include "ssdlc.svace.secrets" $ }}
+{{- end }}
 - id: GOPROXY
   value: {{ .GOPROXY }}
 {{ include "secret for private go modules" . }}
 
 shell:
+{{- if eq $.SVACE_ENABLED "true" }}
+  beforeInstall:
+{{- include "ssdlc.svace.tools" $ | nindent 4 }}
+{{- end }}
   setup:
-    {{- include "svace toolchain for golang builds" . | nindent 4 }}
     {{- include "auth for private go modules" . | nindent 4 }}
     - cd /src/images/{{ $.ImageName }}/cmd
     - GOPROXY=$(cat /run/secrets/GOPROXY) go mod download
@@ -61,7 +69,7 @@ git:
 {{- include "image mount points" . }}
 
 import:
-  - image: {{ .ModuleNamePrefix }}{{ .ImageName }}-golang-artifact
+  - from: {{ .ModuleNamePrefix }}{{ .ImageName }}-golang-artifact
     add: /{{ $.ImageName }}
     to: /{{ $.ImageName }}
     before: setup

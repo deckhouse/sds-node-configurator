@@ -5,8 +5,7 @@
 
 {{- range $ImageManifest := regexSplit "\n?---[ \t]*\n" $Images -1 }}
   {{- $ImageManifest := $ImageManifest | fromYaml }}
-  {{- /* Exclude *-vex-artifact images: they only carry the cosign VEX attestation and must not be published as module images nor re-scanned. */ -}}
-  {{- if and $ImageManifest.image (ne ($ImageManifest.final | toJson) "false") (eq $ImageManifest.image (trimSuffix "-vex-artifact" $ImageManifest.image)) }}
+  {{- if and $ImageManifest.image (ne ($ImageManifest.final | toJson) "false") }}
     {{- $ImagesIDList = append $ImagesIDList $ImageManifest.image }}
   {{- end }}
 {{- end }}

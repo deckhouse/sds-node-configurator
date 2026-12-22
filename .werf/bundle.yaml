@@ -52,27 +52,32 @@ shell:
 ---
 image: bundle
 from: scratch
+vex: known_vulnerabilities.vex
 import:
+  - from: release-channel-version-artifact
+    add: /changelog.yaml
+    to: /changelog.yaml
+    after: setup
   # Rendering .werf/images-digests.yaml is required!
-  - image: images-digests
+  - from: images-digests
     add: /images_digests.json
     to: /images_digests.json
     after: setup
   # Rendering .werf/go-hooks.yaml is required!
-  - image: go-hooks-artifact
+  - from: go-hooks-artifact
     add: /go-hooks
     to: /hooks/go-hooks
     after: setup
   # Rendering .werf/choose-edition.yaml is required!
-  - image: choose-edition
+  - from: choose-edition
     add: /openapi
     to: /openapi
     after: setup
-  - image: docs-generator
+  - from: docs-generator
     add: /docs/RELEASE_NOTES.md
     to: /docs/RELEASE_NOTES.md
     after: setup
-  - image: docs-generator
+  - from: docs-generator
     add: /docs/RELEASE_NOTES.ru.md
     to: /docs/RELEASE_NOTES.ru.md
     after: setup
@@ -92,9 +97,3 @@ git:
       - templates
       - Chart.yaml
       - module.yaml
-
-# Attach an OpenVEX attestation to the bundle image so trivy suppresses the
-# unfixable golang.org/x/crypto/openpgp advisory (GO-2026-5932) that would
-# otherwise be reported against the go-hooks binary embedded at /hooks/go-hooks.
-# Predicate: /known_vulnerabilities.vex (repo root, per the "vex mitigation" template).
-{{- include "vex mitigation" (list $ "bundle") }}
