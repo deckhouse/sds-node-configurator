@@ -3,7 +3,7 @@ module github.com/deckhouse/sds-node-configurator/images/agent
 go 1.27.5
 
 require (
-	github.com/deckhouse/sds-common-lib v0.32.0
+	github.com/deckhouse/sds-common-lib v0.32.1
 	github.com/deckhouse/sds-node-configurator/api v0.0.0-20250130211935-b68366dfd0f8
 	github.com/deckhouse/sds-node-configurator/lib/go/common v0.0.0-00010101000000-000000000000
 	github.com/deckhouse/deckhouse/pkg/kube-rbac-auth v0.3.0
