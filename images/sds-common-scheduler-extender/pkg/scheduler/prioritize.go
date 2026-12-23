@@ -261,7 +261,6 @@ func scoreNodes(
 	resultMtx := &sync.Mutex{}
 	wg := &sync.WaitGroup{}
 	wg.Add(len(*nodeNames))
-	errs := make(chan error, len(managedPVCs)*len(*nodeNames))
 
 	for i, nodeName := range *nodeNames {
 		go func(i int, nodeName string) {
@@ -397,15 +396,6 @@ func scoreNodes(
 	}
 	wg.Wait()
 	log.Debug("goroutines work is done")
-	if len(errs) != 0 {
-		for err = range errs {
-			log.Error("an error occurs while scoring the nodes", logger.Err(err))
-		}
-	}
-	close(errs)
-	if err != nil {
-		return nil, err
-	}
 
 	return result, nil
 }

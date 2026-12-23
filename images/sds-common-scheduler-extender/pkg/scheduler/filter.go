@@ -321,7 +321,6 @@ func filterNodes(
 
 	wg := &sync.WaitGroup{}
 	wg.Add(len(*nodeNames))
-	errs := make(chan error, len(*nodeNames)*len(managedPVCs))
 
 	for i, nodeName := range *nodeNames {
 		go func(i int, nodeName string) {
@@ -376,16 +375,6 @@ func filterNodes(
 	}
 	wg.Wait()
 	log.Debug("goroutines work is done")
-	if len(errs) != 0 {
-		for err = range errs {
-			log.Error("an error occurs while filtering the nodes", logger.Err(err))
-		}
-	}
-	close(errs)
-	if err != nil {
-		log.Error(fmt.Sprintf("unable to filter nodes for the Pod, last error: %s", err.Error()), logger.Err(err))
-		return nil, err
-	}
 
 	return result, nil
 }
