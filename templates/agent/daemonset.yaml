@@ -141,7 +141,10 @@ spec:
           # on the node: that form demands the dm-snapshot target even for a thin origin. The agent
           # itself creates thin snapshots with `--type thin` and does not need it, so a kernel
           # without dm_snapshot must not keep the agent from starting.
-          - modprobe dm_thin_pool || echo "dm_thin_pool is not available, thin pools cannot be created on this node" >&2; modprobe dm_snapshot || echo "dm_snapshot is not available, skipped"
+          #
+          # A target that is already loaded or built into the kernel has a directory in /sys/module.
+          # A Deckhouse Engine node has both built in and carries no modprobe.
+          - '[ -d /sys/module/dm_thin_pool ] || modprobe dm_thin_pool || echo "dm_thin_pool is not available, thin pools cannot be created on this node" >&2; [ -d /sys/module/dm_snapshot ] || modprobe dm_snapshot || echo "dm_snapshot is not available, skipped"'
         # Privileged mode is required to use nsenter and access the host's mount namespace.
         # This is necessary to run modprobe and load the dm_thin_pool kernel module on the host.
         securityContext:
