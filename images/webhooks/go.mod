@@ -3,7 +3,7 @@ module github.com/deckhouse/sds-node-configurator/images/webhooks
 go 1.27.5
 
 require (
-	github.com/deckhouse/sds-common-lib v0.32.1
+	github.com/deckhouse/sds-common-lib v0.32.2
 	github.com/deckhouse/sds-node-configurator/api v0.0.0-20250206203415-a9ffd855f5a3
 	github.com/deckhouse/sds-node-configurator/lib/go/common v0.0.0-00010101000000-000000000000
 	github.com/slok/kubewebhook/v2 v2.7.0
