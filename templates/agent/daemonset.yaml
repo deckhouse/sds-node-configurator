@@ -183,7 +183,7 @@ spec:
           httpGet:
             path: /healthz
             host: 127.0.0.1
-            port: 4228
+            port: 4202
             scheme: HTTP
           periodSeconds: 2
           failureThreshold: 150
@@ -191,7 +191,7 @@ spec:
           httpGet:
             path: /readyz
             host: 127.0.0.1
-            port: 4228
+            port: 4202
             scheme: HTTP
           initialDelaySeconds: 5
           failureThreshold: 2
@@ -200,13 +200,13 @@ spec:
           httpGet:
             path: /healthz
             host: 127.0.0.1
-            port: 4228
+            port: 4202
             scheme: HTTP
           periodSeconds: 1
           failureThreshold: 3
         env:
           - name: HEALTH_PROBE_BIND_ADDRESS
-            value: 127.0.0.1:4228
+            value: 127.0.0.1:4202
           - name: POD_IP
             valueFrom:
               fieldRef:

@@ -6,7 +6,8 @@ highlights: []
 
 # Optional sections — delete rather than leave empty.
 # new_features: []
-# improvements: []
+improvements:
+  - "The agent no longer listens on port 4228 of the nodes: its health probes are served on `127.0.0.1:4202`, next to the metrics port."
 # fixes: []
 # security: []
 # breaking: []

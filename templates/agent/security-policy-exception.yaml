@@ -98,11 +98,12 @@ spec:
         protocol: TCP
         metadata:
           description: |
-            Port `4202` of the sds-node-configurator-agent container, bound on the node because the Pod runs in the host network. The agent serves its metrics to Prometheus on it over HTTPS and authorizes every scrape itself.
+            Port `4202` of the sds-node-configurator-agent container, bound on the node because the Pod runs in the host network. The agent serves its metrics to Prometheus on it over HTTPS and authorizes every scrape itself. On `127.0.0.1` of the same port it answers the kubelet health probes.
           {{- if $speSupportsRussianJustification }}
           descriptionRu: |-
             Агент sds-node-configurator-agent отдаёт Prometheus метрики по HTTPS на порту `4202` узла и
-            проверяет права доступа при каждом запросе.
+            проверяет права доступа при каждом запросе. На `127.0.0.1` того же порта он отвечает на
+            health-пробы kubelet.
           {{- end }}
   volumes:
     types:
