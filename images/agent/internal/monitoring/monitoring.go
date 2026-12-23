@@ -658,6 +658,10 @@ func isThinPool(lv internal.LVData) bool {
 	return len(lv.LVAttr) > 0 && lv.LVAttr[0] == 't'
 }
 
+func isThinVolume(lv internal.LVData) bool {
+	return len(lv.LVAttr) > 0 && lv.LVAttr[0] == 'V'
+}
+
 // UpdateLVMMetrics updates metrics for LVM volume groups, thin pools, and logical volumes.
 // Only VGs and LVs that belong to managed VGs (from LVMVolumeGroup resources) are included.
 // Returns collected parsing errors that should be logged by the caller.
@@ -740,6 +744,7 @@ func (m *Metrics) UpdateLVMMetrics(vgs []internal.VGData, lvs []internal.LVData,
 			// Calculate and update used bytes and percent
 			var usedBytes float64
 			var usedPercent float64
+			dataKnown := false
 			var metadataUsedPercent float64
 			metadataKnown := false
 
@@ -751,6 +756,7 @@ func (m *Metrics) UpdateLVMMetrics(vgs []internal.VGData, lvs []internal.LVData,
 				} else {
 					usedPercent = dataPercent
 					usedBytes = sizeBytes * dataPercent / 100.0
+					dataKnown = true
 				}
 			}
 
@@ -765,11 +771,17 @@ func (m *Metrics) UpdateLVMMetrics(vgs []internal.VGData, lvs []internal.LVData,
 				}
 			}
 
-			m.LVMThinPoolUsedBytes(lv.VGName, lv.LVName).Set(usedBytes)
-			m.LVMThinPoolUsedPercent(lv.VGName, lv.LVName).Set(usedPercent)
-			// LVM reports no metadata figure for a pool it cannot read, and a figure that
-			// does not parse is as good as none. Publishing 0 for it would read as an
-			// empty metadata volume and silence the alert on it; no series says "unknown".
+			// LVM reports no figures for a pool it cannot read, an inactive one included,
+			// and a figure that does not parse is as good as none. Publishing 0 for it
+			// would read as an empty pool or metadata volume and silence the alert on it;
+			// no series says "unknown".
+			if dataKnown {
+				m.LVMThinPoolUsedBytes(lv.VGName, lv.LVName).Set(usedBytes)
+				m.LVMThinPoolUsedPercent(lv.VGName, lv.LVName).Set(usedPercent)
+			} else {
+				lvmThinPoolUsedBytes.DeleteLabelValues(m.node, lv.VGName, lv.LVName)
+				lvmThinPoolUsedPercent.DeleteLabelValues(m.node, lv.VGName, lv.LVName)
+			}
 			if metadataKnown {
 				m.LVMThinPoolMetadataUsedPercent(lv.VGName, lv.LVName).Set(metadataUsedPercent)
 			} else {
@@ -786,28 +798,35 @@ func (m *Metrics) UpdateLVMMetrics(vgs []internal.VGData, lvs []internal.LVData,
 			// Calculate and update used bytes and percent
 			var usedBytes float64
 			var usedPercent float64
+			usedKnown := false
 
-			if lv.DataPercent != "" {
-				// Thin volume - has DataPercent
+			switch {
+			case lv.DataPercent != "":
 				dataPercent, err := strconv.ParseFloat(lv.DataPercent, 64)
 				if err != nil {
 					errs = append(errs, fmt.Errorf("failed to parse DataPercent %q for LV %s/%s: %w",
 						lv.DataPercent, lv.VGName, lv.LVName, err))
-					// Fallback to thick volume behavior on parse error
-					usedBytes = sizeBytes
-					usedPercent = 100.0
 				} else {
 					usedPercent = dataPercent
 					usedBytes = sizeBytes * dataPercent / 100.0
+					usedKnown = true
 				}
-			} else {
+			case !isThinVolume(lv):
 				// Thick volume - 100% of allocated size is used
 				usedBytes = sizeBytes
 				usedPercent = 100.0
+				usedKnown = true
 			}
 
-			m.LVMLogicalVolumeUsedBytes(lv.VGName, lv.LVName).Set(usedBytes)
-			m.LVMLogicalVolumeUsedPercent(lv.VGName, lv.LVName).Set(usedPercent)
+			// A thin volume without a figure is not measured, usually because it is
+			// inactive: it is neither empty nor full, so it has no used series.
+			if usedKnown {
+				m.LVMLogicalVolumeUsedBytes(lv.VGName, lv.LVName).Set(usedBytes)
+				m.LVMLogicalVolumeUsedPercent(lv.VGName, lv.LVName).Set(usedPercent)
+			} else {
+				lvmLogicalVolumeUsedBytes.DeleteLabelValues(m.node, lv.VGName, lv.LVName)
+				lvmLogicalVolumeUsedPercent.DeleteLabelValues(m.node, lv.VGName, lv.LVName)
+			}
 		}
 	}
 
