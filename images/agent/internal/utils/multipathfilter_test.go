@@ -20,6 +20,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -295,4 +296,17 @@ func TestLVMGlobalFilterForEmptyInputs(t *testing.T) {
 	assert.Equal(t, internal.LVMGlobalFilterAcceptingLoops([]string{"/dev/loop3"}),
 		internal.LVMGlobalFilterFor([]string{"/dev/loop3"}, nil),
 		"the loop-only builder stays a special case of the general one")
+}
+
+// dmsetup asks every device-mapper device for its status and filters by
+// --target only afterwards, so the multipath scan reaches the thin pools too.
+// Without --noflush the kernel commits a thin pool's metadata to answer, and a
+// pool whose metadata device is slow or failing would stall or fail the scan
+// that decides the lvm filter.
+func TestMultipathStatusArgs_DoNotFlushThinPools(t *testing.T) {
+	args := multipathStatusArgs()
+	status := slices.Index(args, "status")
+	require.NotEqual(t, -1, status, "the command is a dmsetup status: %v", args)
+	assert.Contains(t, args[status+1:], "--noflush", "the status request must not flush other targets: %v", args)
+	assert.Contains(t, args[status+1:], "multipath", "the report is filtered to the multipath target: %v", args)
 }

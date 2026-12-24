@@ -80,11 +80,13 @@ const (
 	// scan that catches a freshly unreadable map hangs, every later one skips it.
 	unreadableMapsTTL = 30 * time.Second
 
-	// multipathStatusTimeout bounds the status report. dmsetup only talks to the
-	// device-mapper ioctl interface and issues no I/O to the maps, so it does not
-	// share their fate; the bound is against the host being unable to run
-	// anything at all, which must not stall the scan that is about to decide the
-	// filter.
+	// multipathStatusTimeout bounds the status report. dmsetup asks every
+	// device-mapper device for its status, not only the multipath maps, and a
+	// device can make it wait: a thin pool commits its metadata to answer unless
+	// asked with --noflush (multipathStatusArgs), and even with it the answer
+	// waits for a commit already in progress. The deadline kills nsenter, not
+	// the dmsetup it started: a dmsetup that outlives it keeps the output pipe
+	// open, and the scan waits until it exits.
 	multipathStatusTimeout = 10 * time.Second
 )
 
@@ -98,8 +100,17 @@ var multipathStatus = func() ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), multipathStatusTimeout)
 	defer cancel()
 
-	args := nsentrerExpendedArgs(internal.DMSetupCmd, "status", "--target", "multipath")
-	return exec.CommandContext(ctx, internal.NSENTERCmd, args...).Output()
+	return exec.CommandContext(ctx, internal.NSENTERCmd, multipathStatusArgs()...).Output()
+}
+
+// multipathStatusArgs carries --noflush because dmsetup asks every
+// device-mapper device for its status and applies --target only to the answers:
+// the request reaches the thin pools too, and without the flag the kernel
+// commits a thin pool's metadata before it reports. A pool whose metadata device
+// is slow or failing would then stall or fail the scan that decides the lvm
+// filter, for a pool this scan does not even look at.
+func multipathStatusArgs() []string {
+	return nsentrerExpendedArgs(internal.DMSetupCmd, "status", "--noflush", "--target", "multipath")
 }
 
 // pathDeviceToken matches the <major>:<minor> of a path device in the status
