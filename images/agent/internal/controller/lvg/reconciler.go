@@ -693,7 +693,7 @@ func (r *Reconciler) reconcileLVGDeleteFunc(ctx context.Context, lvg *v1alpha1.L
 	// variable of its own: assigning the condition write's result over it hands the
 	// caller a nil error whenever the write succeeds, which is every ordinary run
 	// of this branch.
-	if vgErr := r.deleteVGIfExist(lvg.Spec.ActualVGNameOnTheNode); vgErr != nil {
+	if vgErr := r.deleteVGIfExist(ctx, lvg.Spec.ActualVGNameOnTheNode); vgErr != nil {
 		log.Error(fmt.Sprintf("unable to delete VG %s", lvg.Spec.ActualVGNameOnTheNode), logger.Err(vgErr))
 		if condErr := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonTerminating, vgErr.Error()); condErr != nil {
 			log.Error(fmt.Sprintf("unable to add the condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(condErr))
@@ -2304,7 +2304,7 @@ func (r *Reconciler) removeLVGFinalizerIfExist(ctx context.Context, lvg *v1alpha
 	return true, nil
 }
 
-func (r *Reconciler) deleteVGIfExist(vgName string) error {
+func (r *Reconciler) deleteVGIfExist(ctx context.Context, vgName string) error {
 	log := r.log
 
 	vgs, _ := r.sdsCache.GetVGs()
@@ -2349,6 +2349,11 @@ func (r *Reconciler) deleteVGIfExist(vgName string) error {
 		return err
 	}
 	log.Debug(fmt.Sprintf("successfully delete PVs of VG %s from the node", vgName))
+
+	// udevd does not watch a disk while it handles an event of it. vgremove
+	// causes one, and pvremove follows at once: udev can read the disk before the
+	// label is wiped, miss the wipe, and keep calling the disk LVM2_member.
+	r.triggerUdevForPaths(ctx, pvsToRemove)
 
 	return nil
 }

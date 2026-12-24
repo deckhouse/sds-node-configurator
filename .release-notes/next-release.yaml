@@ -8,7 +8,8 @@ highlights: []
 # new_features: []
 improvements:
   - "The agent no longer listens on port 4228 of the nodes: its health probes are served on `127.0.0.1:4202`, next to the metrics port."
-# fixes: []
+fixes:
+  - "A disk freed by the deletion of an LVMVolumeGroup no longer stays unavailable with the `LVM2_member` filesystem when udev misses the removal of the Physical Volume: the agent asks udev to read the disk again."
 # security: []
 # breaking: []
 # upgrade_notes: []

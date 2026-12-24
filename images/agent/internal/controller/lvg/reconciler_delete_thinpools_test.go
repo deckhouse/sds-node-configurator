@@ -128,8 +128,11 @@ func TestDeleteRemovesTheOwnEmptyThinPoolBeforeTheVG(t *testing.T) {
 	assert.Empty(t, drainEvents(f.rec))
 
 	f.storeLVs()
-	f.mc.EXPECT().RemoveVG(thinPoolTestVG).Return("vgremove", nil)
-	f.mc.EXPECT().RemovePV([]string{"/dev/sdb"}).Return("pvremove", nil)
+	gomock.InOrder(
+		f.mc.EXPECT().RemoveVG(thinPoolTestVG).Return("vgremove", nil),
+		f.mc.EXPECT().RemovePV([]string{"/dev/sdb"}).Return("pvremove", nil),
+		f.mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdb"}).Return("udevadm trigger", nil),
+	)
 
 	_, _ = f.r.reconcileLVGDeleteFunc(ctx, f.lvg)
 	err = f.r.cl.Get(ctx, client.ObjectKey{Name: f.lvg.Name}, &v1alpha1.LVMVolumeGroup{})
