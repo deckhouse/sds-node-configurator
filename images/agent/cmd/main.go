@@ -543,6 +543,7 @@ func newThinPoolReconcilerConfigs(cfgParams *config.Config, thinPools *thinpoola
 			NodeName:                cfgParams.NodeName,
 			VolumeGroupScanInterval: cfgParams.VolumeGroupScanInterval,
 			Loglevel:                cfgParams.Loglevel,
+			CmdDeadlineDuration:     cfgParams.CmdDeadlineDuration,
 			LLVRequeueInterval:      cfgParams.LLVRequeueInterval,
 			ThinPools:               thinPools,
 		},

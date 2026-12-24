@@ -106,7 +106,74 @@ The agent also keeps the resource when the LVMVolumeGroup it names is no longer 
 d8 k get lvmlogicalvolume <name> -o jsonpath='{.status.reason}'
 ```
 
+The third case is an LVMVolumeGroup that does not exist at all: it was deleted before its volumes. The agent of the node recorded in the status then reads LVM on the node and removes its finalizer only when LVM answers that the Logical Volume is not there. Otherwise the `Ready` condition with `reason: Deleting` says what holds the deletion:
+
+- The Logical Volume is still on the node. The agent does not remove it without the LVMVolumeGroup: create the LVMVolumeGroup for this Volume Group again, or remove the Logical Volume on the node by hand.
+- LVM on the node cannot be read, or the node has multipath maps with no usable path. The agent repeats the check until it succeeds.
+- The status does not say on which node and in which Volume Group the volume was. Create the LVMVolumeGroup for its Volume Group again under the same name.
+
+The same check is made when the LVMVolumeGroup exists but the agent does not know of the Logical Volume. If the whole Volume Group is not found on the node, its disk may be missing, and the resource stays until the disk is back or the LVMVolumeGroup is deleted.
+
+When neither the LVMVolumeGroup nor the Volume Group on the node exists, the agent first looks for signs of a disconnected disk: multipath maps with no usable path, and BlockDevices of the node that still name this Volume Group in `status.actualVGNameOnTheNode`. While there are any, the resource stays. Connect the disk again or, if it will not come back, delete the BlockDevices named in the condition; the agent deletes them itself after `missingBlockDeviceRetentionHours` (24 hours by default).
+
+With no such signs, the agent releases the resource without having removed the Logical Volume, and records it as a Warning Event with the reason `ReleasedWithoutVolumeGroup`: the node, the Volume Group, the Logical Volume and its size, and, if `volumeCleanup` was set, that the cleanup was not performed. The same text is written to the agent's log, which matters later, since Events are kept for a short time:
+
+```shell
+d8 k -n default get events --field-selector reason=ReleasedWithoutVolumeGroup
+```
+
+If such a disk comes back, see [A disk came back with a Volume Group whose resources were deleted](#a-disk-came-back-with-a-volume-group-whose-resources-were-deleted-what-do-i-do-with-it).
+
+A Logical Volume that has the name of the volume but another type or allocation is not removed either. If the volume had been created, the resource stays. Remove or rename that Logical Volume on the node by hand.
+
 If the original Volume Group is lost for good, or its Logical Volume has been removed on the node by hand, remove the agent's finalizer as described in [A node was deleted from the cluster](#a-node-was-deleted-from-the-cluster-what-happens-to-its-resources-and-how-do-i-clean-them-up).
+
+## A disk came back with a Volume Group whose resources were deleted. What do I do with it?
+
+The LVMVolumeGroup and its LVMLogicalVolumes were deleted while the disk was disconnected, so their Logical Volumes and the data on them are still on the disk. The signs of it:
+
+- A BlockDevice names an LVMVolumeGroup that does not exist in the cluster:
+
+  ```shell
+  d8 k get lvg -o json | jq '[.items[].metadata.name]' > /tmp/lvgs.json
+  d8 k get bd -o json | jq -r --slurpfile lvgs /tmp/lvgs.json '.items[]
+    | select((.status.lvmVolumeGroupName // "") as $n | $n != "" and ($lvgs[0] | index($n) | not))
+    | [.metadata.name, .status.nodeName, .status.actualVGNameOnTheNode, .status.lvmVolumeGroupName] | @tsv'
+  ```
+
+- The agent's log on the node has `not importing VG <vg>`: the agent does not take such a Volume Group under management by itself.
+- The agent's log, or the `ReleasedWithoutVolumeGroup` Events, name this node and Volume Group with the Logical Volumes that were left.
+
+A Volume Group without the `storage.deckhouse.io/lvmVolumeGroupName` tag but with `storage.deckhouse.io/enabled=true` is imported again, and an LVMVolumeGroup is created for it. The Logical Volumes left on it get no LVMLogicalVolume.
+
+First make sure that the Volume Group is not in use by another cluster, for example a nested one: its Volume Groups look the same, see [Why is a Volume Group with the module's tags not imported, and how do I adopt it?](#why-is-a-volume-group-with-the-modules-tags-not-imported-and-how-do-i-adopt-it). Compare its name and Logical Volumes with the log and list them on the node:
+
+```shell
+lvs -a -o vg_name,lv_name,lv_size,pool_lv,lv_tags <vg>
+```
+
+Then do one of the following:
+
+- **The data is needed.** Activate the Logical Volume, copy the data from it to a new volume, and go on to the next item:
+
+  ```shell
+  lvchange -ay -K <vg>/<lv>
+  ```
+
+- **The data is not needed.** If the volume had `volumeCleanup` set, the data has not been erased: erase it before removing the Logical Volume, for example with `blkdiscard` or `shred` on `/dev/<vg>/<lv>`. The commands below destroy the data for good:
+
+  ```shell
+  lvremove <vg>/<lv>
+  ```
+
+  To free the whole disk, remove the Volume Group and the Physical Volume as well. The BlockDevice then becomes consumable:
+
+  ```shell
+  vgremove <vg>
+  pvremove <device>
+  ```
+
+- **The Volume Group is needed again.** Create an LVMVolumeGroup for it as described in the section linked above. Logical Volumes that no resource describes keep taking up space in it until they are removed by hand.
 
 ## What do I check before taking a node out of the cluster?
 

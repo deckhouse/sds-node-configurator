@@ -1491,14 +1491,18 @@ func (e *deletedVolumeEnv) expectRemoveLV(err error) {
 }
 
 func (e *deletedVolumeEnv) expectLVListing(lvs ...internal.LVData) {
-	e.mockCmds.EXPECT().
-		GetVG(deleteVGActual).
-		Return(internal.VGData{VGName: deleteVGActual}, "vgs", bytes.Buffer{}, nil).
-		Times(1)
-	e.mockCmds.EXPECT().
-		GetAllLVs(gomock.Any()).
-		Return(lvs, "lvs", bytes.Buffer{}, nil).
-		Times(1)
+	e.expectNodeRead([]string{deleteVGActual}, lvs...)
+}
+
+// expectNodeRead has LVM answer with these Volume Groups and Logical Volumes. The
+// second listing of the Volume Groups is skipped once the volume is found.
+func (e *deletedVolumeEnv) expectNodeRead(vgNames []string, lvs ...internal.LVData) {
+	vgs := make([]internal.VGData, 0, len(vgNames))
+	for _, name := range vgNames {
+		vgs = append(vgs, internal.VGData{VGName: name})
+	}
+	e.mockCmds.EXPECT().GetAllVGs(gomock.Any()).Return(vgs, "vgs", bytes.Buffer{}, nil).MinTimes(1).MaxTimes(2)
+	e.mockCmds.EXPECT().GetAllLVs(gomock.Any()).Return(lvs, "lvs", bytes.Buffer{}, nil).Times(1)
 }
 
 func (e *deletedVolumeEnv) llvIsGone(ctx context.Context, t *testing.T) bool {
@@ -1561,6 +1565,7 @@ func TestReconcileLLVDeleteFunc_PlaceholderDroppedByScansSkipsLvremove(t *testin
 
 	env.r.sdsCache.StoreLVs([]internal.LVData{}, bytes.Buffer{})
 	env.r.sdsCache.StoreLVs([]internal.LVData{}, bytes.Buffer{})
+	env.expectLVListing()
 
 	shouldRequeue, err := env.r.reconcileLLVDeleteFunc(ctx, env.llv, env.lvg)
 	assert.NoError(t, err)

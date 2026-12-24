@@ -61,6 +61,7 @@ type cleanups struct {
 }
 type Reconciler struct {
 	cl              client.Client
+	apiReader       client.Reader
 	log             logger.Logger
 	lvgCl           *repository.LVGClient
 	llvCl           *repository.LLVClient
@@ -70,6 +71,7 @@ type Reconciler struct {
 	runningCleanups cleanups
 	commands        utils.Commands
 	thinPools       *thinpoolalloc.Locks
+	recorder        conditions.EventRecorder
 }
 
 var errAlreadyRunning = errors.New("reconcile in progress")
@@ -80,6 +82,7 @@ type ReconcilerConfig struct {
 	Loglevel                logger.Verbosity
 	VolumeGroupScanInterval time.Duration
 	LLVRequeueInterval      time.Duration
+	CmdDeadlineDuration     time.Duration
 	ThinPools               *thinpoolalloc.Locks
 }
 
@@ -97,8 +100,9 @@ func NewReconciler(
 		panic("llv: ReconcilerConfig.ThinPools must be the thin pool locks shared by the agent")
 	}
 	return &Reconciler{
-		cl:  cl,
-		log: log.Named(ReconcilerName),
+		cl:        cl,
+		apiReader: apiReader,
+		log:       log.Named(ReconcilerName),
 		lvgCl: repository.NewLVGClient(
 			cl,
 			apiReader,
@@ -119,6 +123,7 @@ func NewReconciler(
 		},
 		commands:  commands,
 		thinPools: cfg.ThinPools,
+		recorder:  recorder,
 	}
 }
 
@@ -209,6 +214,9 @@ func (r *Reconciler) Reconcile(
 
 	lvg, err := r.lvgCl.GetLVMVolumeGroup(ctx, llv.Spec.LVMVolumeGroupName)
 	if err != nil {
+		if k8serr.IsNotFound(err) && llv.DeletionTimestamp != nil {
+			return r.reconcileDeletionWithoutLVG(ctx, llv)
+		}
 		if k8serr.IsNotFound(err) {
 			reconcileLog.Error(fmt.Sprintf("LVMVolumeGroup %s not found for LVMLogicalVolume %s. Retry in %s", llv.Spec.LVMVolumeGroupName, llv.Name, r.cfg.VolumeGroupScanInterval.String()), logger.Err(err))
 			err = r.llvCl.UpdatePhaseIfNeeded(
@@ -273,14 +281,20 @@ func (r *Reconciler) Reconcile(
 	}
 
 	// this case prevents the unexpected behavior when the controller runs up with existing LVMLogicalVolumes
-	if vgs, _ := r.sdsCache.GetVGs(); len(vgs) == 0 {
+	// (a deletion does not rely on the cache alone)
+	if vgs, _ := r.sdsCache.GetVGs(); len(vgs) == 0 && llv.DeletionTimestamp == nil {
 		log.Warn(fmt.Sprintf("unable to reconcile the request as no VG was found in the cache. Retry in %s", r.cfg.VolumeGroupScanInterval.String()))
 		return controller.Result{RequeueAfter: r.cfg.VolumeGroupScanInterval}, nil
 	}
 
-	if lvg.Status.ExtentSize.Value() == 0 {
+	if lvg.Status.ExtentSize.Value() == 0 && llv.DeletionTimestamp == nil {
 		reconcileLog.Warn(fmt.Sprintf("LVMVolumeGroup %s has zero ExtentSize (discoverer has not populated it yet), retry in %s", lvg.Name, r.cfg.VolumeGroupScanInterval.String()))
 		return controller.Result{RequeueAfter: r.cfg.VolumeGroupScanInterval}, nil
+	}
+
+	// The API server refuses a new finalizer on a resource being deleted.
+	if llv.DeletionTimestamp != nil && !slices.Contains(llv.Finalizers, internal.SdsNodeConfiguratorFinalizer) {
+		return controller.Result{}, nil
 	}
 
 	reconcileLog.Debug(fmt.Sprintf("tries to add the finalizer %s to the LVMLogicalVolume %s", internal.SdsNodeConfiguratorFinalizer, llv.Name))
@@ -731,26 +745,15 @@ func (r *Reconciler) reconcileLLVDeleteFunc(
 
 	log.Debug(fmt.Sprintf("starts reconciliation for the LVMLogicalVolume %s", llv.Name))
 
-	// The Logical Volume stays until every other controller has let go of the
-	// resource: a finalizer of its consumer means the volume may still be in
-	// use. The wait is published on the resource, since a deletion that holds
-	// with nothing but a debug line looks like one that is stuck for no reason.
-	if foreign := foreignFinalizers(llv); len(foreign) > 0 {
-		message := fmt.Sprintf("waiting for the finalizers %s to be removed by their owners before deleting the Logical Volume", strings.Join(foreign, ", "))
-		changed, err := r.llvCl.SetDeletingIfNeeded(ctx, llv, message)
-		if err != nil {
-			// Not returned: Reconcile would turn it into the Failed phase, and
-			// nothing has failed on the Logical Volume, which is in place.
-			log.Error(fmt.Sprintf("unable to report the pending deletion of the LVMLogicalVolume %s", llv.Name), logger.Err(err))
-			return true, nil
-		}
-		if changed {
-			log.Info(fmt.Sprintf("the deletion of the LVMLogicalVolume %s waits for the finalizers %s", llv.Name, strings.Join(foreign, ", ")))
-		}
-		return false, nil
+	if waiting, shouldRequeue := r.waitForForeignFinalizers(ctx, llv); waiting {
+		return shouldRequeue, nil
 	}
 
 	shouldRequeue, err := r.deleteLVIfNeeded(ctx, lvg.Spec.ActualVGNameOnTheNode, llv)
+	if held := (*heldDeletionError)(nil); errors.As(err, &held) {
+		r.reportHeldDeletion(ctx, llv, held)
+		return true, nil
+	}
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to delete the LV %s in VG %s", llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode), logger.Err(err))
 		return shouldRequeue, err
@@ -856,12 +859,33 @@ func (r *Reconciler) deleteLVIfNeeded(ctx context.Context, vgName string, llv *v
 
 	lv := r.sdsCache.FindLV(vgName, llv.Spec.ActualLVNameOnTheNode)
 	if lv == nil || !lv.Exist {
-		log.Warn(fmt.Sprintf("did not find LV %s in VG %s", llv.Spec.ActualLVNameOnTheNode, vgName))
-		return false, nil
+		// The cache may be empty or behind, and the finalizer is what keeps the
+		// Logical Volume from being forgotten on the node.
+		vgFound, data, err := r.readLVFromNode(ctx, vgName, llv.Spec.ActualLVNameOnTheNode)
+		if err != nil {
+			return true, r.unreadableLVM(err)
+		}
+		if !vgFound {
+			return true, holdDeletion("VG %s is not found on the node %s, so nothing confirms that LV %s is gone: its disk may be missing. If the Volume Group is lost for good, delete its LVMVolumeGroup", vgName, r.cfg.NodeName, llv.Spec.ActualLVNameOnTheNode)
+		}
+		if data == nil {
+			log.Info(fmt.Sprintf("LV %s is not in VG %s", llv.Spec.ActualLVNameOnTheNode, vgName))
+			return false, nil
+		}
+		// The cleanup finds the thin pool of the volume through the cache.
+		if llv.Spec.VolumeCleanup != nil && checkIfLVBelongsToLLV(llv, data) {
+			return true, holdDeletion("LV %s of VG %s cannot be cleaned up yet: the agent has not scanned it", llv.Spec.ActualLVNameOnTheNode, vgName)
+		}
+		lv = &cache.LVData{Data: *data, Exist: true}
 	}
 
 	// this case prevents unexpected same-name LV deletions which does not actually belong to our LLV
 	if !checkIfLVBelongsToLLV(llv, &lv.Data) {
+		// A volume that was created had this name to itself, so this may well be
+		// its Logical Volume, converted since.
+		if wasCreated(llv) {
+			return true, holdDeletion("LV %s of VG %s does not match the volume: its type or allocation is different. Remove or rename the LV by hand to finish the deletion", llv.Spec.ActualLVNameOnTheNode, vgName)
+		}
 		log.Warn(fmt.Sprintf("no need to delete LV %s as it doesn't belong to LVMLogicalVolume %s", lv.Data.LVName, llv.Name))
 		return false, nil
 	}
@@ -884,11 +908,11 @@ func (r *Reconciler) deleteLVIfNeeded(ctx context.Context, vgName string, llv *v
 	log.Debug(fmt.Sprintf("runs cmd: %s", cmd))
 	if err != nil {
 		if reflect.ValueOf(lv.Data).IsZero() {
-			gone, checkErr := r.lvIsGoneFromVG(ctx, vgName, llv.Spec.ActualLVNameOnTheNode)
+			vgFound, data, checkErr := r.readLVFromNode(ctx, vgName, llv.Spec.ActualLVNameOnTheNode)
 			if checkErr != nil {
 				log.Warn(fmt.Sprintf("unable to check whether LV %s is still in VG %s", llv.Spec.ActualLVNameOnTheNode, vgName), logger.Err(checkErr))
 			}
-			if gone {
+			if checkErr == nil && vgFound && data == nil {
 				log.Warn(fmt.Sprintf("LV %s is not in VG %s although the cache still holds it as just created, treat it as removed", llv.Spec.ActualLVNameOnTheNode, vgName))
 				r.sdsCache.MarkLVAsRemoved(vgName, llv.Spec.ActualLVNameOnTheNode)
 				return false, nil
@@ -903,25 +927,6 @@ func (r *Reconciler) deleteLVIfNeeded(ctx context.Context, vgName string, llv *v
 	r.sdsCache.MarkLVAsRemoved(vgName, llv.Spec.ActualLVNameOnTheNode)
 
 	return false, nil
-}
-
-func (r *Reconciler) lvIsGoneFromVG(ctx context.Context, vgName, lvName string) (bool, error) {
-	if _, cmd, _, err := r.commands.GetVG(vgName); err != nil {
-		return false, fmt.Errorf("unable to confirm VG %s with %s: %w", vgName, cmd, err)
-	}
-
-	lvs, cmd, _, err := r.commands.GetAllLVs(ctx)
-	if err != nil {
-		return false, fmt.Errorf("unable to list LVs with %s: %w", cmd, err)
-	}
-
-	for _, lv := range lvs {
-		if lv.VGName == vgName && lv.LVName == lvName {
-			return false, nil
-		}
-	}
-
-	return true, nil
 }
 
 func (r *Reconciler) getLVActualSize(vgName, lvName string) resource.Quantity {
