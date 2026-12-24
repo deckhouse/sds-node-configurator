@@ -976,10 +976,13 @@ func (commands) RemoveEmptyThinPool(ctx context.Context, vgName, poolName string
 	return strings.Contains(outs.String(), fmt.Sprintf("Logical volume %q successfully removed", poolName)), cmd.String(), nil
 }
 
+func lvChangeDelTagArgs(vgName, lvName, tag string) []string {
+	return []string{"lvchange", filepath.Join("/dev", vgName, lvName), "--deltag", tag}
+}
+
 func (commands) LVChangeDelTag(ctx context.Context, lv internal.LVData, tag string) (string, error) {
-	tmpStr := filepath.Join("/dev/%s/%s", lv.VGName, lv.LVName)
 	var outs, stdErr bytes.Buffer
-	args := []string{"lvchange", tmpStr, "--deltag", tag}
+	args := lvChangeDelTagArgs(lv.VGName, lv.LVName, tag)
 	cmd := lvmCommandContext(ctx, args)
 	cmd.Stdout = &outs
 	cmd.Stderr = &stdErr

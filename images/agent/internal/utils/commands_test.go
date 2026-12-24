@@ -788,6 +788,12 @@ func TestVGCreateArgs(t *testing.T) {
 // origin is thin, so snapshots and restores failed on nodes without dm_snapshot
 // loaded. The argv must name the thin type and must not carry `-s`: LVM 2.03.16
 // rejects `--snapshot` next to `--type thin` ("Command does not accept option").
+func TestLVChangeDelTagArgs(t *testing.T) {
+	assert.Equal(t,
+		[]string{"lvchange", "/dev/vg-data/linstor-thinpool", "--deltag", "linstor-pool"},
+		lvChangeDelTagArgs("vg-data", "linstor-thinpool", "linstor-pool"))
+}
+
 func TestThinSnapshotArgs(t *testing.T) {
 	got := thinSnapshotArgs("snap-1", "vg-data", "pvc-1", []string{"storage.deckhouse.io/enabled=true"})
 	assert.Equal(t, []string{
