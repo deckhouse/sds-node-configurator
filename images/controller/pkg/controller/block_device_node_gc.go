@@ -22,6 +22,7 @@ import (
 	"time"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -111,6 +112,11 @@ func (g *blockDeviceNodeGC) Start(ctx context.Context) error {
 // likely than every node of the cluster losing its agent: either way every node
 // would look abandoned. Without the LVMVolumeGroups nothing proves a
 // BlockDevice unreferenced.
+//
+// The lists come from the cache, which is enough to mark and to choose what may
+// be deleted. The deletion itself is decided again on what the API server holds:
+// a cache that lags has no LVMVolumeGroup created a moment ago, and its silence
+// would delete a BlockDevice that is in use.
 func (g *blockDeviceNodeGC) pass(ctx context.Context, now time.Time) error {
 	pods := &v1.PodList{}
 	if err := g.reader.List(ctx, pods, client.InNamespace(g.namespace), client.MatchingLabelsSelector{Selector: g.selector}); err != nil {
@@ -139,6 +145,7 @@ func (g *blockDeviceNodeGC) pass(ctx context.Context, now time.Time) error {
 		nodeNames[n.Name] = struct{}{}
 	}
 	refs := newLVGReferences(lvgs.Items)
+	var expired []*v1alpha1.BlockDevice
 
 	for i := range blockDevices.Items {
 		bd := &blockDevices.Items[i]
@@ -155,16 +162,72 @@ func (g *blockDeviceNodeGC) pass(ctx context.Context, now time.Time) error {
 			cond := conditions.Get(bd.Status.Conditions, v1alpha1.BlockDeviceConditionMissing)
 			g.log.Warn(fmt.Sprintf("BlockDevice %s marked %s=%s: %s", bd.Name, cond.Type, cond.Status, cond.Message))
 		case nodeGCDelete:
-			cond := conditions.Get(bd.Status.Conditions, v1alpha1.BlockDeviceConditionMissing)
-			if err := g.cl.Delete(ctx, bd); client.IgnoreNotFound(err) != nil {
-				g.log.Error(fmt.Sprintf("unable to delete the BlockDevice %s", bd.Name), logger.Err(err))
-				continue
-			}
-			g.log.Info(fmt.Sprintf(
-				"deleted the BlockDevice %s of the node %s: %s=True (%s) since %s, longer than the retention of %s, and no LVMVolumeGroup references it",
-				bd.Name, bd.Status.NodeName, cond.Type, cond.Reason, cond.LastTransitionTime.UTC().Format(time.RFC3339), g.retention,
-			))
+			expired = append(expired, bd)
 		}
+	}
+	return g.deleteExpired(ctx, expired, nodeNames, now)
+}
+
+// deleteExpired deletes those of the BlockDevices chosen from the cache that the
+// API server still shows as expired, on a node without an agent, and
+// unreferenced. A failed read deletes nothing: the next pass tries again.
+//
+// The BlockDevices are read before what can hold them, the agent Pods and the
+// LVMVolumeGroups, so that whatever appeared while they were read is seen. The
+// deletion carries the UID and the resourceVersion that were read, so a
+// BlockDevice recreated or changed since then stays.
+func (g *blockDeviceNodeGC) deleteExpired(ctx context.Context, expired []*v1alpha1.BlockDevice, nodeNames map[string]struct{}, now time.Time) error {
+	fresh := make([]*v1alpha1.BlockDevice, 0, len(expired))
+	for _, cached := range expired {
+		bd := &v1alpha1.BlockDevice{}
+		if err := g.reader.Get(ctx, client.ObjectKeyFromObject(cached), bd); err != nil {
+			if client.IgnoreNotFound(err) != nil {
+				g.log.Error(fmt.Sprintf("unable to read the BlockDevice %s before deleting it", cached.Name), logger.Err(err))
+			}
+			continue
+		}
+		fresh = append(fresh, bd)
+	}
+	if len(fresh) == 0 {
+		return nil
+	}
+
+	pods := &v1.PodList{}
+	if err := g.reader.List(ctx, pods, client.InNamespace(g.namespace), client.MatchingLabelsSelector{Selector: g.selector}); err != nil {
+		return fmt.Errorf("listing the agent Pods before deleting BlockDevices: %w", err)
+	}
+	agentNodes := agentNodeNames(pods.Items)
+	if len(agentNodes) == 0 {
+		g.log.Warn(fmt.Sprintf("no agent Pods found in the namespace %s; not deleting BlockDevices in this pass", g.namespace))
+		return nil
+	}
+	lvgs := &v1alpha1.LVMVolumeGroupList{}
+	if err := g.reader.List(ctx, lvgs); err != nil {
+		return fmt.Errorf("listing the LVMVolumeGroups from the API server before deleting BlockDevices: %w", err)
+	}
+	refs := newLVGReferences(lvgs.Items)
+
+	for _, bd := range fresh {
+		reason := nodeLossReason(bd.Status.NodeName, nodeNames, agentNodes)
+		if reason == "" || nodeGCDecide(bd, reason, refs, now, g.retention) != nodeGCDelete {
+			g.log.Info(fmt.Sprintf("the BlockDevice %s is not deleted: the API server shows it in use or changed", bd.Name))
+			continue
+		}
+
+		cond := conditions.Get(bd.Status.Conditions, v1alpha1.BlockDeviceConditionMissing)
+		err := g.cl.Delete(ctx, bd, client.Preconditions{UID: &bd.UID, ResourceVersion: &bd.ResourceVersion})
+		if apierrors.IsConflict(err) {
+			g.log.Info(fmt.Sprintf("the BlockDevice %s is not deleted: it changed after it was read", bd.Name))
+			continue
+		}
+		if client.IgnoreNotFound(err) != nil {
+			g.log.Error(fmt.Sprintf("unable to delete the BlockDevice %s", bd.Name), logger.Err(err))
+			continue
+		}
+		g.log.Info(fmt.Sprintf(
+			"deleted the BlockDevice %s of the node %s: %s=True (%s) since %s, longer than the retention of %s, and no LVMVolumeGroup references it",
+			bd.Name, bd.Status.NodeName, cond.Type, cond.Reason, cond.LastTransitionTime.UTC().Format(time.RFC3339), g.retention,
+		))
 	}
 	return nil
 }

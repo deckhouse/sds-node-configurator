@@ -9,6 +9,7 @@ highlights: []
 improvements:
   - "The agent no longer listens on port 4228 of the nodes: its health probes are served on `127.0.0.1:4202`, next to the metrics port."
 fixes:
+  - "The controller no longer deletes a BlockDevice of a node without an agent on the answer of its cache alone: it first reads the BlockDevice, the agent Pods and the LVMVolumeGroups from the API server."
   - "A clone that names another thin pool than its source is rejected: LVM creates it in the pool of the source, while the free space was checked in the pool of the clone. Without the webhook the agent gives such an LVMLogicalVolume the `Failed` phase before creating anything. A volume that is already in another thin pool than its spec says can no longer be cloned."
   - "The agent no longer deletes or extends a Logical Volume of another volume when the name of a deleted LVMVolumeGroup was given to a new one on another node: an LVMLogicalVolume created elsewhere gets the `Failed` phase with both locations in the reason."
   - "Before every scan the agent asks `dmsetup` for the state of multipath maps. That request reached every device-mapper device and made the kernel commit the metadata of every thin pool on the node; on a pool whose disk no longer answers, `dmsetup` hung in uninterruptible sleep and the scan waited for it. The request no longer triggers the commit."

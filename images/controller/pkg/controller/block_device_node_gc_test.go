@@ -307,3 +307,98 @@ func TestBlockDeviceNodeGCPass_NoAgentPodsWritesNothing(t *testing.T) {
 	require.NoError(t, cl.Get(ctx, client.ObjectKey{Name: "bd"}, bd))
 	assert.Empty(t, bd.Status.Conditions, "no agent Pod at all is not every node losing its agent")
 }
+
+// The cache decides what may be deleted, the API server what is: each case is
+// something the cache has not seen yet.
+func TestBlockDeviceNodeGCDeletesOnTheAnswerOfTheAPIServer(t *testing.T) {
+	expired := func() *v1alpha1.BlockDevice {
+		return gcBlockDevice("bd", "deleted", gcMissing(metav1.ConditionTrue, v1alpha1.ReasonNodeNotFound, 25*time.Hour))
+	}
+	usedByNewLVG := &v1alpha1.LVMVolumeGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "vg"},
+		Status: v1alpha1.LVMVolumeGroupStatus{Nodes: []v1alpha1.LVMVolumeGroupNode{{
+			Name: "deleted", Devices: []v1alpha1.LVMVolumeGroupDevice{{BlockDevice: "bd"}},
+		}}},
+	}
+	returned := gcBlockDevice("bd", "with-agent", nil)
+
+	// onGet creates obj on the server while the BlockDevice is being read.
+	onGet := func(obj client.Object) interceptor.Funcs {
+		return interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, out client.Object, opts ...client.GetOption) error {
+			if err := cl.Create(ctx, obj.DeepCopyObject().(client.Object)); err != nil && !apierrors.IsAlreadyExists(err) {
+				return err
+			}
+			return cl.Get(ctx, key, out, opts...)
+		}}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		server   []client.Object
+		funcs    interceptor.Funcs
+		wantKept bool
+		wantErr  bool
+	}{
+		{name: "expired and unreferenced", server: []client.Object{expired()}},
+		{name: "an LVMVolumeGroup not in the cache yet", server: []client.Object{expired(), usedByNewLVG}, wantKept: true},
+		{name: "the device is back on a node with an agent", server: []client.Object{returned}, wantKept: true},
+		{name: "an LVMVolumeGroup appears during the check", server: []client.Object{expired()}, funcs: onGet(usedByNewLVG.DeepCopy()), wantKept: true},
+		{name: "the agent of the node appears during the check", server: []client.Object{expired()}, funcs: onGet(agentPod("deleted")), wantKept: true},
+		{
+			name:   "the LVMVolumeGroups cannot be read",
+			server: []client.Object{expired()},
+			funcs: interceptor.Funcs{List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*v1alpha1.LVMVolumeGroupList); ok {
+					return errors.New("the API server is unavailable")
+				}
+				return cl.List(ctx, list, opts...)
+			}},
+			wantKept: true, wantErr: true,
+		},
+		{
+			name:   "changed between the read and the deletion",
+			server: []client.Object{expired()},
+			funcs: interceptor.Funcs{Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				bd := &v1alpha1.BlockDevice{}
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(obj), bd); err != nil {
+					return err
+				}
+				bd.Labels = map[string]string{"changed": "true"}
+				if err := cl.Update(ctx, bd); err != nil {
+					return err
+				}
+				return cl.Delete(ctx, obj, opts...)
+			}},
+			wantKept: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			_, server := newNodeGCTestEnv(t, tc.funcs, append(tc.server, agentPod("with-agent"))...)
+			gc, _ := newNodeGCTestEnv(t, interceptor.Funcs{}, node("with-agent"), expired())
+			gc.cl = cacheWithWritesTo{Client: gc.cl, server: server}
+			gc.reader = server
+
+			err := gc.pass(ctx, gcNow)
+			assert.Equal(t, tc.wantErr, err != nil, "error: %v", err)
+
+			err = server.Get(ctx, client.ObjectKey{Name: "bd"}, &v1alpha1.BlockDevice{})
+			if tc.wantKept {
+				assert.NoError(t, err)
+			} else {
+				assert.True(t, apierrors.IsNotFound(err), "got %v", err)
+			}
+		})
+	}
+}
+
+// cacheWithWritesTo reads from its own objects and deletes on the server, like
+// the client of the manager.
+type cacheWithWritesTo struct {
+	client.Client
+	server client.Client
+}
+
+func (c cacheWithWritesTo) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	return c.server.Delete(ctx, obj, opts...)
+}
