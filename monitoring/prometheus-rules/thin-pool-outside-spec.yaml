@@ -1,0 +1,29 @@
+- name: kubernetes.sds_node_configurator.thin_pool_outside_spec
+  rules:
+    - alert: D8SdsNodeConfiguratorThinPoolOutsideSpecHasVolumes
+      expr: count by (lvm_volume_group, node, thin_pool) (max by (lvm_volume_group, node, thin_pool, resource, volume) (sds_node_configurator_thin_pool_outside_spec_volume)) > 0
+      for: 10m
+      keep_firing_for: 5m
+      labels:
+        severity_level: "5"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_thin_pool_outside_spec: "D8SdsNodeConfiguratorThinPoolOutsideSpec,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_thin_pool_outside_spec: "D8SdsNodeConfiguratorThinPoolOutsideSpec,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: Thin pool {{ $labels.thin_pool }} is not in the spec of LVMVolumeGroup {{ $labels.lvm_volume_group }}, but holds volumes of the module
+        description: |
+          Thin pool `{{ $labels.thin_pool }}` on node `{{ $labels.node }}` is not listed in `spec.thinPools` of the LVMVolumeGroup `{{ $labels.lvm_volume_group }}`, and it holds {{ $value }} volumes and snapshots of the module. The module does not manage such a pool: it does not extend it, so the pool can run out of data or metadata space, and writes to its volumes then fail.
+
+          The volumes, 20 at most:
+          {{ range printf "topk(20, max by (resource, volume) (sds_node_configurator_thin_pool_outside_spec_volume{lvm_volume_group=%q,thin_pool=%q}))" $labels.lvm_volume_group $labels.thin_pool | query | sortByLabel "volume" }}
+          - `{{ .Labels.resource }}/{{ .Labels.volume }}`
+          {{- end }}
+
+          **Do not empty the pool before deciding whether it is needed.** If the pool was in `spec.thinPools` before, the agent removes it from the node as soon as its last volume is deleted.
+
+          Do one of the following:
+
+          - To keep the pool, add it to `spec.thinPools` with a size not less than the current one, which `d8 k get lvg {{ $labels.lvm_volume_group }} -o jsonpath='{.status.thinPools[?(@.name=="{{ $labels.thin_pool }}")].actualSize}'` shows. For an LVMVolumeGroup created by an LVMVolumeGroupSet, change the template of the set.
+          - To get rid of the pool, first remove it from the LocalStorageClass, ReplicatedStoragePool and ReplicatedStorageClass resources that name it, so that no new volumes appear in it. Then move the data and delete the volumes through their PersistentVolumeClaims and VolumeSnapshots. A pool that was never in `spec.thinPools` stays on the node afterwards; remove it by hand.

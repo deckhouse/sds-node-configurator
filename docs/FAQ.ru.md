@@ -207,6 +207,21 @@ d8 k get lvg %lvg-name% -o jsonpath='{.status.conditions[?(@.type=="VGConfigurat
 
 Перед удалением thin pool уберите его из классов хранения, которые его используют: LocalStorageClass модуля `sds-local-volume` и ReplicatedStoragePool модуля `sds-replicated-volume`.
 
+## Что означает алерт D8SdsNodeConfiguratorThinPoolOutsideSpecHasVolumes?
+
+В thin pool, который есть на узле, но не указан в `spec.thinPools` своего [LVMVolumeGroup](./cr.html#lvmvolumegroup), лежат тома или снапшоты модуля. Так бывает в двух случаях:
+
+- thin pool убрали из `spec.thinPools`, когда в нём ещё были тома;
+- thin pool создали на узле вручную или он был в группе томов, взятой модулем под управление, и в `spec.thinPools` его не добавили. Тома в нём всё равно могут создаваться: в LocalStorageClass можно указать любой thin pool из `status.thinPools`.
+
+Модуль не управляет таким пулом и не расширяет его. Если в пуле закончится место под данные или метаданные, запись в его тома завершится ошибкой.
+
+Список томов показывает метрика `sds_node_configurator_thin_pool_outside_spec_volume`: в ней по одному ряду на каждый том. Снапшота, исходный том которого удалён, в ней нет: по ресурсу нельзя определить, в каком пуле он лежит.
+
+Чтобы оставить thin pool, добавьте его в `spec.thinPools` с размером не меньше `status.thinPools[].actualSize`. Чтобы избавиться от него, следуйте разделу [«Как удалить thin pool?»](#как-удалить-thin-pool).
+
+> **Внимание.** Не удаляйте тома, пока не решите, нужен ли thin pool. Если раньше он был в `spec.thinPools`, агент удалит его сразу после удаления последнего тома.
+
 ## Как работает allocationLimit у thin pool и можно ли его изменить?
 
 Поле `allocationLimit` в `spec.thinPools[]` ресурса [LVMVolumeGroup](./cr.html#lvmvolumegroup) ограничивает overprovisioning (выделение томам суммарно большего объёма, чем есть в пуле) для thin pool. Тонкий том занимает место в пуле только по мере записи данных, поэтому суммарный размер томов может превышать размер пула. Агент допускает это до размера пула, умноженного на `allocationLimit`, и показывает оставшийся объём в `status.thinPools[].availableSpace`:

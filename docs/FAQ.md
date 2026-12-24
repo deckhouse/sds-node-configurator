@@ -207,6 +207,21 @@ Removing a thin pool from the template of an [LVMVolumeGroupSet](./cr.html#lvmvo
 
 Before removing a thin pool, remove it from the classes of storage that use it: the LocalStorageClass of `sds-local-volume` and the ReplicatedStoragePool of `sds-replicated-volume`.
 
+## What does the D8SdsNodeConfiguratorThinPoolOutsideSpecHasVolumes alert mean?
+
+A thin pool that is on the node but not in `spec.thinPools` of its [LVMVolumeGroup](./cr.html#lvmvolumegroup) holds volumes or snapshots of the module. This happens in two cases:
+
+- the thin pool was removed from `spec.thinPools` while it still held volumes;
+- the thin pool was created on the node by hand, or came with a Volume Group the module took over, and was never added to `spec.thinPools`. Volumes can be created in it all the same: a LocalStorageClass may name any thin pool from `status.thinPools`.
+
+The module does not manage such a pool and does not extend it. If the pool runs out of data or metadata space, writes to its volumes fail.
+
+To list the volumes, use the `sds_node_configurator_thin_pool_outside_spec_volume` metric: it has one series for each volume. A snapshot whose source volume has been deleted is not in it, because nothing in the resource says which pool holds it.
+
+To keep the thin pool, add it to `spec.thinPools` with a size not less than `status.thinPools[].actualSize`. To get rid of it, follow [How do I remove a thin pool?](#how-do-i-remove-a-thin-pool).
+
+> **Warning.** Do not delete the volumes before deciding whether the thin pool is needed. The agent removes a thin pool that was in `spec.thinPools` before as soon as its last volume is deleted.
+
 ## How does allocationLimit of a thin pool work, and can I change it?
 
 `allocationLimit` in `spec.thinPools[]` of an [LVMVolumeGroup](./cr.html#lvmvolumegroup) limits overprovisioning of the thin pool. A thin volume takes space in the pool only as data is written to it, so the total size of the volumes may exceed the size of the pool. The agent allows that up to the pool size multiplied by `allocationLimit` and reports what is left in `status.thinPools[].availableSpace`:
