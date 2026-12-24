@@ -208,12 +208,6 @@ func (r *Reconciler) checkVGIsNotDisconnected(ctx context.Context, nodeName, vgN
 	return nil
 }
 
-// wasCreated reports whether the Logical Volume of llv has ever been in place: the
-// size and the location are recorded together with the Created phase.
-func wasCreated(llv *v1alpha1.LVMLogicalVolume) bool {
-	return llv.Status != nil && (llv.Status.ActualVGNameOnTheNode != "" || !llv.Status.ActualSize.IsZero())
-}
-
 // readLVFromNode looks for a Logical Volume with LVM itself, past the cache. A nil
 // data with a nil error means that LVM has answered and has no such volume; whether
 // it has the Volume Group is told apart.

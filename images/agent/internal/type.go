@@ -292,7 +292,9 @@ type LV struct {
 }
 
 type LVData struct {
-	LVName          string            `json:"lv_name"`
+	LVName string `json:"lv_name"`
+	// LVUuid is requested by Commands.GetLV and Commands.GetAllLVs only.
+	LVUuid          string            `json:"lv_uuid"`
 	VGName          string            `json:"vg_name"`
 	VGUuid          string            `json:"vg_uuid"`
 	LVAttr          string            `json:"lv_attr"`

@@ -39,6 +39,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolalloc"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
 const (
@@ -63,7 +64,7 @@ func (p *fakePool) put(name, pool string, size int64) {
 	if pool == "" {
 		attr = "-wi-a-----"
 	}
-	p.lvs[name] = internal.LVData{LVName: name, VGName: poolVG, PoolName: pool, LVAttr: attr, LVSize: *resource.NewQuantity(size, resource.BinarySI)}
+	p.lvs[name] = internal.LVData{LVName: name, VGName: poolVG, PoolName: pool, LVAttr: attr, LVSize: *resource.NewQuantity(size, resource.BinarySI), LvTags: utils.LLVTag(name)}
 }
 
 func (p *fakePool) get(name string) internal.LVData {

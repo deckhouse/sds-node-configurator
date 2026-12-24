@@ -196,6 +196,7 @@ func TestLLVExtenderPercentSizeVolumeIsNotExtended(t *testing.T) {
 
 	r.sdsCache.StoreLVs([]internal.LVData{{
 		LVName: lvNameOnNode,
+		LvTags: utils.LLVTag(llvName),
 		VGName: vgNameOnNode,
 		LVSize: lvSize,
 	}}, bytes.Buffer{})
@@ -278,6 +279,7 @@ func TestLLVExtenderClearsAStaleFailure(t *testing.T) {
 
 	r.sdsCache.StoreLVs([]internal.LVData{{
 		LVName: lvNameOnNode,
+		LvTags: utils.LLVTag(llvName),
 		VGName: vgNameOnNode,
 		LVSize: lvSize,
 	}}, bytes.Buffer{})
@@ -457,7 +459,7 @@ func TestLLVExtenderComparesGrowthWithFreeSpace(t *testing.T) {
 					Size:                  tc.size,
 				},
 			}
-			lvData := internal.LVData{LVName: lvNameOnNode, VGName: vgNameOnNode, LVSize: tc.lvSize}
+			lvData := internal.LVData{LVName: lvNameOnNode, VGName: vgNameOnNode, LVSize: tc.lvSize, LvTags: utils.LLVTag(llvName)}
 			lvg := &v1alpha1.LVMVolumeGroup{
 				ObjectMeta: metav1.ObjectMeta{Name: lvgName},
 				Spec: v1alpha1.LVMVolumeGroupSpec{
@@ -494,8 +496,11 @@ func TestLLVExtenderComparesGrowthWithFreeSpace(t *testing.T) {
 			if grows {
 				extended := lvData
 				extended.LVSize = *tc.extendTo
-				mockCmds.EXPECT().ExtendLV(tc.extendTo.Value(), vgNameOnNode, lvNameOnNode).Return("lvextend", nil)
-				mockCmds.EXPECT().GetLV(vgNameOnNode, lvNameOnNode).Return(extended, "lvs", bytes.Buffer{}, nil)
+				gomock.InOrder(
+					mockCmds.EXPECT().GetLV(vgNameOnNode, lvNameOnNode).Return(lvData, "lvs", bytes.Buffer{}, nil),
+					mockCmds.EXPECT().ExtendLV(tc.extendTo.Value(), vgNameOnNode, lvNameOnNode).Return("lvextend", nil),
+					mockCmds.EXPECT().GetLV(vgNameOnNode, lvNameOnNode).Return(extended, "lvs", bytes.Buffer{}, nil),
+				)
 			}
 
 			shouldRetry := r.ReconcileLVMLogicalVolumeExtension(ctx, lvg)
@@ -519,6 +524,73 @@ func TestLLVExtenderComparesGrowthWithFreeSpace(t *testing.T) {
 			assert.Equal(t, v1alpha1.PhaseCreated, updated.Status.Phase)
 			assert.Empty(t, updated.Status.Reason)
 			assert.Equal(t, wantSize.Value(), updated.Status.ActualSize.Value())
+		})
+	}
+}
+
+// The main reconciler fails a volume whose name is taken by somebody else's Logical
+// Volume. This one must not extend it, nor turn the volume Created since the size
+// happens to be enough.
+func TestLLVExtenderLeavesForeignLogicalVolumesAlone(t *testing.T) {
+	const (
+		vgName  = "test_vg"
+		lvName  = "test_lv"
+		lvgName = "test_lvg"
+		llvName = "test_llv"
+	)
+	big, small := resource.MustParse("50Gi"), resource.MustParse("1Gi")
+
+	for _, tc := range []struct {
+		name    string
+		created bool
+		lv      internal.LVData
+		fresh   *internal.LVData
+	}{
+		{name: "no tag, large enough", lv: internal.LVData{LVAttr: "-wi-a-----", LVSize: big}},
+		{name: "created before the tags and not tagged yet", created: true, lv: internal.LVData{LVAttr: "-wi-a-----", LVSize: small}},
+		{name: "no tag, too small", lv: internal.LVData{LVAttr: "-wi-a-----", LVSize: small}},
+		{name: "tagged for another volume", lv: internal.LVData{LVAttr: "-wi-a-----", LVSize: small, LvTags: utils.LLVTag("other")}},
+		{name: "own tag, but of another type", lv: internal.LVData{LVAttr: "Vwi-a-tz--", PoolName: "p", LVSize: small, LvTags: utils.LLVTag(llvName)}},
+		{
+			name:  "replaced since the scan",
+			lv:    internal.LVData{LVAttr: "-wi-a-----", LVSize: small, LvTags: utils.LLVTag(llvName)},
+			fresh: &internal.LVData{LVAttr: "-wi-a-----", LVSize: small, LvTags: utils.LLVTag("other")},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			mockCmds := mock_utils.NewMockCommands(gomock.NewController(t))
+			cl := test_utils.NewFakeClient(&v1alpha1.LVMLogicalVolume{}, &v1alpha1.LVMVolumeGroup{})
+			r := NewReconciler(cl, cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), mockCmds, nil,
+				ReconcilerConfig{NodeName: testNodeName, ThinPools: &thinpoolalloc.Locks{}}).(*Reconciler)
+			lvg := &v1alpha1.LVMVolumeGroup{
+				ObjectMeta: metav1.ObjectMeta{Name: lvgName},
+				Spec:       v1alpha1.LVMVolumeGroupSpec{ActualVGNameOnTheNode: vgName, Local: v1alpha1.LVMVolumeGroupLocalSpec{NodeName: testNodeName}},
+				Status:     v1alpha1.LVMVolumeGroupStatus{VGSize: resource.MustParse("100Gi"), VGFree: resource.MustParse("90Gi"), ExtentSize: resource.MustParse("4Mi")},
+			}
+			llv := &v1alpha1.LVMLogicalVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: llvName},
+				Spec:       v1alpha1.LVMLogicalVolumeSpec{LVMVolumeGroupName: lvgName, ActualLVNameOnTheNode: lvName, Type: internal.Thick, Size: "50%"},
+			}
+			require.NoError(t, cl.Create(ctx, llv))
+			llv.Status = &v1alpha1.LVMLogicalVolumeStatus{Phase: v1alpha1.PhaseFailed, Reason: "by the main reconciler"}
+			if tc.created {
+				llv.Status.ActualVGNameOnTheNode = vgName
+			}
+			require.NoError(t, cl.Status().Update(ctx, llv))
+			tc.lv.LVName, tc.lv.VGName = lvName, vgName
+			r.sdsCache.StoreLVs([]internal.LVData{tc.lv}, bytes.Buffer{})
+			if tc.fresh != nil {
+				tc.fresh.LVName, tc.fresh.VGName = lvName, vgName
+				mockCmds.EXPECT().GetLV(vgName, lvName).Return(*tc.fresh, "lvs", bytes.Buffer{}, nil)
+			}
+
+			r.ReconcileLVMLogicalVolumeExtension(ctx, lvg)
+
+			got := &v1alpha1.LVMLogicalVolume{}
+			require.NoError(t, cl.Get(ctx, client.ObjectKey{Name: llvName}, got))
+			assert.Equal(t, v1alpha1.PhaseFailed, got.Status.Phase)
+			assert.True(t, got.Status.ActualSize.IsZero())
 		})
 	}
 }

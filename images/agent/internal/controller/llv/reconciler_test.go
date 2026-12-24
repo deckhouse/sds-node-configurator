@@ -57,7 +57,7 @@ func TestLVMLogicalVolumeWatcher(t *testing.T) {
 		assert.Equal(t, expected, &actual)
 	})
 
-	t.Run("checkIfLVBelongsToLLV", func(t *testing.T) {
+	t.Run("LVMatchesLLV", func(t *testing.T) {
 		t.Run("llv_thin_returns_true", func(t *testing.T) {
 			const poolName = "test-pool"
 			llv := &v1alpha1.LVMLogicalVolume{
@@ -69,7 +69,7 @@ func TestLVMLogicalVolumeWatcher(t *testing.T) {
 			}
 			lv := &internal.LVData{LVAttr: "Vwi-a-tz--", PoolName: poolName}
 
-			assert.True(t, checkIfLVBelongsToLLV(llv, lv))
+			assert.True(t, utils.LVMatchesLLV(llv, lv))
 		})
 
 		t.Run("llv_thin_returns_false", func(t *testing.T) {
@@ -83,7 +83,7 @@ func TestLVMLogicalVolumeWatcher(t *testing.T) {
 			}
 			lv := &internal.LVData{LVAttr: "Vwi-a-tz--", PoolName: "another-name"}
 
-			assert.False(t, checkIfLVBelongsToLLV(llv, lv))
+			assert.False(t, utils.LVMatchesLLV(llv, lv))
 		})
 
 		t.Run("llv_thin_without_thin_spec_returns_false", func(t *testing.T) {
@@ -95,7 +95,7 @@ func TestLVMLogicalVolumeWatcher(t *testing.T) {
 			}
 			lv := &internal.LVData{LVAttr: "Vwi-a-tz--", PoolName: "test-pool"}
 
-			assert.False(t, checkIfLVBelongsToLLV(llv, lv))
+			assert.False(t, utils.LVMatchesLLV(llv, lv))
 		})
 
 		t.Run("llv_thick_returns_true", func(t *testing.T) {
@@ -107,7 +107,7 @@ func TestLVMLogicalVolumeWatcher(t *testing.T) {
 			}
 			lv := &internal.LVData{LVAttr: "-wi-a-----"}
 
-			assert.True(t, checkIfLVBelongsToLLV(llv, lv))
+			assert.True(t, utils.LVMatchesLLV(llv, lv))
 		})
 
 		t.Run("llv_thick_returns_false", func(t *testing.T) {
@@ -121,9 +121,9 @@ func TestLVMLogicalVolumeWatcher(t *testing.T) {
 			lv2 := &internal.LVData{LVAttr: "twi-a-----"}
 			lv3 := &internal.LVData{LVAttr: "-wc-a-----"}
 
-			assert.False(t, checkIfLVBelongsToLLV(llv, lv1))
-			assert.False(t, checkIfLVBelongsToLLV(llv, lv2))
-			assert.False(t, checkIfLVBelongsToLLV(llv, lv3))
+			assert.False(t, utils.LVMatchesLLV(llv, lv1))
+			assert.False(t, utils.LVMatchesLLV(llv, lv2))
+			assert.False(t, utils.LVMatchesLLV(llv, lv3))
 		})
 
 		// cache.AddLV puts a zero-valued LVData into the cache right after
@@ -146,8 +146,8 @@ func TestLVMLogicalVolumeWatcher(t *testing.T) {
 			for _, attr := range []string{"", "-", "-w", "-wi", "-wi-"} {
 				lv := &internal.LVData{LVAttr: attr}
 
-				assert.True(t, checkIfLVBelongsToLLV(thickLLV, lv))
-				assert.True(t, checkIfLVBelongsToLLV(thinLLV, lv))
+				assert.True(t, utils.LVMatchesLLV(thickLLV, lv))
+				assert.True(t, utils.LVMatchesLLV(thinLLV, lv))
 			}
 		})
 	})
@@ -1129,7 +1129,7 @@ func newClonedVolumeEnv(ctx context.Context, t *testing.T, requestedSize string)
 
 func (e *clonedVolumeEnv) expectClone() *gomock.Call {
 	return e.mockCmds.EXPECT().
-		CreateThinLogicalVolumeFromSource(cloneLVName, cloneVGActual, cloneSrcLVName).
+		CreateThinLogicalVolumeFromSource(cloneLVName, cloneVGActual, cloneSrcLVName, []string{utils.LLVTag(cloneLLVName)}).
 		Return("lvcreate -s", nil).
 		Times(1)
 }
@@ -1138,6 +1138,13 @@ func (e *clonedVolumeEnv) expectSourceIn(pool string) *gomock.Call {
 	return e.mockCmds.EXPECT().
 		GetLV(cloneVGActual, cloneSrcLVName).
 		Return(internal.LVData{LVName: cloneSrcLVName, VGName: cloneVGActual, PoolName: pool}, "lvs", bytes.Buffer{}, nil).
+		Times(1)
+}
+
+func (e *clonedVolumeEnv) expectReadSource(tags string) *gomock.Call {
+	return e.mockCmds.EXPECT().
+		GetLV(cloneVGActual, cloneSrcLVName).
+		Return(internal.LVData{LVName: cloneSrcLVName, VGName: cloneVGActual, LVAttr: "Vwi-a-tz--", PoolName: cloneThinPool, LVSize: resource.MustParse("36Mi"), LvTags: tags}, "lvs", bytes.Buffer{}, nil).
 		Times(1)
 }
 
@@ -1151,7 +1158,7 @@ func (e *clonedVolumeEnv) expectPoolListing() *gomock.Call {
 func (e *clonedVolumeEnv) expectGetLV(size resource.Quantity) *gomock.Call {
 	return e.mockCmds.EXPECT().
 		GetLV(cloneVGActual, cloneLVName).
-		Return(internal.LVData{LVName: cloneLVName, VGName: cloneVGActual, LVSize: size}, "lvs", bytes.Buffer{}, nil).
+		Return(internal.LVData{LVName: cloneLVName, VGName: cloneVGActual, LVSize: size, LvTags: utils.LLVTag(cloneLLVName)}, "lvs", bytes.Buffer{}, nil).
 		Times(1)
 }
 
@@ -1167,7 +1174,7 @@ func (e *clonedVolumeEnv) expectExtendLV(size resource.Quantity) *gomock.Call {
 // instead, because the cache has not seen the LV yet).
 func (e *clonedVolumeEnv) seedCachedLV(size resource.Quantity) {
 	e.r.sdsCache.StoreLVs(
-		[]internal.LVData{{LVName: cloneLVName, VGName: cloneVGActual, LVSize: size}},
+		[]internal.LVData{{LVName: cloneLVName, VGName: cloneVGActual, LVSize: size, LvTags: utils.LLVTag(cloneLLVName)}},
 		bytes.Buffer{},
 	)
 }
@@ -1189,6 +1196,7 @@ func TestReconcileLLVCreateFunc_ClonedVolumeExtendedToRequestedSize(t *testing.T
 	gomock.InOrder(
 		env.expectSourceIn(cloneThinPool),
 		env.expectPoolListing(),
+		env.expectReadSource(utils.LLVTag(cloneSrcName)),
 		env.expectClone(),
 		// right after the clone the LV still reports the origin size
 		env.expectGetLV(originSize),
@@ -1224,6 +1232,7 @@ func TestReconcileLLVCreateFunc_ClonedVolumeNotExtendedWhenAlreadyLargeEnough(t 
 	gomock.InOrder(
 		env.expectSourceIn(cloneThinPool),
 		env.expectPoolListing(),
+		env.expectReadSource(utils.LLVTag(cloneSrcName)),
 		env.expectClone(),
 		env.expectGetLV(originSize),
 	)
@@ -1256,6 +1265,7 @@ func TestReconcileLLVCreateFunc_ClonedVolumeExtensionNotConfirmed(t *testing.T) 
 	gomock.InOrder(
 		env.expectSourceIn(cloneThinPool),
 		env.expectPoolListing(),
+		env.expectReadSource(utils.LLVTag(cloneSrcName)),
 		env.expectClone(),
 		env.expectGetLV(originSize),
 		env.mockCmds.EXPECT().
@@ -1364,6 +1374,7 @@ func TestReconcileLLVUpdateFunc_ExtendsToTheAlignedRequestedSize(t *testing.T) {
 
 	gomock.InOrder(
 		env.expectPoolListing(),
+		env.expectGetLV(currentSize),
 		env.expectExtendLV(alignedSize),
 		env.expectGetLV(alignedSize),
 	)
@@ -1392,6 +1403,7 @@ func TestReconcileLLVUpdateFunc_RequeuesWhenExtensionNotConfirmed(t *testing.T) 
 
 	gomock.InOrder(
 		env.expectPoolListing(),
+		env.expectGetLV(currentSize),
 		env.expectExtendLV(requestedSize),
 		// LVM still reports the pre-extension size
 		env.expectGetLV(currentSize),
@@ -1490,6 +1502,14 @@ func (e *deletedVolumeEnv) expectRemoveLV(err error) {
 		Times(1)
 }
 
+func ownLV() internal.LVData {
+	return internal.LVData{VGName: deleteVGActual, LVName: deleteLVName, LVAttr: "Vwi-a-tz--", PoolName: "test-pool", LvTags: utils.LLVTag(deleteLLVName)}
+}
+
+func (e *deletedVolumeEnv) expectReadLV(lv internal.LVData, err error) {
+	e.mockCmds.EXPECT().GetLV(deleteVGActual, deleteLVName).Return(lv, "lvs", bytes.Buffer{}, err).Times(1)
+}
+
 func (e *deletedVolumeEnv) expectLVListing(lvs ...internal.LVData) {
 	e.expectNodeRead([]string{deleteVGActual}, lvs...)
 }
@@ -1520,7 +1540,7 @@ func TestReconcileLLVDeleteFunc_PlaceholderOfAMissingLVReleasesTheFinalizer(t *t
 	ctx := context.Background()
 	env := newDeletedVolumeEnv(ctx, t)
 
-	env.expectRemoveLV(errors.New(`Failed to find logical volume "test-vg/deleted-lv"`))
+	env.expectReadLV(internal.LVData{}, errors.New(`Failed to find logical volume "test-vg/deleted-lv"`))
 	env.expectLVListing(internal.LVData{VGName: deleteVGActual, LVName: "other-lv"})
 
 	shouldRequeue, err := env.r.reconcileLLVDeleteFunc(ctx, env.llv, env.lvg)
@@ -1533,8 +1553,8 @@ func TestReconcileLLVDeleteFunc_PlaceholderOfAnExistingLVKeepsTheFinalizer(t *te
 	ctx := context.Background()
 	env := newDeletedVolumeEnv(ctx, t)
 
+	env.expectReadLV(ownLV(), nil)
 	env.expectRemoveLV(errors.New("Logical volume test-vg/deleted-lv in use"))
-	env.expectLVListing(internal.LVData{VGName: deleteVGActual, LVName: deleteLVName})
 
 	shouldRequeue, err := env.r.reconcileLLVDeleteFunc(ctx, env.llv, env.lvg)
 	assert.Error(t, err)
@@ -1546,6 +1566,7 @@ func TestReconcileLLVDeleteFunc_PlaceholderRemovedByLvremoveIsMarkedRemoved(t *t
 	ctx := context.Background()
 	env := newDeletedVolumeEnv(ctx, t)
 
+	env.expectReadLV(ownLV(), nil)
 	env.expectRemoveLV(nil)
 
 	shouldRequeue, err := env.r.reconcileLLVDeleteFunc(ctx, env.llv, env.lvg)
@@ -1609,6 +1630,7 @@ func TestReconcile_VolumeOfItsOwnLVMVolumeGroupIsDeleted(t *testing.T) {
 	ctx := context.Background()
 	env := newDeletedVolumeEnv(ctx, t)
 	env.reconcilable(ctx, t, "node-1", deleteVGActual)
+	env.expectReadLV(ownLV(), nil)
 	env.expectRemoveLV(nil)
 
 	_, err := env.r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMLogicalVolume]{Object: env.llv})

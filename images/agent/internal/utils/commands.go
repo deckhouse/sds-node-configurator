@@ -55,10 +55,10 @@ type Commands interface {
 	CreateVGShared(vgName, lvmVolumeGroupName string, pvNames []string) (string, error)
 	CreateThinPool(thinPoolName, vgName string, size int64, tag string) (string, error)
 	CreateThinPoolFullVGSpace(thinPoolName, vgName, tag string) (string, error)
-	CreateThinLogicalVolumeFromSource(name string, sourceVgName string, sourceName string) (string, error)
+	CreateThinLogicalVolumeFromSource(name string, sourceVgName string, sourceName string, tags []string) (string, error)
 	CreateThinLogicalVolumeSnapshot(name string, sourceVgName string, sourceName string, tags []string) (string, error)
-	CreateThinLogicalVolume(vgName, tpName, lvName string, size int64) (string, error)
-	CreateThickLogicalVolume(vgName, lvName string, size int64, contiguous bool) (string, error)
+	CreateThinLogicalVolume(vgName, tpName, lvName string, size int64, tags []string) (string, error)
+	CreateThickLogicalVolume(vgName, lvName string, size int64, contiguous bool, tags []string) (string, error)
 	ExtendVG(vgName string, paths []string) (string, error)
 	ExtendLV(size int64, vgName, lvName string) (string, error)
 	ExtendLVFullVGSpace(vgName, lvName string) (string, error)
@@ -71,6 +71,7 @@ type Commands interface {
 	VGChangeDelTag(ctx context.Context, vGName, tag string) (string, error)
 	LVChangeDelTag(ctx context.Context, lv internal.LVData, tag string) (string, error)
 	LVChangeAddTag(ctx context.Context, vgName, lvName, tag string) (string, error)
+	LVChangeAddTagIfUnchanged(ctx context.Context, lv internal.LVData, tag string) (string, error)
 	RemoveEmptyThinPool(ctx context.Context, vgName, poolName string) (removed bool, command string, err error)
 	VGActivate(ctx context.Context, vgName string, shared bool) (string, error)
 	LVActivate(ctx context.Context, vgName, lvName string) (string, error)
@@ -182,9 +183,12 @@ func (commands) GetVG(vgName string) (vgData internal.VGData, command string, st
 	return vgData, cmd.String(), filteredStdErr, nil
 }
 
+func allLVsArgs() []string {
+	return []string{"lvs", "-o", "+vg_uuid,tags,thin_id,metadata_lv,lv_dm_path,discards,lv_uuid", "--units", "B", "--nosuffix", "--all", "--reportformat", "json"}
+}
+
 func (commands) GetAllLVs(ctx context.Context) (data []internal.LVData, command string, stdErr bytes.Buffer, err error) {
-	args := []string{"lvs", "-o", "+vg_uuid,tags,thin_id,metadata_lv,lv_dm_path,discards", "--units", "B", "--nosuffix", "--all", "--reportformat", "json"}
-	cmd := lvmCommand(args)
+	cmd := lvmCommand(allLVsArgs())
 
 	var outs bytes.Buffer
 	outs, stdErr, err = runScanDetached(ctx, "lvs", cmd)
@@ -205,7 +209,7 @@ func (commands) GetLV(vgName, lvName string) (lvData internal.LVData, command st
 	var outs bytes.Buffer
 	lvData = internal.LVData{}
 	lvPath := filepath.Join("/dev", vgName, lvName)
-	args := []string{"lvs", "-o", "+vg_uuid,tags", "--units", "B", "--nosuffix", "--reportformat", "json", lvPath}
+	args := []string{"lvs", "-o", "+vg_uuid,tags,lv_uuid", "--units", "B", "--nosuffix", "--reportformat", "json", lvPath}
 	cmd := lvmCommand(args)
 	cmd.Stdout = &outs
 	cmd.Stderr = &stdErr
@@ -563,8 +567,8 @@ func (commands) CreateThinPoolFullVGSpace(thinPoolName, vgName, tag string) (str
 	return cmd.String(), nil
 }
 
-func (commands) CreateThinLogicalVolumeFromSource(name string, sourceVgName string, sourceName string) (string, error) {
-	return createSnapshotVolume(name, sourceVgName, sourceName, nil)
+func (commands) CreateThinLogicalVolumeFromSource(name string, sourceVgName string, sourceName string, tags []string) (string, error) {
+	return createSnapshotVolume(name, sourceVgName, sourceName, tags)
 }
 
 func (commands) CreateThinLogicalVolumeSnapshot(name string, sourceVgName string, sourceName string, tags []string) (string, error) {
@@ -583,12 +587,16 @@ func (commands) CreateThinLogicalVolumeSnapshot(name string, sourceVgName string
 // still read as the snapshot origin, and the only target checked is thin.
 func thinSnapshotArgs(name, sourceVgName, sourceName string, tags []string) []string {
 	args := []string{"lvcreate", "--type", "thin", "-ay", "-kn", "-n", name, fmt.Sprintf("%s/%s", sourceVgName, sourceName), "-y"}
+	return append(args, addTagArgs(tags)...)
+}
 
+// addTagArgs tags the volume in the lvcreate that creates it, so that there is no
+// moment when it exists without its owner.
+func addTagArgs(tags []string) []string {
+	args := make([]string, 0, 2*len(tags))
 	for _, tag := range tags {
-		args = append(args, "--addtag")
-		args = append(args, tag)
+		args = append(args, "--addtag", tag)
 	}
-
 	return args
 }
 
@@ -608,9 +616,13 @@ func createSnapshotVolume(name string, sourceVgName string, sourceName string, t
 	return cmd.String(), nil
 }
 
-func (commands) CreateThinLogicalVolume(vgName, tpName, lvName string, size int64) (string, error) {
+func thinVolumeArgs(vgName, tpName, lvName string, size int64, tags []string) []string {
 	args := []string{"lvcreate", "-ay", "-T", fmt.Sprintf("%s/%s", vgName, tpName), "-n", lvName, "-V", fmt.Sprintf("%dk", size/1024), "-W", "y", "-y"}
-	cmd := lvmCommand(args)
+	return append(args, addTagArgs(tags)...)
+}
+
+func (commands) CreateThinLogicalVolume(vgName, tpName, lvName string, size int64, tags []string) (string, error) {
+	cmd := lvmCommand(thinVolumeArgs(vgName, tpName, lvName, size, tags))
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -625,13 +637,16 @@ func (commands) CreateThinLogicalVolume(vgName, tpName, lvName string, size int6
 	return cmd.String(), nil
 }
 
-func (commands) CreateThickLogicalVolume(vgName, lvName string, size int64, contiguous bool) (string, error) {
+func thickVolumeArgs(vgName, lvName string, size int64, contiguous bool, tags []string) []string {
 	args := []string{"lvcreate", "-ay", "-n", fmt.Sprintf("%s/%s", vgName, lvName), "-L", fmt.Sprintf("%dk", size/1024), "-W", "y", "-y"}
 	if contiguous {
 		args = append(args, "--contiguous", "y")
 	}
+	return append(args, addTagArgs(tags)...)
+}
 
-	cmd := lvmCommand(args)
+func (commands) CreateThickLogicalVolume(vgName, lvName string, size int64, contiguous bool, tags []string) (string, error) {
+	cmd := lvmCommand(thickVolumeArgs(vgName, lvName, size, contiguous, tags))
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -977,6 +992,38 @@ func (commands) LVChangeAddTag(ctx context.Context, vgName, lvName, tag string) 
 	var outs, stdErr bytes.Buffer
 	args := []string{"lvchange", filepath.Join("/dev", vgName, lvName), "--addtag", tag}
 	cmd := lvmCommandContext(ctx, args)
+	cmd.Stdout = &outs
+	cmd.Stderr = &stdErr
+
+	if err := cmd.Run(); err != nil {
+		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stdErr: %s", cmd.String(), err, stdErr.String())
+	}
+	return cmd.String(), nil
+}
+
+func lvChangeAddTagIfUnchangedArgs(lv internal.LVData, tag string) []string {
+	// A string list has no regular expressions in a selection. ["a" && "b"] matches
+	// exactly these tags, in any order, and "" matches none at all.
+	tags := `""`
+	if lv.LvTags != "" {
+		tags = `["` + strings.Join(strings.Split(lv.LvTags, ","), `" && "`) + `"]`
+	}
+	selection := fmt.Sprintf(`lv_name="%s" && lv_uuid="%s" && lv_tags=%s`, lv.LVName, lv.LVUuid, tags)
+	return []string{"lvchange", "--addtag", tag, "-S", selection, lv.VGName}
+}
+
+// LVChangeAddTagIfUnchanged adds the tag only if the Logical Volume still has the
+// name, the UUID and the tags of lv. The check is a selection evaluated by lvchange
+// itself, under the Volume Group's lock, so neither a tag of another owner nor
+// another Logical Volume under the same name can slip in between. A selection that
+// matches nothing is not an error for lvchange: the caller has to read the result.
+func (commands) LVChangeAddTagIfUnchanged(ctx context.Context, lv internal.LVData, tag string) (string, error) {
+	if lv.VGName == "" || lv.LVName == "" || lv.LVUuid == "" {
+		return "", fmt.Errorf("the tag %s is not added: the name or the UUID of LV %q of VG %q is not known", tag, lv.LVName, lv.VGName)
+	}
+
+	var outs, stdErr bytes.Buffer
+	cmd := lvmCommandContext(ctx, lvChangeAddTagIfUnchangedArgs(lv, tag))
 	cmd.Stdout = &outs
 	cmd.Stderr = &stdErr
 

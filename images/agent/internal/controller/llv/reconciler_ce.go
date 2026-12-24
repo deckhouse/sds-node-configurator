@@ -19,9 +19,13 @@ limitations under the License.
 package llv
 
 import (
+	"context"
 	"fmt"
+
+	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/cache"
 )
 
-func (r *Reconciler) cleanupVolume(...any) (shouldRequeue bool, err error) {
+func (r *Reconciler) cleanupVolume(context.Context, *v1alpha1.LVMLogicalVolume, *cache.LVData, string, string) (shouldRequeue bool, err error) {
 	return false, fmt.Errorf("volume cleanup is not supported in your edition")
 }

@@ -72,6 +72,10 @@ type Reconciler struct {
 	commands        utils.Commands
 	thinPools       *thinpoolalloc.Locks
 	recorder        conditions.EventRecorder
+	// erased holds the volumes cleaned up but not removed yet, by erasedVolume.
+	erased sync.Map
+	// cleanup is cleanupVolume, which writes to a device and is replaced in tests.
+	cleanup func(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, lv *cache.LVData, vgName, method string) (shouldRequeue bool, err error)
 }
 
 var errAlreadyRunning = errors.New("reconcile in progress")
@@ -99,7 +103,7 @@ func NewReconciler(
 	if cfg.ThinPools == nil {
 		panic("llv: ReconcilerConfig.ThinPools must be the thin pool locks shared by the agent")
 	}
-	return &Reconciler{
+	r := &Reconciler{
 		cl:        cl,
 		apiReader: apiReader,
 		log:       log.Named(ReconcilerName),
@@ -125,6 +129,8 @@ func NewReconciler(
 		thinPools: cfg.ThinPools,
 		recorder:  recorder,
 	}
+	r.cleanup = r.cleanupVolume
+	return r
 }
 
 func (r *Reconciler) startCleanupRunning(vgName, lvName string) (inserted bool, prevFailedMethod *string) {
@@ -309,6 +315,16 @@ func (r *Reconciler) Reconcile(
 		reconcileLog.Debug(fmt.Sprintf("no need to add the finalizer %s to the LVMLogicalVolume %s", internal.SdsNodeConfiguratorFinalizer, llv.Name))
 	}
 
+	if llv.DeletionTimestamp == nil {
+		owned, err := r.ensureLVIsOwn(ctx, llv, lvg.Spec.ActualVGNameOnTheNode)
+		if err != nil {
+			reconcileLog.Error(fmt.Sprintf("unable to confirm that the LV %s belongs to the LVMLogicalVolume %s. Retry in %s", llv.Spec.ActualLVNameOnTheNode, llv.Name, r.cfg.VolumeGroupScanInterval.String()), logger.Err(err))
+		}
+		if !owned {
+			return controller.Result{RequeueAfter: r.cfg.VolumeGroupScanInterval}, nil
+		}
+	}
+
 	reconcileLog.Info(fmt.Sprintf("starts to validate the LVMLogicalVolume %s", llv.Name))
 	valid, reason := r.validateLVMLogicalVolume(llv, lvg)
 	if !valid {
@@ -468,15 +484,20 @@ func (r *Reconciler) createLV(
 	}
 
 	var cmd string
+	tags := []string{utils.LLVTag(llv.Name)}
 	switch {
 	case llv.Spec.Type == internal.Thick:
 		log.Debug(fmt.Sprintf("LV %s will be created in VG %s with size: %s", llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode, llvRequestSize.String()))
-		cmd, err = r.commands.CreateThickLogicalVolume(lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode, llvRequestSize.Value(), isContiguous(llv))
+		cmd, err = r.commands.CreateThickLogicalVolume(lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode, llvRequestSize.Value(), utils.IsLLVContiguous(llv), tags)
 	case llv.Spec.Source == nil:
 		log.Debug(fmt.Sprintf("LV %s of the LVMLogicalVolume %s will be created in Thin-pool %s with size %s", llv.Spec.ActualLVNameOnTheNode, llv.Name, llv.Spec.Thin.PoolName, llvRequestSize.String()))
-		cmd, err = r.commands.CreateThinLogicalVolume(lvg.Spec.ActualVGNameOnTheNode, llv.Spec.Thin.PoolName, llv.Spec.ActualLVNameOnTheNode, llvRequestSize.Value())
+		cmd, err = r.commands.CreateThinLogicalVolume(lvg.Spec.ActualVGNameOnTheNode, llv.Spec.Thin.PoolName, llv.Spec.ActualLVNameOnTheNode, llvRequestSize.Value(), tags)
 	case llv.Spec.Source.Kind == "LVMLogicalVolume", llv.Spec.Source.Kind == "LVMLogicalVolumeSnapshot":
-		cmd, err = r.commands.CreateThinLogicalVolumeFromSource(llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode, sourceLVName)
+		if err := r.checkSourceLV(ctx, llv, lvg.Spec.ActualVGNameOnTheNode, sourceLVName); err != nil {
+			log.Error(fmt.Sprintf("the LV %s of the LVMLogicalVolume %s is not created from the LV %s", llv.Spec.ActualLVNameOnTheNode, llv.Name, sourceLVName), logger.Err(err))
+			return resource.Quantity{}, true, err
+		}
+		cmd, err = r.commands.CreateThinLogicalVolumeFromSource(llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode, sourceLVName, tags)
 	}
 	log.Debug(fmt.Sprintf("ran cmd: %s", cmd))
 	if err != nil {
@@ -495,6 +516,13 @@ func (r *Reconciler) createLV(
 	if getLVErr != nil {
 		log.Warn(fmt.Sprintf("unable to get LV %s info from LVM: %s, will retry", llv.Spec.ActualLVNameOnTheNode, getLVErr.Error()))
 		return resource.Quantity{}, true, nil
+	}
+	ownership, err := r.llvCl.LVOwnership(ctx, llv, &lvData)
+	if err != nil {
+		return resource.Quantity{}, true, err
+	}
+	if !ownership.Own {
+		return resource.Quantity{}, true, errors.New(ownership.Reason)
 	}
 	actualSize := lvData.LVSize
 	if actualSize.Value() == 0 {
@@ -686,6 +714,11 @@ func (r *Reconciler) extendLV(
 		}
 	}
 
+	if err := r.checkOwnLVOnNode(ctx, llv, lvg.Spec.ActualVGNameOnTheNode); err != nil {
+		log.Error(fmt.Sprintf("the LV %s of the LVMLogicalVolume %s is not extended", llv.Spec.ActualLVNameOnTheNode, llv.Name), logger.Err(err))
+		return resource.Quantity{}, true, err
+	}
+
 	log.Debug(fmt.Sprintf("LV %s of the LVMLogicalVolume %s will be extended to size: %s", llv.Spec.ActualLVNameOnTheNode, llv.Name, alignedRequestSize.String()))
 	return r.extendLVToSize("reconcileLLVUpdateFunc", llv, lvg, alignedRequestSize)
 }
@@ -822,113 +855,6 @@ func (r *Reconciler) removeLLVFinalizersIfExist(
 	return nil
 }
 
-// checkIfLVBelongsToLLV reports whether the LV found on the node is the one the
-// LVMLogicalVolume describes. It exists to keep the agent from touching a
-// same-name LV that belongs to something else.
-//
-// The cache holds a zero-valued LVData for an LV added right after `lvcreate`
-// (see cache.AddLV) until a scan fills it in, or drops it once two scans in a
-// row did not list the LV. Such an entry carries
-// no evidence either way, and indexing its empty LVAttr used to panic the whole
-// agent. It is treated as belonging: the entry can only have been created by the
-// agent itself for this exact VG/LV pair, and the delete path has to be able to
-// remove a just-created LV — refusing to would drop the finalizer while the LV
-// stays on the node.
-func checkIfLVBelongsToLLV(llv *v1alpha1.LVMLogicalVolume, lv *internal.LVData) bool {
-	if !utils.IsLVAttrKnown(lv.LVAttr) {
-		return true
-	}
-
-	switch llv.Spec.Type {
-	case internal.Thin:
-		if llv.Spec.Thin == nil || lv.PoolName != llv.Spec.Thin.PoolName {
-			return false
-		}
-	case internal.Thick:
-		if !utils.IsLVThick(lv.LVAttr) ||
-			utils.IsLVContiguous(lv.LVAttr) != isContiguous(llv) {
-			return false
-		}
-	}
-
-	return true
-}
-
-func (r *Reconciler) deleteLVIfNeeded(ctx context.Context, vgName string, llv *v1alpha1.LVMLogicalVolume) (bool, error) {
-	log := r.log
-
-	lv := r.sdsCache.FindLV(vgName, llv.Spec.ActualLVNameOnTheNode)
-	if lv == nil || !lv.Exist {
-		// The cache may be empty or behind, and the finalizer is what keeps the
-		// Logical Volume from being forgotten on the node.
-		vgFound, data, err := r.readLVFromNode(ctx, vgName, llv.Spec.ActualLVNameOnTheNode)
-		if err != nil {
-			return true, r.unreadableLVM(err)
-		}
-		if !vgFound {
-			return true, holdDeletion("VG %s is not found on the node %s, so nothing confirms that LV %s is gone: its disk may be missing. If the Volume Group is lost for good, delete its LVMVolumeGroup", vgName, r.cfg.NodeName, llv.Spec.ActualLVNameOnTheNode)
-		}
-		if data == nil {
-			log.Info(fmt.Sprintf("LV %s is not in VG %s", llv.Spec.ActualLVNameOnTheNode, vgName))
-			return false, nil
-		}
-		// The cleanup finds the thin pool of the volume through the cache.
-		if llv.Spec.VolumeCleanup != nil && checkIfLVBelongsToLLV(llv, data) {
-			return true, holdDeletion("LV %s of VG %s cannot be cleaned up yet: the agent has not scanned it", llv.Spec.ActualLVNameOnTheNode, vgName)
-		}
-		lv = &cache.LVData{Data: *data, Exist: true}
-	}
-
-	// this case prevents unexpected same-name LV deletions which does not actually belong to our LLV
-	if !checkIfLVBelongsToLLV(llv, &lv.Data) {
-		// A volume that was created had this name to itself, so this may well be
-		// its Logical Volume, converted since.
-		if wasCreated(llv) {
-			return true, holdDeletion("LV %s of VG %s does not match the volume: its type or allocation is different. Remove or rename the LV by hand to finish the deletion", llv.Spec.ActualLVNameOnTheNode, vgName)
-		}
-		log.Warn(fmt.Sprintf("no need to delete LV %s as it doesn't belong to LVMLogicalVolume %s", lv.Data.LVName, llv.Name))
-		return false, nil
-	}
-
-	if cleanupMethodPtr := llv.Spec.VolumeCleanup; cleanupMethodPtr != nil {
-		// staticcheck reports SA4023 on the next line when the linter runs with
-		// -tags=ce, and it is right about that edition: the CE cleanupVolume
-		// (reconciler_ce.go) is a stub that always returns "volume cleanup is not
-		// supported in your edition", so there the comparison cannot be false. The
-		// check has to stay all the same — under ee the call does the actual cleanup
-		// and is expected to succeed — and in CE this branch is exactly what reports
-		// the unsupported request back to the user.
-		//nolint:staticcheck // SA4023: unconditionally non-nil only in the CE stub
-		if shouldRequeue, err := r.cleanupVolume(ctx, llv, lv, vgName, *cleanupMethodPtr); err != nil {
-			return shouldRequeue, err
-		}
-	}
-
-	cmd, err := r.commands.RemoveLV(vgName, llv.Spec.ActualLVNameOnTheNode)
-	log.Debug(fmt.Sprintf("runs cmd: %s", cmd))
-	if err != nil {
-		if reflect.ValueOf(lv.Data).IsZero() {
-			vgFound, data, checkErr := r.readLVFromNode(ctx, vgName, llv.Spec.ActualLVNameOnTheNode)
-			if checkErr != nil {
-				log.Warn(fmt.Sprintf("unable to check whether LV %s is still in VG %s", llv.Spec.ActualLVNameOnTheNode, vgName), logger.Err(checkErr))
-			}
-			if checkErr == nil && vgFound && data == nil {
-				log.Warn(fmt.Sprintf("LV %s is not in VG %s although the cache still holds it as just created, treat it as removed", llv.Spec.ActualLVNameOnTheNode, vgName))
-				r.sdsCache.MarkLVAsRemoved(vgName, llv.Spec.ActualLVNameOnTheNode)
-				return false, nil
-			}
-		}
-
-		log.Error(fmt.Sprintf("unable to remove LV %s from VG %s", llv.Spec.ActualLVNameOnTheNode, vgName), logger.Err(err))
-		return true, err
-	}
-
-	log.Debug(fmt.Sprintf("mark LV %s in the cache as removed", llv.Spec.ActualLVNameOnTheNode))
-	r.sdsCache.MarkLVAsRemoved(vgName, llv.Spec.ActualLVNameOnTheNode)
-
-	return false, nil
-}
-
 func (r *Reconciler) getLVActualSize(vgName, lvName string) resource.Quantity {
 	lv := r.sdsCache.FindLV(vgName, lvName)
 	if lv == nil {
@@ -1035,7 +961,7 @@ func (r *Reconciler) validateLVMLogicalVolume(llv *v1alpha1.LVMLogicalVolume, lv
 		reason.WriteString("Thick LVs are not supported in an LVMVolumeGroup with an 'allocation: OnDemand' file device: use a thin pool, or 'allocation: Preallocated'. ")
 	}
 
-	if lv != nil && !checkIfLVBelongsToLLV(llv, &lv.Data) {
+	if lv != nil && !utils.LVMatchesLLV(llv, &lv.Data) {
 		fmt.Fprintf(&reason, "Specified LV %s is already created and it is doesn't match the one on the node.", lv.Data.LVName)
 	}
 
@@ -1057,14 +983,6 @@ func (r *Reconciler) shouldReconcileByUpdateFunc(vgName string, llv *v1alpha1.LV
 
 	lv := r.sdsCache.FindLV(vgName, llv.Spec.ActualLVNameOnTheNode)
 	return lv != nil && lv.Exist
-}
-
-func isContiguous(llv *v1alpha1.LVMLogicalVolume) bool {
-	if llv.Spec.Thick == nil || llv.Spec.Thick.Contiguous == nil {
-		return false
-	}
-
-	return *llv.Spec.Thick.Contiguous
 }
 
 // foreignFinalizers returns the finalizers on llv other than the agent's own.

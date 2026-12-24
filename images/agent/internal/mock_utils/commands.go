@@ -122,48 +122,48 @@ func (mr *MockCommandsMockRecorder) CreatePV(ctx, path any) *gomock.Call {
 }
 
 // CreateThickLogicalVolume mocks base method.
-func (m *MockCommands) CreateThickLogicalVolume(vgName, lvName string, size int64, contiguous bool) (string, error) {
+func (m *MockCommands) CreateThickLogicalVolume(vgName, lvName string, size int64, contiguous bool, tags []string) (string, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CreateThickLogicalVolume", vgName, lvName, size, contiguous)
+	ret := m.ctrl.Call(m, "CreateThickLogicalVolume", vgName, lvName, size, contiguous, tags)
 	ret0, _ := ret[0].(string)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // CreateThickLogicalVolume indicates an expected call of CreateThickLogicalVolume.
-func (mr *MockCommandsMockRecorder) CreateThickLogicalVolume(vgName, lvName, size, contiguous any) *gomock.Call {
+func (mr *MockCommandsMockRecorder) CreateThickLogicalVolume(vgName, lvName, size, contiguous, tags any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateThickLogicalVolume", reflect.TypeOf((*MockCommands)(nil).CreateThickLogicalVolume), vgName, lvName, size, contiguous)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateThickLogicalVolume", reflect.TypeOf((*MockCommands)(nil).CreateThickLogicalVolume), vgName, lvName, size, contiguous, tags)
 }
 
 // CreateThinLogicalVolume mocks base method.
-func (m *MockCommands) CreateThinLogicalVolume(vgName, tpName, lvName string, size int64) (string, error) {
+func (m *MockCommands) CreateThinLogicalVolume(vgName, tpName, lvName string, size int64, tags []string) (string, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CreateThinLogicalVolume", vgName, tpName, lvName, size)
+	ret := m.ctrl.Call(m, "CreateThinLogicalVolume", vgName, tpName, lvName, size, tags)
 	ret0, _ := ret[0].(string)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // CreateThinLogicalVolume indicates an expected call of CreateThinLogicalVolume.
-func (mr *MockCommandsMockRecorder) CreateThinLogicalVolume(vgName, tpName, lvName, size any) *gomock.Call {
+func (mr *MockCommandsMockRecorder) CreateThinLogicalVolume(vgName, tpName, lvName, size, tags any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateThinLogicalVolume", reflect.TypeOf((*MockCommands)(nil).CreateThinLogicalVolume), vgName, tpName, lvName, size)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateThinLogicalVolume", reflect.TypeOf((*MockCommands)(nil).CreateThinLogicalVolume), vgName, tpName, lvName, size, tags)
 }
 
 // CreateThinLogicalVolumeFromSource mocks base method.
-func (m *MockCommands) CreateThinLogicalVolumeFromSource(name, sourceVgName, sourceName string) (string, error) {
+func (m *MockCommands) CreateThinLogicalVolumeFromSource(name, sourceVgName, sourceName string, tags []string) (string, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CreateThinLogicalVolumeFromSource", name, sourceVgName, sourceName)
+	ret := m.ctrl.Call(m, "CreateThinLogicalVolumeFromSource", name, sourceVgName, sourceName, tags)
 	ret0, _ := ret[0].(string)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // CreateThinLogicalVolumeFromSource indicates an expected call of CreateThinLogicalVolumeFromSource.
-func (mr *MockCommandsMockRecorder) CreateThinLogicalVolumeFromSource(name, sourceVgName, sourceName any) *gomock.Call {
+func (mr *MockCommandsMockRecorder) CreateThinLogicalVolumeFromSource(name, sourceVgName, sourceName, tags any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateThinLogicalVolumeFromSource", reflect.TypeOf((*MockCommands)(nil).CreateThinLogicalVolumeFromSource), name, sourceVgName, sourceName)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateThinLogicalVolumeFromSource", reflect.TypeOf((*MockCommands)(nil).CreateThinLogicalVolumeFromSource), name, sourceVgName, sourceName, tags)
 }
 
 // CreateThinLogicalVolumeSnapshot mocks base method.
@@ -650,6 +650,21 @@ func (m *MockCommands) LVChangeAddTag(ctx context.Context, vgName, lvName, tag s
 func (mr *MockCommandsMockRecorder) LVChangeAddTag(ctx, vgName, lvName, tag any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LVChangeAddTag", reflect.TypeOf((*MockCommands)(nil).LVChangeAddTag), ctx, vgName, lvName, tag)
+}
+
+// LVChangeAddTagIfUnchanged mocks base method.
+func (m *MockCommands) LVChangeAddTagIfUnchanged(ctx context.Context, lv internal.LVData, tag string) (string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LVChangeAddTagIfUnchanged", ctx, lv, tag)
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LVChangeAddTagIfUnchanged indicates an expected call of LVChangeAddTagIfUnchanged.
+func (mr *MockCommandsMockRecorder) LVChangeAddTagIfUnchanged(ctx, lv, tag any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LVChangeAddTagIfUnchanged", reflect.TypeOf((*MockCommands)(nil).LVChangeAddTagIfUnchanged), ctx, lv, tag)
 }
 
 // LVChangeDelTag mocks base method.

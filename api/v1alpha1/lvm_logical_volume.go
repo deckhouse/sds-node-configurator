@@ -70,6 +70,7 @@ const (
 type LVMLogicalVolumeSpec struct {
 	// Logical Volume name on the node.
 	// Besides the pattern, LVM does not accept names longer than 127 characters, starting with snapshot or pvmove, or containing a suffix it reserves for its internal volumes, such as _tdata or _tmeta.
+	// An existing Logical Volume with this name is not taken over unless it has the LVM tag `storage.deckhouse.io/lvmLogicalVolumeName=<name of this resource>` or was created by LINSTOR and is being migrated by `sds-replicated-volume`.
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="Value is immutable."
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=127

@@ -90,6 +90,92 @@ This situation can occur in four cases:
 
    Only the agent of a node removes its finalizer `storage.deckhouse.io/sds-node-configurator`, and a deleted node has no agent. The controller removes the finalizer for it once the node has been gone for `missingNodeGracePeriodMinutes` of the module configuration (10 minutes by default) and no LVMLogicalVolume or LVMLogicalVolumeSnapshot is left on the resource. The Volume Group stays on the node's disks. See [A node was deleted from the cluster](#a-node-was-deleted-from-the-cluster-what-happens-to-its-resources-and-how-do-i-clean-them-up).
 
+## Why does an LVMLogicalVolume not accept an existing Logical Volume?
+
+The agent tells its Logical Volumes by the LVM tag `storage.deckhouse.io/lvmLogicalVolumeName=<name of the LVMLogicalVolume>`, which it sets when it creates them. A Logical Volume that has the right name but not the tag may hold somebody else's data, so the agent does not serve, extend, erase or remove it. The LVMLogicalVolume gets the `Failed` phase, and the reason names the Logical Volume and the command that hands it over:
+
+```shell
+d8 k get lvmlogicalvolume <name> -o jsonpath='{.status.reason}'
+```
+
+Look at the Logical Volume on the node first:
+
+```shell
+lvs -o vg_name,lv_name,lv_size,pool_lv,lv_attr,lv_tags <vg>/<lv>
+```
+
+- If it is the volume of this resource, add the tag. The agent accepts the Logical Volume on the next check. From then on the module manages it: deleting the LVMLogicalVolume removes the Logical Volume together with its data.
+
+  ```shell
+  lvchange --addtag storage.deckhouse.io/lvmLogicalVolumeName=<name> <vg>/<lv>
+  ```
+
+- If it is not, delete the LVMLogicalVolume and create one with another `spec.actualLVNameOnTheNode`. Deleting the resource leaves the Logical Volume in place.
+
+If the tag names another LVMLogicalVolume, the Logical Volume belongs to that one. Do not change the tag while that resource exists.
+
+### Sources of clones and snapshots
+
+The same tag is checked on the source right before a clone or a snapshot is created from it. A volume restored from a snapshot needs the tag of that LVMLogicalVolumeSnapshot on the Logical Volume of the snapshot. If the Logical Volume under the name of the source belongs to somebody else, nothing is created, and the reason is in the `status.reason` of the new resource.
+
+The tag has the name of the resource. If the source is deleted and created again under the same name while its clone or snapshot is waiting, the check does not tell the new volume from the old one. Do not reuse the name of a source until its clones and snapshots are `Created`.
+
+### Volumes created before the tag was introduced
+
+After the upgrade, the agent tags the Logical Volumes of the existing LVMLogicalVolumes itself, when nothing speaks against it: the resource has already been in the `Created` phase, the type, the thin pool and the allocation match, the size is not less than the recorded one, and no other LVMLogicalVolume claims the same Logical Volume. Otherwise the volume gets the `Failed` phase with the reason. The Logical Volume and its data are not touched and stay available, but the volume is not extended until the tag is added by hand.
+
+If such a volume is deleted before the agent has tagged it, the agent adds the tag first and only then erases and removes the Logical Volume. If the tag cannot be added, the deletion waits, and the `Ready` condition says why.
+
+The tag is only added to the Logical Volume that has been checked: if its UUID or tags have changed meanwhile, nothing is changed, and the check is repeated.
+
+List the Logical Volumes of a node that have no tag:
+
+```shell
+lvs --noheadings -o vg_name,lv_name,lv_tags -S 'segtype!="thin-pool"' | grep -v storage.deckhouse.io/lvmLogicalVolume
+```
+
+### Rolling back to a version without the tag
+
+The previous versions ignore the tag and take over any Logical Volume by its name again: an LVMLogicalVolume that was refused becomes `Created` after the rollback, and deleting it removes a Logical Volume that is not its own. Before the rollback, while the new version is still running, stop creating and deleting volumes and find the resources that were refused or are being deleted:
+
+```shell
+d8 k get lvmlogicalvolume -o json | jq -r '.items[]
+  | ([.status.reason] + [.status.conditions[]?.message] | map(. // "")) as $texts
+  | select(.metadata.deletionTimestamp != null
+      or ($texts | any(contains("storage.deckhouse.io/lvmLogicalVolumeName") or contains("is tagged as belonging to"))))
+  | [.metadata.name, (if .metadata.deletionTimestamp then "Terminating" else .status.phase end), ($texts | map(select(. != "")) | first // "")] | @tsv'
+```
+
+Resolve every one of them:
+
+- **Being deleted.** Wait until the resource is gone. If it is not, the `Ready` condition says what holds it. A deletion that waits for a finalizer of another module has not been checked against the tag yet, so it has to finish as well.
+- **The Logical Volume belongs to the resource.** Add the tag as described above. A resource being deleted is then removed together with the Logical Volume.
+- **The Logical Volume does not belong to the resource.** Delete the LVMLogicalVolume, if it is not being deleted yet, and wait until it is gone: the new version leaves the Logical Volume in place. If the deletion is held because the Logical Volume has no tag, tag it with a name that no LVMLogicalVolume has, which tells the agent that it is somebody else's. Remove the tag once the resource is gone:
+
+  ```shell
+  lvchange --addtag storage.deckhouse.io/lvmLogicalVolumeName=not-managed <vg>/<lv>
+  lvchange --deltag storage.deckhouse.io/lvmLogicalVolumeName=not-managed <vg>/<lv>
+  ```
+
+Delete the LVMLogicalVolumeSnapshots whose `status.reason` says that the Logical Volume is not tagged for them, too.
+
+Roll back only when the list is empty. The tags of the volumes that are served may stay.
+
+### Migration from LINSTOR
+
+A Logical Volume created by LINSTOR has no tag. The migrator of `sds-replicated-volume` creates the LVMLogicalVolumes for such volumes, and the released versions of it do not add the tag either. The agent recognizes these volumes, tags them and only then accepts them, so the migration needs no manual steps. A migration interrupted by the upgrade of `sds-node-configurator` goes on as well.
+
+An untagged Logical Volume is accepted this way only if all of the following is true:
+
+- The Logical Volume is named `<resource>_00000`, and the LVMLogicalVolume has exactly the name the migrator gives it: `<resource>-<node ID from 0 to 31>-<hash of the LVMVolumeGroup and thin pool names>`.
+- The type, the thin pool and the allocation match, and the Logical Volume is not smaller than `spec.size`.
+- No other LVMLogicalVolume names the same Logical Volume in the same LVMVolumeGroup.
+- The LVMLogicalVolume has never been `Created` and is not being deleted.
+
+The agent records the `AdoptedFromLINSTOR` Event on the LVMLogicalVolume. After that the volume is like any other one: deleting the LVMLogicalVolume removes the Logical Volume together with its data. If the LVMLogicalVolume is deleted before the Logical Volume has been tagged, the Logical Volume stays on the node.
+
+If a condition is not met, the LVMLogicalVolume gets the `Failed` phase, the Logical Volume is left alone, and the agent log says which condition it is. Check the Logical Volume and add the tag by hand as described [above](#why-does-an-lvmlogicalvolume-not-accept-an-existing-logical-volume). The same applies to LVMLogicalVolumes with other names that you create for LINSTOR volumes yourself.
+
 ## Why is an LVMLogicalVolume not deleted?
 
 The agent removes the Logical Volume only after every other controller has removed its finalizer from the [LVMLogicalVolume](./cr.html#lvmlogicalvolume): a finalizer of another module, such as `storage.deckhouse.io/sds-local-volume-csi` of `sds-local-volume`, means the volume may still be in use. While it waits, the resource reports it in the `Ready` condition: `status: "False"`, `reason: Deleting`, and the finalizers it waits for in the message:
@@ -124,7 +210,7 @@ d8 k -n default get events --field-selector reason=ReleasedWithoutVolumeGroup
 
 If such a disk comes back, see [A disk came back with a Volume Group whose resources were deleted](#a-disk-came-back-with-a-volume-group-whose-resources-were-deleted-what-do-i-do-with-it).
 
-A Logical Volume that has the name of the volume but another type or allocation is not removed either. If the volume had been created, the resource stays. Remove or rename that Logical Volume on the node by hand.
+A Logical Volume that is tagged for another resource, or was not created by the module, is left on the node, and the resource is deleted. If the volume had been created before the ownership tag was introduced and its Logical Volume no longer matches it, the resource stays: add the tag to have the Logical Volume removed, or remove or rename it on the node by hand. See [Why does an LVMLogicalVolume not accept an existing Logical Volume?](#why-does-an-lvmlogicalvolume-not-accept-an-existing-logical-volume).
 
 If the original Volume Group is lost for good, or its Logical Volume has been removed on the node by hand, remove the agent's finalizer as described in [A node was deleted from the cluster](#a-node-was-deleted-from-the-cluster-what-happens-to-its-resources-and-how-do-i-clean-them-up).
 

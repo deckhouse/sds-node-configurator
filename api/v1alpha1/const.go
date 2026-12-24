@@ -28,6 +28,11 @@ const (
 
 	LLVSNameTag = "storage.deckhouse.io/lvmLogicalVolumeSnapshotName"
 
+	// LLVNameTag is the LVM tag that says which LVMLogicalVolume a Logical Volume
+	// belongs to. The value is the name of the resource and not its UID: a resource
+	// restored from a backup has the same name and another UID.
+	LLVNameTag = "storage.deckhouse.io/lvmLogicalVolumeName"
+
 	// NodeMissingSinceAnnotation is set by the controller on an LVMVolumeGroup
 	// whose node is not in the cluster, to the time (RFC 3339) it first found the
 	// node gone, and removed once the node is back. The release of the agent's

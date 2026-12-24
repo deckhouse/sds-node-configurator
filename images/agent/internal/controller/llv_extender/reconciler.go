@@ -211,6 +211,26 @@ func (r *Reconciler) ReconcileLVMLogicalVolumeExtension(
 			continue
 		}
 
+		// The reconciler of the LVMLogicalVolumes reports a Logical Volume that is
+		// not the volume's own; this one must neither touch it nor replace the
+		// Failed phase.
+		ownership, err := r.llvCl.LVOwnership(ctx, &llv, &lv.Data)
+		if err != nil {
+			log.Error(fmt.Sprintf("the LVMLogicalVolume %s cannot be extended", llv.Name), logger.Err(err))
+			shouldRetry = true
+			continue
+		}
+		if !ownership.Own || !utils.LVMatchesLLV(&llv, &lv.Data) {
+			log.Warn(fmt.Sprintf("the LVMLogicalVolume %s is not extended: LV %s of VG %s is not its own or does not match it. %s", llv.Name, llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode, ownership.Reason))
+			continue
+		}
+
+		if !ownership.Tagged() {
+			log.Info(fmt.Sprintf("the LVMLogicalVolume %s is not extended yet: LV %s of VG %s has not been tagged", llv.Name, llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode))
+			shouldRetry = true
+			continue
+		}
+
 		// Every LLV here has a percent size (that is what this reconciler
 		// selects), so the alignment must floor: a "100%FREE" volume already
 		// owns every free extent, and rounding its request up past the
@@ -317,13 +337,31 @@ func (r *Reconciler) extendLV(
 		}
 	}
 
+	// The cache is as old as the last scan.
+	fresh, cmd, _, err := r.commands.GetLV(lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode)
+	log.Debug(fmt.Sprintf("ran cmd: %s", cmd))
+	if err != nil {
+		log.Error(fmt.Sprintf("unable to read the LV %s of the LVMLogicalVolume %s before extending it", llv.Spec.ActualLVNameOnTheNode, llv.Name), logger.Err(err))
+		return "", err
+	}
+	ownership, err := r.llvCl.LVOwnership(ctx, llv, &fresh)
+	if err != nil {
+		return "", err
+	}
+	if !ownership.Own {
+		return ownership.Reason, nil
+	}
+	if !ownership.Tagged() {
+		return "", fmt.Errorf("LV %s of VG %s has lost its tag %s", llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode, utils.LLVTag(llv.Name))
+	}
+
 	log.Info(fmt.Sprintf("the LVMLogicalVolume %s should be extended from %s to %s size", llv.Name, lvSize.String(), size.String()))
 	if err := r.llvCl.UpdatePhaseIfNeeded(ctx, llv, v1alpha1.PhaseResizing, ""); err != nil {
 		log.Error(fmt.Sprintf("unable to update the LVMLogicalVolume %s", llv.Name), logger.Err(err))
 		return "", err
 	}
 
-	cmd, err := r.commands.ExtendLV(size.Value(), lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode)
+	cmd, err = r.commands.ExtendLV(size.Value(), lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode)
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to extend LV %s of the LVMLogicalVolume %s, cmd: %s", llv.Spec.ActualLVNameOnTheNode, llv.Name, cmd), logger.Err(err))
 		return fmt.Sprintf("unable to extend LV, err: %s", err.Error()), nil

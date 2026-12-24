@@ -40,6 +40,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolalloc"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
 const (
@@ -49,6 +50,8 @@ const (
 )
 
 type fakeThinPool struct {
+	// tags replaces the tag of the LVMLogicalVolume with the name of the Logical Volume.
+	tags     map[string]string
 	mu       sync.Mutex
 	lvs      map[string]int64
 	poolSize int64
@@ -70,12 +73,17 @@ func (p *fakeThinPool) lv(name string) internal.LVData {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	tags, ok := p.tags[name]
+	if !ok {
+		tags = utils.LLVTag(name)
+	}
 	return internal.LVData{
 		LVName:   name,
 		VGName:   racePoolVG,
 		PoolName: racePoolName,
 		LVAttr:   "Vwi-a-tz--",
 		LVSize:   *resource.NewQuantity(p.lvs[name], resource.BinarySI),
+		LvTags:   tags,
 	}
 }
 
@@ -95,6 +103,7 @@ func (p *fakeThinPool) listing() []internal.LVData {
 			PoolName: racePoolName,
 			LVAttr:   "Vwi-a-tz--",
 			LVSize:   *resource.NewQuantity(size, resource.BinarySI),
+			LvTags:   utils.LLVTag(name),
 		})
 	}
 	return lvs
@@ -182,8 +191,8 @@ func (e *thinPoolRaceEnv) waitForQueuedReconciles() {
 
 func (e *thinPoolRaceEnv) wireFakePool() {
 	e.mockCmds.EXPECT().
-		CreateThinLogicalVolume(racePoolVG, racePoolName, gomock.Any(), gomock.Any()).
-		DoAndReturn(func(_, _, lvName string, size int64) (string, error) {
+		CreateThinLogicalVolume(racePoolVG, racePoolName, gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_, _, lvName string, size int64, _ []string) (string, error) {
 			e.waitForQueuedReconciles()
 			e.pool.mu.Lock()
 			defer e.pool.mu.Unlock()
@@ -193,8 +202,8 @@ func (e *thinPoolRaceEnv) wireFakePool() {
 		AnyTimes()
 
 	e.mockCmds.EXPECT().
-		CreateThinLogicalVolumeFromSource(gomock.Any(), racePoolVG, gomock.Any()).
-		DoAndReturn(func(lvName, _, sourceName string) (string, error) {
+		CreateThinLogicalVolumeFromSource(gomock.Any(), racePoolVG, gomock.Any(), gomock.Any()).
+		DoAndReturn(func(lvName, _, sourceName string, _ []string) (string, error) {
 			e.waitForQueuedReconciles()
 			e.pool.mu.Lock()
 			defer e.pool.mu.Unlock()
@@ -417,14 +426,14 @@ func TestReconcileLLVCreateFunc_HeldThinPoolLockDoesNotBlockThickOrOtherPools(t 
 	}
 	require.NoError(t, env.cl.Create(ctx, thick))
 	env.mockCmds.EXPECT().
-		CreateThickLogicalVolume(racePoolVG, "thick-new", bytesOf("400Mi"), false).
+		CreateThickLogicalVolume(racePoolVG, "thick-new", bytesOf("400Mi"), false, []string{utils.LLVTag("thick-new")}).
 		Return("lvcreate", nil).
 		Times(1)
 
 	otherPool := env.newLLV(ctx, t, "other-pool-new", "400Mi", nil)
 	otherPool.Spec.Thin.PoolName = "other-pool"
 	env.mockCmds.EXPECT().
-		CreateThinLogicalVolume(racePoolVG, "other-pool", "other-pool-new", bytesOf("400Mi")).
+		CreateThinLogicalVolume(racePoolVG, "other-pool", "other-pool-new", bytesOf("400Mi"), gomock.Any()).
 		Return("lvcreate --thin", nil).
 		Times(1)
 

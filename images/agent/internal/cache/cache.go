@@ -188,6 +188,16 @@ func (c *Cache) AddLV(vgName, lvName string) {
 
 // MarkLVAsRemoved marks the LV as removed, if the cache still has it: a scan
 // that ran after the lvremove has already dropped it.
+// SetLVTags records tags the agent has just written, ahead of the next scan.
+func (c *Cache) SetLVTags(vgName, lvName, tags string) {
+	c.m.Lock()
+	defer c.m.Unlock()
+
+	if lv := c.lvs[c.configureLVKey(vgName, lvName)]; lv != nil && lv.Data.LVName != "" {
+		lv.Data.LvTags = tags
+	}
+}
+
 func (c *Cache) MarkLVAsRemoved(vgName, lvName string) {
 	c.m.Lock()
 	defer c.m.Unlock()

@@ -13,6 +13,7 @@ spec:
                   description: |
                     Имя Logical Volume на узле.
                     Кроме шаблона, LVM не принимает имена длиннее 127 символов, начинающиеся с snapshot или pvmove или содержащие суффиксы, которые LVM резервирует для своих служебных томов, например _tdata или _tmeta.
+                    Уже существующий Logical Volume с этим именем не принимается, если на нём нет LVM-тега `storage.deckhouse.io/lvmLogicalVolumeName=<имя этого ресурса>`. Исключение — тома LINSTOR, которые переносит мигратор из `sds-replicated-volume`.
                 type:
                   description: |
                     Тип Logical Volume.

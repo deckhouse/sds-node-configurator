@@ -75,6 +75,21 @@ func (llvCl *LLVClient) LocationMismatch(
 	return utils.LLVLocationMismatch(fresh, lvg), nil
 }
 
+// LVOwnership is utils.CheckLVOwnership with the other LVMLogicalVolumes taken from
+// the cache. They are listed only for a Logical Volume without a tag.
+func (llvCl *LLVClient) LVOwnership(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, lv *internal.LVData) (utils.LVOwnership, error) {
+	ownership := utils.CheckLVOwnership(llv, lv, nil)
+	if !ownership.NeedsTag {
+		return ownership, nil
+	}
+
+	list := &v1alpha1.LVMLogicalVolumeList{}
+	if err := llvCl.cl.List(ctx, list); err != nil {
+		return utils.LVOwnership{}, fmt.Errorf("unable to list the LVMLogicalVolumes: %w", err)
+	}
+	return utils.CheckLVOwnership(llv, lv, list.Items), nil
+}
+
 func (llvCl *LLVClient) UpdatePhaseIfNeeded(
 	ctx context.Context,
 	llv *v1alpha1.LVMLogicalVolume,
