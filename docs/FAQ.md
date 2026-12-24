@@ -290,12 +290,14 @@ Removing a thin pool from the template of an [LVMVolumeGroupSet](./cr.html#lvmvo
 
 Before removing a thin pool, remove it from the classes of storage that use it: the LocalStorageClass of `sds-local-volume` and the ReplicatedStoragePool of `sds-replicated-volume`.
 
+The scheduler extender does not offer a node for a new `sds-local-volume` volume if the thin pool that the class uses there is not in `spec.thinPools`. If no other node fits, the Pod stays `Pending`, and its events name the LVMVolumeGroup and the thin pool. Pods with volumes that are already in such a thin pool are still scheduled to its node.
+
 ## What does the D8SdsNodeConfiguratorThinPoolOutsideSpecHasVolumes alert mean?
 
 A thin pool that is on the node but not in `spec.thinPools` of its [LVMVolumeGroup](./cr.html#lvmvolumegroup) holds volumes or snapshots of the module. This happens in two cases:
 
 - the thin pool was removed from `spec.thinPools` while it still held volumes;
-- the thin pool was created on the node by hand, or came with a Volume Group the module took over, and was never added to `spec.thinPools`. Volumes can be created in it all the same: a LocalStorageClass may name any thin pool from `status.thinPools`.
+- the thin pool was created on the node by hand, or came with a Volume Group the module took over, and was never added to `spec.thinPools`. Volumes may have got there through a LocalStorageClass that names the thin pool. The scheduler extender no longer places new `sds-local-volume` volumes in it, but it does not take part in creating volumes of a class with `Immediate` binding or LVMLogicalVolumes created directly.
 
 The module does not manage such a pool and does not extend it. If the pool runs out of data or metadata space, writes to its volumes fail.
 

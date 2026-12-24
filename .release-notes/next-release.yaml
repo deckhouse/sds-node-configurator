@@ -9,6 +9,8 @@ highlights: []
 improvements:
   - "The agent no longer listens on port 4228 of the nodes: its health probes are served on `127.0.0.1:4202`, next to the metrics port."
 fixes:
+  - "A Pod whose PersistentVolumeClaim can be bound to an existing free PersistentVolume of `sds-local-volume` is no longer kept off the node of that volume for lack of space in its pool: such a volume takes no new space."
+  - "The scheduler extender no longer picks a node for a new `sds-local-volume` volume whose thin pool there is not in `spec.thinPools` of the LVMVolumeGroup. `sds-local-volume` refuses such volumes, and the Pod could stay `Pending` although another node fitted."
   - "Fixed thin pools being silently ignored when removed from `spec.thinPools` shortly after the LVMVolumeGroup was created. Empty pools are deleted; pools that hold thin volumes are kept and reported in the status."
   - "The controller no longer deletes a BlockDevice of a node without an agent on the answer of its cache alone: it first reads the BlockDevice, the agent Pods and the LVMVolumeGroups from the API server."
   - "A clone that names another thin pool than its source is rejected: LVM creates it in the pool of the source, while the free space was checked in the pool of the clone. Without the webhook the agent gives such an LVMLogicalVolume the `Failed` phase before creating anything. A volume that is already in another thin pool than its spec says can no longer be cloned."
@@ -21,6 +23,7 @@ fixes:
 # security: []
 # breaking: []
 upgrade_notes:
+  - "New `sds-local-volume` volumes are not scheduled to thin pools outside `spec.thinPools`, whatever the version of `sds-local-volume`. To keep creating volumes in such a thin pool, add it to `spec.thinPools` of its LVMVolumeGroup. Existing volumes are not affected."
   - "A thin pool that an earlier version left without its tag, and that was removed from `spec.thinPools` before the update, stays on the node: the agent cannot tell it from a thin pool created by hand, so it neither tags nor removes it. Look for thin pools that are in `status.thinPools` but not in `spec.thinPools`; the FAQ section on removing a thin pool describes what to do with them."
 # known_issues: []
 # docs: []

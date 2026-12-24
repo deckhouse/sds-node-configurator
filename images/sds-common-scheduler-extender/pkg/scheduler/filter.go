@@ -160,7 +160,7 @@ func (s *scheduler) filter(w http.ResponseWriter, r *http.Request) {
 	// that whenever managedPVCs contains at least one local PVC, the response must
 	// be a subset of nodes that have an LVG matching every local PVC's StorageClass.
 	// filterNodes / filterNodeForLocalPVCs enforces this even if pvcRequests is
-	// somehow empty for a PVC (LVG-match check via findMatchedSCLVG always runs;
+	// somehow empty for a PVC (LVG-match check via findSCLVGForPVC always runs;
 	// the space check trivially passes when RequestedSize == 0).
 
 	// Check if there are replicated PVCs that require node information
@@ -173,6 +173,12 @@ func (s *scheduler) filter(w http.ResponseWriter, r *http.Request) {
 			writeFailAllNodesResponse(w, servingLog, nodeNames, fmt.Sprintf("unable to get nodes: %s", err))
 			return
 		}
+	}
+
+	if err := findExistingVolumes(ctx, s.client, inputData.Pod, nodeNames, filterPVCsByProvisioner(managedPVCs, scUsedByPVCs, consts.SdsLocalVolumeProvisioner), pvcRequests); err != nil {
+		servingLog.Error("unable to look for existing volumes of the PVCs", logger.Err(err))
+		writeFailAllNodesResponse(w, servingLog, nodeNames, fmt.Sprintf("unable to look for existing volumes: %s", err))
+		return
 	}
 
 	servingLog.Debug("starts to filter the nodes from the request")
@@ -405,19 +411,21 @@ func filterNodeForLocalPVCs(
 	claims := make([]poolClaim, 0, len(localPVCs))
 	for _, pvc := range localPVCs {
 		// Find the matching LVG between node and SC
-		commonLVG := findMatchedSCLVG(nodeLVGs, pvcLVGs[pvc.Name])
-		if commonLVG == nil {
-			return false, fmt.Sprintf("unable to match Storage Class's LVMVolumeGroup with the node's one, Storage Class: %s, node: %s", *pvc.Spec.StorageClassName, nodeName), nil
-		}
 		pvcReq := pvcRequests[pvc.Name]
-		// A bound PVC that does not grow takes no new space: its volume already
+		commonLVG, reason := findSCLVGForPVC(nodeName, nodeLVGs, pvcLVGs[pvc.Name], pvc, pvcReq)
+		if commonLVG == nil {
+			return false, reason, nil
+		}
+		// A bound PVC that does not grow takes no new space, and neither does one
+		// that is about to be bound to an existing volume here: the volume already
 		// exists in this pool and is part of the allocated space the check
 		// counts. Claiming it anyway rejects a node whose pool is full on paper
 		// for a Pod that only mounts what is already there.
-		if pvcReq.RequestedSize == 0 {
+		size := pvcReq.sizeOn(nodeName)
+		if size == 0 {
 			continue
 		}
-		claims = append(claims, poolClaim{pvc: pvc.Name, key: storagePoolKeyFromSCLVG(*commonLVG, pvcReq.DeviceType), size: pvcReq.RequestedSize})
+		claims = append(claims, poolClaim{pvc: pvc.Name, key: storagePoolKeyFromSCLVG(*commonLVG, pvcReq.DeviceType), size: size})
 	}
 
 	return true, "", claims
@@ -535,8 +543,12 @@ func createReservations(
 				continue
 			}
 
-			commonLVG := findMatchedSCLVG(nodeLVGs, lvgsFromSC)
+			commonLVG, _ := findSCLVGForPVC(nodeName, nodeLVGs, lvgsFromSC, pvc, pvcReq)
 			if commonLVG == nil {
+				continue
+			}
+
+			if pvcReq.ExistingOn[nodeName] {
 				continue
 			}
 
@@ -545,8 +557,11 @@ func createReservations(
 			log.Trace(fmt.Sprintf("PVC %s/%s will reserve space in %s (node %s)", pvc.Namespace, pvc.Name, key.String(), nodeName))
 		}
 
+		pvcKey := pvc.Namespace + "/" + pvc.Name
+		if len(poolKeys) == 0 && len(pvcReq.ExistingOn) > 0 {
+			schedulerCache.RemoveReservation(pvcKey)
+		}
 		if len(poolKeys) > 0 {
-			pvcKey := pvc.Namespace + "/" + pvc.Name
 			schedulerCache.AddReservation(pvcKey, defaultReservationTTL, pvcReq.RequestedSize, poolKeys)
 			log.Debug(fmt.Sprintf("reservation created for PVC %s: size=%d, pools=%d", pvcKey, pvcReq.RequestedSize, len(poolKeys)))
 		}

@@ -290,12 +290,14 @@ d8 k get lvg %lvg-name% -o jsonpath='{.metadata.generation}{" "}{.status.conditi
 
 Перед удалением thin pool уберите его из классов хранения, которые его используют: LocalStorageClass модуля `sds-local-volume` и ReplicatedStoragePool модуля `sds-replicated-volume`.
 
+Расширение планировщика не предлагает узел для нового тома `sds-local-volume`, если thin pool, который класс использует на этом узле, отсутствует в `spec.thinPools`. Если другого подходящего узла нет, под остаётся в `Pending`, а в его событиях указаны LVMVolumeGroup и thin pool. Поды с томами, которые уже находятся в таком thin pool, по-прежнему запускаются на его узле.
+
 ## Что означает алерт D8SdsNodeConfiguratorThinPoolOutsideSpecHasVolumes?
 
 В thin pool, который есть на узле, но не указан в `spec.thinPools` своего [LVMVolumeGroup](./cr.html#lvmvolumegroup), лежат тома или снапшоты модуля. Так бывает в двух случаях:
 
 - thin pool убрали из `spec.thinPools`, когда в нём ещё были тома;
-- thin pool создали на узле вручную или он был в группе томов, взятой модулем под управление, и в `spec.thinPools` его не добавили. Тома в нём всё равно могут создаваться: в LocalStorageClass можно указать любой thin pool из `status.thinPools`.
+- thin pool создали на узле вручную или он был в группе томов, взятой модулем под управление, и в `spec.thinPools` его не добавили. Тома могли попасть туда через LocalStorageClass, в котором указан этот thin pool. Расширение планировщика больше не размещает в нём новые тома `sds-local-volume`, но не участвует в создании томов класса с режимом привязки `Immediate` и ресурсов LVMLogicalVolume, созданных напрямую.
 
 Модуль не управляет таким пулом и не расширяет его. Если в пуле закончится место под данные или метаданные, запись в его тома завершится ошибкой.
 

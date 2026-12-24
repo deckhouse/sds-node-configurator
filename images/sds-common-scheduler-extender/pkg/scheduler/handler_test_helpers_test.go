@@ -69,6 +69,7 @@ func readyLVG(name string, vgSize, vgFree int64) *snc.LVMVolumeGroup {
 func readyLVGWithThinPool(name string, tpAllocated, tpAvailable int64) *snc.LVMVolumeGroup {
 	return &snc.LVMVolumeGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec:       snc.LVMVolumeGroupSpec{ThinPools: []snc.LVMVolumeGroupThinPoolSpec{{Name: "tp0"}}},
 		Status: snc.LVMVolumeGroupStatus{
 			Phase:  snc.PhaseReady,
 			VGSize: *resource.NewQuantity(hundredGiB, resource.BinarySI),
@@ -328,6 +329,7 @@ func readyLVGOnNodesWithThinPool(name string, nodeNames []string, tpAllocated, t
 	}
 	return &snc.LVMVolumeGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec:       snc.LVMVolumeGroupSpec{ThinPools: []snc.LVMVolumeGroupThinPoolSpec{{Name: "tp0"}}},
 		Status: snc.LVMVolumeGroupStatus{
 			Phase:  snc.PhaseReady,
 			VGSize: *resource.NewQuantity(hundredGiB, resource.BinarySI),
@@ -347,6 +349,7 @@ func readyLVGOnNodesWithThinPool(name string, nodeNames []string, tpAllocated, t
 func readyLVGOnNodeWithThinPool(name, nodeName string, tpAllocated, tpAvailable int64) *snc.LVMVolumeGroup {
 	return &snc.LVMVolumeGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec:       snc.LVMVolumeGroupSpec{ThinPools: []snc.LVMVolumeGroupThinPoolSpec{{Name: "tp0"}}},
 		Status: snc.LVMVolumeGroupStatus{
 			Phase:  snc.PhaseReady,
 			VGSize: *resource.NewQuantity(hundredGiB, resource.BinarySI),
@@ -376,7 +379,7 @@ func testLocalSC(name, lvgName string) *storagev1.StorageClass {
 	}
 }
 
-func testLocalThinSC(name, lvgName, thinPoolName string) *storagev1.StorageClass {
+func testLocalThinSC(name, lvgName, thinPoolName string) *storagev1.StorageClass { //nolint:unparam
 	return &storagev1.StorageClass{
 		ObjectMeta:  metav1.ObjectMeta{Name: name},
 		Provisioner: consts.SdsLocalVolumeProvisioner,

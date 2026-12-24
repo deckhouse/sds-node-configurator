@@ -56,6 +56,17 @@ const (
 type PVCRequest struct {
 	DeviceType    string
 	RequestedSize int64
+	// ExistingOn has the nodes on which kube-scheduler binds the PVC to an existing
+	// PersistentVolume instead of having a new one created, see findExistingVolumes.
+	ExistingOn map[string]bool
+}
+
+// sizeOn returns the space the PVC needs on the node.
+func (r PVCRequest) sizeOn(nodeName string) int64 {
+	if r.ExistingOn[nodeName] {
+		return 0
+	}
+	return r.RequestedSize
 }
 
 // SCLVMVolumeGroup represents an LVG reference from a StorageClass parameter.
@@ -948,22 +959,45 @@ func findMatchedThinPool(thinPools []snc.LVMVolumeGroupThinPoolStatus, name stri
 	return nil
 }
 
-// findMatchedSCLVG finds a common LVG between node LVGs and SC LVGs.
-// Only considers LVGs that pass the isLVGSchedulable check.
-func findMatchedSCLVG(nodeLVGs []snc.LVMVolumeGroup, scLVGs SCLVMVolumeGroups) *SCLVMVolumeGroup {
-	nodeLVGNames := make(map[string]struct{}, len(nodeLVGs))
-	for _, lvg := range nodeLVGs {
-		if ok, _ := isLVGSchedulable(&lvg); ok {
-			nodeLVGNames[lvg.Name] = struct{}{}
+// findSCLVGForPVC finds the LVG of the node that the PVC takes from the list of its
+// StorageClass. Only LVGs that pass the isLVGSchedulable check are considered.
+//
+// sds-local-volume does not create a volume in a thin pool outside spec.thinPools of
+// its LVG, so such an LVG is passed over for a volume that is yet to be created. A bound
+// PVC has its volume already, and so does one that kube-scheduler is about to bind to a
+// PersistentVolume on the node.
+//
+// Without a match, the reason says why.
+func findSCLVGForPVC(nodeName string, nodeLVGs []snc.LVMVolumeGroup, scLVGs SCLVMVolumeGroups, pvc *corev1.PersistentVolumeClaim, pvcReq PVCRequest) (*SCLVMVolumeGroup, string) {
+	schedulable := make(map[string]*snc.LVMVolumeGroup, len(nodeLVGs))
+	for i := range nodeLVGs {
+		if ok, _ := isLVGSchedulable(&nodeLVGs[i]); ok {
+			schedulable[nodeLVGs[i].Name] = &nodeLVGs[i]
 		}
 	}
 
-	for _, lvg := range scLVGs {
-		if _, match := nodeLVGNames[lvg.Name]; match {
-			return &lvg
+	newThinVolume := pvc.Spec.VolumeName == "" && !pvcReq.ExistingOn[nodeName] && pvcReq.DeviceType == consts.Thin
+	var outsideSpec []string
+	for _, scLVG := range scLVGs {
+		lvg, match := schedulable[scLVG.Name]
+		if !match {
+			continue
 		}
+		if newThinVolume && !thinPoolInSpec(lvg, scLVG.Thin.PoolName) {
+			outsideSpec = append(outsideSpec, scLVG.Name+"/"+scLVG.Thin.PoolName)
+			continue
+		}
+		return &scLVG, ""
 	}
-	return nil
+
+	if len(outsideSpec) > 0 {
+		return nil, fmt.Sprintf("no new volumes are created in thin pools outside spec.thinPools of their LVMVolumeGroup: %s, Storage Class: %s, node: %s", strings.Join(outsideSpec, ", "), *pvc.Spec.StorageClassName, nodeName)
+	}
+	return nil, fmt.Sprintf("unable to match Storage Class's LVMVolumeGroup with the node's one, Storage Class: %s, node: %s", *pvc.Spec.StorageClassName, nodeName)
+}
+
+func thinPoolInSpec(lvg *snc.LVMVolumeGroup, poolName string) bool {
+	return slices.ContainsFunc(lvg.Spec.ThinPools, func(tp snc.LVMVolumeGroupThinPoolSpec) bool { return tp.Name == poolName })
 }
 
 // lvgHasNode checks if the LVG belongs to the specified node.

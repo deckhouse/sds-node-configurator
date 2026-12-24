@@ -149,6 +149,12 @@ func (s *scheduler) prioritize(w http.ResponseWriter, r *http.Request) {
 	// must score whatever the scheduler actually passed us).
 	servingLog.Debug("successfully extracted the PVC requested sizes")
 
+	if err := findExistingVolumes(ctx, s.client, inputData.Pod, nodeNames, filterPVCsByProvisioner(managedPVCs, scUsedByPVCs, consts.SdsLocalVolumeProvisioner), pvcRequests); err != nil {
+		servingLog.Error("unable to look for existing volumes of the PVCs", logger.Err(err))
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
 	servingLog.Debug("starts to score the nodes for Pod")
 
 	replicatedPVCs := filterPVCsByProvisioner(managedPVCs, scUsedByPVCs, consts.SdsReplicatedVolumeProvisioner)
@@ -288,14 +294,14 @@ func scoreNodes(
 					log.Error(fmt.Sprintf("unable to get LVGs for node %s", nodeName), logger.Err(err))
 				} else {
 					for _, pvc := range localPVCs {
-						commonLVG := findMatchedSCLVG(nodeLVGs, pvcLVGs[pvc.Name])
+						pvcReq := pvcRequests[pvc.Name]
+						commonLVG, reason := findSCLVGForPVC(nodeName, nodeLVGs, pvcLVGs[pvc.Name], pvc, pvcReq)
 						if commonLVG == nil {
-							log.Debug(fmt.Sprintf("unable to match local LVG for SC %s on node %s, scoring 0", *pvc.Spec.StorageClassName, nodeName))
+							log.Debug("scoring 0: " + reason)
 							pvcCount++
 							continue
 						}
-						pvcReq := pvcRequests[pvc.Name]
-						claims = append(claims, poolClaim{pvc: pvc.Name, key: storagePoolKeyFromSCLVG(*commonLVG, pvcReq.DeviceType), size: pvcReq.RequestedSize})
+						claims = append(claims, poolClaim{pvc: pvc.Name, key: storagePoolKeyFromSCLVG(*commonLVG, pvcReq.DeviceType), size: pvcReq.sizeOn(nodeName)})
 					}
 				}
 			}
@@ -481,8 +487,12 @@ func narrowReservationsToFinalNodes(
 				continue
 			}
 
-			commonLVG := findMatchedSCLVG(nodeLVGs, lvgsFromSC)
+			commonLVG, _ := findSCLVGForPVC(nodeName, nodeLVGs, lvgsFromSC, pvc, pvcReq)
 			if commonLVG == nil {
+				continue
+			}
+
+			if pvcReq.ExistingOn[nodeName] {
 				continue
 			}
 
@@ -490,7 +500,7 @@ func narrowReservationsToFinalNodes(
 			keepPools = append(keepPools, key)
 		}
 
-		if len(keepPools) > 0 {
+		if len(keepPools) > 0 || len(pvcReq.ExistingOn) > 0 {
 			pvcKey := pvc.Namespace + "/" + pvc.Name
 			ok := schedulerCache.NarrowReservation(pvcKey, keepPools, defaultReservationTTL)
 			if ok {
