@@ -100,6 +100,14 @@ d8 k get lvmlogicalvolume <name> -o jsonpath='{.status.conditions[?(@.type=="Rea
 
 The finalizer belongs to the module that put it there and is removed by that module once it has released the volume (for `sds-local-volume`, when the PersistentVolume is deleted). Look for the cause on that side rather than removing the finalizer by hand: doing so lets the agent delete a Logical Volume that may still hold data in use.
 
+The agent also keeps the resource when the LVMVolumeGroup it names is no longer the one the volume was created in: the old LVMVolumeGroup was deleted, and its name now belongs to one on another node or for another Volume Group. A Logical Volume with the same name there may hold the data of another volume, so the agent does not touch it. The LVMLogicalVolume gets the `Failed` phase, and the reason names both places:
+
+```shell
+d8 k get lvmlogicalvolume <name> -o jsonpath='{.status.reason}'
+```
+
+If the original Volume Group is lost for good, or its Logical Volume has been removed on the node by hand, remove the agent's finalizer as described in [A node was deleted from the cluster](#a-node-was-deleted-from-the-cluster-what-happens-to-its-resources-and-how-do-i-clean-them-up).
+
 ## What do I check before taking a node out of the cluster?
 
 The module does not move data between nodes. The Volume Groups and Logical Volumes of a node stay on its disks after the node leaves the cluster, and the data in them is lost when the server is reinstalled, when its disks are wiped or reused, and when the virtual machine of the node is deleted with its disks. Draining and rebooting a node keep the data.

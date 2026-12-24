@@ -182,6 +182,20 @@ func (r *Reconciler) ReconcileLVMLogicalVolumeExtension(
 	shouldRetry := false
 	for _, llv := range llvs {
 		log.Info(fmt.Sprintf("starts to reconcile the LVMLogicalVolume %s", llv.Name))
+		mismatch, err := r.llvCl.LocationMismatch(ctx, &llv, lvg)
+		if err != nil {
+			log.Error(fmt.Sprintf("the LVMLogicalVolume %s cannot be extended", llv.Name), logger.Err(err))
+			shouldRetry = true
+			continue
+		}
+		if mismatch != "" {
+			log.Warn(fmt.Sprintf("the LVMLogicalVolume %s is not extended: %s", llv.Name, mismatch))
+			if err := r.llvCl.UpdatePhaseIfNeeded(ctx, &llv, v1alpha1.PhaseFailed, mismatch); err != nil {
+				log.Error(fmt.Sprintf("unable to update the LVMLogicalVolume %s", llv.Name), logger.Err(err))
+				shouldRetry = true
+			}
+			continue
+		}
 		llvRequestedSize, err := utils.GetLLVRequestedSize(&llv, lvg)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to get requested size of the LVMLogicalVolume %s", llv.Name), logger.Err(err))

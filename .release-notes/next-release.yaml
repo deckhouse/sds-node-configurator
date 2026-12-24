@@ -9,6 +9,7 @@ highlights: []
 improvements:
   - "The agent no longer listens on port 4228 of the nodes: its health probes are served on `127.0.0.1:4202`, next to the metrics port."
 fixes:
+  - "The agent no longer deletes or extends a Logical Volume of another volume when the name of a deleted LVMVolumeGroup was given to a new one on another node: an LVMLogicalVolume created elsewhere gets the `Failed` phase with both locations in the reason."
   - "Before every scan the agent asks `dmsetup` for the state of multipath maps. That request reached every device-mapper device and made the kernel commit the metadata of every thin pool on the node; on a pool whose disk no longer answers, `dmsetup` hung in uninterruptible sleep and the scan waited for it. The request no longer triggers the commit."
   - "Restoring an `LVMLogicalVolume` from an `LVMLogicalVolumeSnapshot` created without `spec.actualSnapshotNameOnTheNode` failed: the agent named the snapshot volume after the resource, but called `lvcreate` with an empty source volume name. The volume is now restored from the snapshot volume that is on the node."
   - "A disk freed by the deletion of an LVMVolumeGroup no longer stays unavailable with the `LVM2_member` filesystem when udev misses the removal of the Physical Volume: the agent asks udev to read the disk again."

@@ -151,6 +151,36 @@ func LVGBelongsToNode(lvg *v1alpha1.LVMVolumeGroup, nodeName string) bool {
 	return belongs
 }
 
+// LLVLocationMismatch says why the Logical Volume of llv is not the one the
+// LVMVolumeGroup lvg leads to, or returns "".
+//
+// An LVMLogicalVolume names its LVMVolumeGroup, and a name can be given to a new
+// LVMVolumeGroup once the old one is deleted: an LVMVolumeGroupSet does it on its
+// own. The status keeps where the volume was created, and what stands under the
+// same Volume Group and Logical Volume names elsewhere is somebody else's.
+//
+// The node never changes for a volume. A Volume Group can be renamed on its node
+// and described by a new LVMVolumeGroup of the old name, which moves the volumes
+// along, so another Volume Group name only stops a deletion: that one cannot be
+// undone. A volume whose status carries no location gives nothing to compare.
+func LLVLocationMismatch(llv *v1alpha1.LVMLogicalVolume, lvg *v1alpha1.LVMVolumeGroup) string {
+	if llv.Status == nil {
+		return ""
+	}
+
+	node, vg := llv.Status.NodeName, llv.Status.ActualVGNameOnTheNode
+	otherNode := node != "" && node != lvg.Spec.Local.NodeName
+	otherVG := vg != "" && vg != lvg.Spec.ActualVGNameOnTheNode
+	if !otherNode && (!otherVG || llv.DeletionTimestamp == nil) {
+		return ""
+	}
+
+	return fmt.Sprintf(
+		"the volume was created on the node %s in the Volume Group %s, but the LVMVolumeGroup %s now describes the Volume Group %s on the node %s; Logical Volumes there are not touched",
+		node, vg, lvg.Name, lvg.Spec.ActualVGNameOnTheNode, lvg.Spec.Local.NodeName,
+	)
+}
+
 func GetFreeLVGSpaceForLLV(lvg *v1alpha1.LVMVolumeGroup, llv *v1alpha1.LVMLogicalVolume) resource.Quantity {
 	switch llv.Spec.Type {
 	case internal.Thick:

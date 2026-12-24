@@ -180,6 +180,14 @@ func (r *Reconciler) ShouldReconcileUpdate(objectOld *v1alpha1.LVMLogicalVolume,
 		fmt.Println("==============END DIFF==================")
 	}
 
+	// The agent of the node that took over the name of the LVMVolumeGroup fails
+	// the volume (see utils.LLVLocationMismatch). This one then has to start
+	// waiting for the LVMVolumeGroup to come back.
+	if objectNew.Status != nil && objectNew.Status.NodeName == r.cfg.NodeName && objectNew.Status.Phase == v1alpha1.PhaseFailed &&
+		(objectOld.Status == nil || objectOld.Status.Phase != v1alpha1.PhaseFailed) {
+		return true
+	}
+
 	if reflect.DeepEqual(objectOld.Spec, objectNew.Spec) && objectNew.DeletionTimestamp == nil {
 		log.Info(fmt.Sprintf("no target changes were made for the LVMLogicalVolume %s. No need to reconcile the request", objectNew.Name))
 		return false
@@ -233,9 +241,36 @@ func (r *Reconciler) Reconcile(
 
 	if !utils.LVGBelongsToNode(lvg, r.cfg.NodeName) {
 		reconcileLog.Info(fmt.Sprintf("the LVMVolumeGroup %s of the LVMLogicalVolume %s does not belongs to the current node: %s. Reconciliation stopped", lvg.Name, llv.Name, r.cfg.NodeName))
+		// The volume is on this node all the same, so its LVMVolumeGroup may come
+		// back here, and no event of the LVMLogicalVolume would tell.
+		if llv.Status != nil && llv.Status.NodeName == r.cfg.NodeName {
+			return controller.Result{RequeueAfter: r.cfg.VolumeGroupScanInterval}, nil
+		}
 		return controller.Result{}, nil
 	}
 	reconcileLog.Info(fmt.Sprintf("the LVMVolumeGroup %s of the LVMLogicalVolume %s belongs to the current node: %s. Reconciliation continues", lvg.Name, llv.Name, r.cfg.NodeName))
+
+	mismatch, err := r.llvCl.LocationMismatch(ctx, llv, lvg)
+	if k8serr.IsNotFound(err) {
+		reconcileLog.Info(fmt.Sprintf("the LVMLogicalVolume %s no longer exists. Reconciliation stopped", llv.Name))
+		return controller.Result{}, nil
+	}
+	if err != nil {
+		reconcileLog.Error(fmt.Sprintf("the LVMLogicalVolume %s cannot be reconciled", llv.Name), logger.Err(err))
+		return controller.Result{}, err
+	}
+	if mismatch != "" {
+		reconcileLog.Warn(fmt.Sprintf("the LVMLogicalVolume %s is not reconciled: %s", llv.Name, mismatch))
+		if err := r.llvCl.UpdatePhaseIfNeeded(ctx, llv, v1alpha1.PhaseFailed, mismatch); err != nil {
+			reconcileLog.Error(fmt.Sprintf("unable to update the LVMLogicalVolume %s", llv.Name), logger.Err(err))
+			return controller.Result{}, err
+		}
+		// A volume of another node is waited for by the agent there.
+		if llv.Status.NodeName != "" && llv.Status.NodeName != r.cfg.NodeName {
+			return controller.Result{}, nil
+		}
+		return controller.Result{RequeueAfter: r.cfg.VolumeGroupScanInterval}, nil
+	}
 
 	// this case prevents the unexpected behavior when the controller runs up with existing LVMLogicalVolumes
 	if vgs, _ := r.sdsCache.GetVGs(); len(vgs) == 0 {

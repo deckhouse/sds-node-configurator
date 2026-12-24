@@ -28,6 +28,7 @@ import (
 	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
 // LLVClient writes the status of LVMLogicalVolumes. A write that moves Ready
@@ -53,6 +54,25 @@ func NewLLVClient(
 		log:       log,
 		recorder:  recorder,
 	}
+}
+
+// LocationMismatch is utils.LLVLocationMismatch for an llv taken from the cache.
+// A recorded location is not replaced by another node's, so a cached one can be
+// trusted; its absence can not, and is confirmed on the API server.
+func (llvCl *LLVClient) LocationMismatch(
+	ctx context.Context,
+	llv *v1alpha1.LVMLogicalVolume,
+	lvg *v1alpha1.LVMVolumeGroup,
+) (string, error) {
+	if llv.Status != nil && llv.Status.NodeName != "" {
+		return utils.LLVLocationMismatch(llv, lvg), nil
+	}
+
+	fresh := &v1alpha1.LVMLogicalVolume{}
+	if err := llvCl.apiReader.Get(ctx, client.ObjectKeyFromObject(llv), fresh); err != nil {
+		return "", fmt.Errorf("unable to read the recorded location of the LVMLogicalVolume %s: %w", llv.Name, err)
+	}
+	return utils.LLVLocationMismatch(fresh, lvg), nil
 }
 
 func (llvCl *LLVClient) UpdatePhaseIfNeeded(
@@ -120,7 +140,7 @@ func (llvCl *LLVClient) UpdatePhaseToCreatedIfNeeded(
 		fresh.Status.Reason = ""
 		fresh.Status.ActualSize = actualSize
 		fresh.Status.Contiguous = contiguous
-		setLocation(fresh.Status, lvg)
+		setLocation(fresh, lvg)
 		fresh.Status.ObservedGeneration = fresh.Generation
 		conditions.Set(&fresh.Status.Conditions,
 			internal.ReadyConditionForPhase(fresh.Generation, v1alpha1.PhaseCreated, "", "LVMLogicalVolume"))
@@ -157,7 +177,7 @@ func (llvCl *LLVClient) UpdateLocationIfNeeded(
 		if fresh.Status == nil {
 			fresh.Status = new(v1alpha1.LVMLogicalVolumeStatus)
 		}
-		setLocation(fresh.Status, lvg)
+		setLocation(fresh, lvg)
 	})
 	if err != nil {
 		return err
@@ -170,9 +190,17 @@ func (llvCl *LLVClient) UpdateLocationIfNeeded(
 	return nil
 }
 
-func setLocation(status *v1alpha1.LVMLogicalVolumeStatus, lvg *v1alpha1.LVMVolumeGroup) {
-	status.NodeName = lvg.Spec.Local.NodeName
-	status.ActualVGNameOnTheNode = lvg.Spec.ActualVGNameOnTheNode
+// setLocation records where the volume is. The location of a volume that is
+// being deleted, or that was created on another node, is kept: it is what tells
+// the volume from one of the same name in the LVMVolumeGroup that took over the
+// name of its own (see utils.LLVLocationMismatch). llv is the object just read
+// from the API server, so a deletion the caller has not seen counts as well.
+func setLocation(llv *v1alpha1.LVMLogicalVolume, lvg *v1alpha1.LVMVolumeGroup) {
+	if utils.LLVLocationMismatch(llv, lvg) != "" {
+		return
+	}
+	llv.Status.NodeName = lvg.Spec.Local.NodeName
+	llv.Status.ActualVGNameOnTheNode = lvg.Spec.ActualVGNameOnTheNode
 }
 
 // SetDeletingIfNeeded reports, as Ready=False with the reason Deleting, a volume

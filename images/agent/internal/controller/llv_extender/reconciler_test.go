@@ -537,3 +537,46 @@ func setupExtenderReconciler() *Reconciler {
 	)
 	return r.(*Reconciler)
 }
+
+// The name of a deleted LVMVolumeGroup can go to one on another node, where an LV
+// of the same name belongs to somebody else: it must not grow to the size of a
+// volume that was created elsewhere. The strict mock has no call expected.
+func TestLLVExtenderLeavesAVolumeOfAnotherNodeAlone(t *testing.T) {
+	ctx := context.Background()
+	cl := test_utils.NewFakeClient(&v1alpha1.LVMLogicalVolume{}, &v1alpha1.LVMVolumeGroup{})
+	r := NewReconciler(
+		cl, cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(),
+		mock_utils.NewMockCommands(gomock.NewController(t)), nil,
+		ReconcilerConfig{NodeName: testNodeName, ThinPools: &thinpoolalloc.Locks{}},
+	).(*Reconciler)
+
+	llv := &v1alpha1.LVMLogicalVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "llv"},
+		Spec: v1alpha1.LVMLogicalVolumeSpec{
+			LVMVolumeGroupName: "lvg", ActualLVNameOnTheNode: "lv", Type: internal.Thick, Size: "50%",
+		},
+	}
+	require.NoError(t, cl.Create(ctx, llv))
+	llv.Status = &v1alpha1.LVMLogicalVolumeStatus{Phase: v1alpha1.PhaseCreated, NodeName: "lost_node", ActualVGNameOnTheNode: "vg"}
+	require.NoError(t, cl.Status().Update(ctx, llv))
+
+	lvg := &v1alpha1.LVMVolumeGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "lvg"},
+		Spec: v1alpha1.LVMVolumeGroupSpec{
+			ActualVGNameOnTheNode: "vg",
+			Local:                 v1alpha1.LVMVolumeGroupLocalSpec{NodeName: testNodeName},
+		},
+		Status: v1alpha1.LVMVolumeGroupStatus{
+			VGSize: resource.MustParse("20Gi"), VGFree: resource.MustParse("19Gi"), ExtentSize: resource.MustParse("4Mi"),
+		},
+	}
+	r.sdsCache.StoreLVs([]internal.LVData{{LVName: "lv", VGName: "vg", LVSize: resource.MustParse("1Gi")}}, bytes.Buffer{})
+
+	assert.False(t, r.ReconcileLVMLogicalVolumeExtension(ctx, lvg))
+
+	got := &v1alpha1.LVMLogicalVolume{}
+	require.NoError(t, cl.Get(ctx, client.ObjectKey{Name: "llv"}, got))
+	assert.Equal(t, "lost_node", got.Status.NodeName)
+	assert.Equal(t, v1alpha1.PhaseFailed, got.Status.Phase)
+	assert.Contains(t, got.Status.Reason, "lost_node")
+}

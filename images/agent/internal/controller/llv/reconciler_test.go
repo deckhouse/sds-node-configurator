@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
@@ -33,6 +34,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/cache"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/controller"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/mock_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
@@ -1488,6 +1490,137 @@ func TestReconcileLLVDeleteFunc_PlaceholderDroppedByScansSkipsLvremove(t *testin
 	assert.NoError(t, err)
 	assert.False(t, shouldRequeue)
 	assert.True(t, env.llvIsGone(ctx, t))
+}
+
+// The name of a deleted LVMVolumeGroup was given to another one: on another node,
+// or for another Volume Group. A Logical Volume of the same name found there
+// belongs to somebody else. The strict mock has no call expected.
+func TestReconcile_VolumeOfAReplacedLVMVolumeGroupLeavesTheNodeAlone(t *testing.T) {
+	for _, tc := range []struct {
+		name, createdOn, createdIn string
+		wantRetry                  bool
+	}{
+		{name: "another node", createdOn: "node-lost", createdIn: deleteVGActual},
+		{name: "another Volume Group of the node", createdOn: "node-1", createdIn: "old-vg", wantRetry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			env := newDeletedVolumeEnv(ctx, t)
+			env.reconcilable(ctx, t, tc.createdOn, tc.createdIn)
+
+			result, err := env.r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMLogicalVolume]{Object: env.llv})
+			assert.NoError(t, err)
+			assert.Equal(t, tc.wantRetry, result.RequeueAfter > 0, "only the agent of the volume's node waits for its LVMVolumeGroup")
+			assert.False(t, env.llvIsGone(ctx, t), "nothing confirms that the volume is gone from where it was created")
+
+			got := &v1alpha1.LVMLogicalVolume{}
+			assert.NoError(t, env.cl.Get(ctx, client.ObjectKey{Name: deleteLLVName}, got))
+			assert.Contains(t, got.Finalizers, internal.SdsNodeConfiguratorFinalizer)
+			assert.Equal(t, v1alpha1.PhaseFailed, got.Status.Phase)
+			assert.Contains(t, got.Status.Reason, "the volume was created on the node "+tc.createdOn+" in the Volume Group "+tc.createdIn)
+			assert.Equal(t, tc.createdOn, got.Status.NodeName, "the location is what later passes compare with")
+			assert.Equal(t, tc.createdIn, got.Status.ActualVGNameOnTheNode)
+		})
+	}
+}
+
+func TestReconcile_VolumeOfItsOwnLVMVolumeGroupIsDeleted(t *testing.T) {
+	ctx := context.Background()
+	env := newDeletedVolumeEnv(ctx, t)
+	env.reconcilable(ctx, t, "node-1", deleteVGActual)
+	env.expectRemoveLV(nil)
+
+	_, err := env.r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMLogicalVolume]{Object: env.llv})
+	assert.NoError(t, err)
+	assert.True(t, env.llvIsGone(ctx, t))
+}
+
+// The cache can lag behind the write of the location: without it the volume looks
+// like one of this node. The API server knows better.
+func TestReconcile_ReadsALocationTheCacheDoesNotHave(t *testing.T) {
+	for name, deleting := range map[string]bool{"deleting": true, "live": false} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			env := newDeletedVolumeEnv(ctx, t)
+			env.reconcilable(ctx, t, "node-lost", deleteVGActual)
+
+			cached := env.llv.DeepCopy()
+			cached.Status = nil
+			if !deleting {
+				cached.DeletionTimestamp = nil
+			}
+			_, err := env.r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMLogicalVolume]{Object: cached})
+			assert.NoError(t, err)
+
+			got := &v1alpha1.LVMLogicalVolume{}
+			assert.NoError(t, env.cl.Get(ctx, client.ObjectKey{Name: deleteLLVName}, got))
+			assert.Equal(t, v1alpha1.PhaseFailed, got.Status.Phase)
+			assert.Equal(t, "node-lost", got.Status.NodeName)
+		})
+	}
+}
+
+func TestShouldReconcileUpdate_VolumeOfThisNodeFailedByAnotherAgent(t *testing.T) {
+	r := setupReconciler()
+	r.cfg.NodeName = "node-1"
+	llv := func(node, phase string) *v1alpha1.LVMLogicalVolume {
+		return &v1alpha1.LVMLogicalVolume{Status: &v1alpha1.LVMLogicalVolumeStatus{NodeName: node, Phase: phase}}
+	}
+
+	assert.True(t, r.ShouldReconcileUpdate(llv("node-1", v1alpha1.PhaseCreated), llv("node-1", v1alpha1.PhaseFailed)))
+	assert.False(t, r.ShouldReconcileUpdate(llv("node-1", v1alpha1.PhaseFailed), llv("node-1", v1alpha1.PhaseFailed)), "once is enough")
+	assert.False(t, r.ShouldReconcileUpdate(llv("node-2", v1alpha1.PhaseCreated), llv("node-2", v1alpha1.PhaseFailed)))
+	assert.False(t, r.ShouldReconcileUpdate(llv("node-1", v1alpha1.PhaseFailed), llv("node-1", v1alpha1.PhaseCreated)))
+}
+
+// The deletion can come between the check and the write of the status. The write
+// must not replace the location the next pass compares with.
+func TestUpdatePhaseToCreated_KeepsTheLocationOfADeletedVolume(t *testing.T) {
+	ctx := context.Background()
+	env := newDeletedVolumeEnv(ctx, t)
+	env.reconcilable(ctx, t, "node-1", "old-vg")
+
+	stale := env.llv.DeepCopy()
+	stale.DeletionTimestamp = nil
+	assert.NoError(t, env.r.llvCl.UpdatePhaseToCreatedIfNeeded(ctx, stale, env.lvg, resource.MustParse("1Gi")))
+
+	got := &v1alpha1.LVMLogicalVolume{}
+	assert.NoError(t, env.cl.Get(ctx, client.ObjectKey{Name: deleteLLVName}, got))
+	assert.Equal(t, "old-vg", got.Status.ActualVGNameOnTheNode)
+}
+
+// The LVMVolumeGroup may come back to the node the volume is on, and the agent
+// gets no event for it.
+func TestReconcile_WaitsForTheLVMVolumeGroupOfAVolumeOfThisNode(t *testing.T) {
+	for createdOn, wantRetry := range map[string]bool{"node-1": true, "node-2": false} {
+		t.Run(createdOn, func(t *testing.T) {
+			ctx := context.Background()
+			env := newDeletedVolumeEnv(ctx, t)
+			env.reconcilable(ctx, t, createdOn, deleteVGActual)
+			env.lvg.Status.Nodes = []v1alpha1.LVMVolumeGroupNode{{Name: "node-3"}}
+			assert.NoError(t, env.cl.Update(ctx, env.lvg))
+
+			result, err := env.r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMLogicalVolume]{Object: env.llv})
+			assert.NoError(t, err)
+			assert.Equal(t, wantRetry, result.RequeueAfter > 0)
+		})
+	}
+}
+
+// reconcilable completes the fixture to what Reconcile needs to reach the
+// deletion, and records where the volume was created.
+func (e *deletedVolumeEnv) reconcilable(ctx context.Context, t *testing.T, createdOn, createdIn string) {
+	t.Helper()
+
+	e.lvg.Status.Nodes = []v1alpha1.LVMVolumeGroupNode{{Name: "node-1"}}
+	e.lvg.Status.ExtentSize = resource.MustParse("4Mi")
+	assert.NoError(t, e.cl.Create(ctx, e.lvg))
+	e.r.cfg.NodeName = "node-1"
+	e.r.cfg.VolumeGroupScanInterval = time.Second
+	e.r.sdsCache.StoreVGs([]internal.VGData{{VGName: deleteVGActual}}, bytes.Buffer{})
+
+	e.llv.Status = &v1alpha1.LVMLogicalVolumeStatus{Phase: v1alpha1.PhaseCreated, NodeName: createdOn, ActualVGNameOnTheNode: createdIn}
+	assert.NoError(t, e.cl.Status().Update(ctx, e.llv))
 }
 
 func setupReconciler() *Reconciler {
