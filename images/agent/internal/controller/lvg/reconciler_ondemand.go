@@ -50,6 +50,6 @@ func (r *Reconciler) createOnDemandThinPool(ctx context.Context, lvg *v1alpha1.L
 	r.log.Info(fmt.Sprintf("creating the thin pool %s of the LVMVolumeGroup %s for an OnDemand file device: chunk %d bytes, metadata %d bytes, for a sizeLimit of %d bytes",
 		poolName, lvg.Name, chunkBytes, metadataBytes, limitBytes))
 	return utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) (string, error) {
-		return r.commands.CreateOnDemandThinPool(ctx, lvg.Spec.ActualVGNameOnTheNode, poolName, chunkBytes, metadataBytes)
+		return r.commands.CreateOnDemandThinPool(ctx, lvg.Spec.ActualVGNameOnTheNode, poolName, chunkBytes, metadataBytes, declaredThinPoolTag(lvg.Name))
 	})
 }

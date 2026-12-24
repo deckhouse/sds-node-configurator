@@ -9,6 +9,7 @@ highlights: []
 improvements:
   - "The agent no longer listens on port 4228 of the nodes: its health probes are served on `127.0.0.1:4202`, next to the metrics port."
 fixes:
+  - "Fixed thin pools being silently ignored when removed from `spec.thinPools` shortly after the LVMVolumeGroup was created. Empty pools are deleted; pools that hold thin volumes are kept and reported in the status."
   - "The controller no longer deletes a BlockDevice of a node without an agent on the answer of its cache alone: it first reads the BlockDevice, the agent Pods and the LVMVolumeGroups from the API server."
   - "A clone that names another thin pool than its source is rejected: LVM creates it in the pool of the source, while the free space was checked in the pool of the clone. Without the webhook the agent gives such an LVMLogicalVolume the `Failed` phase before creating anything. A volume that is already in another thin pool than its spec says can no longer be cloned."
   - "The agent no longer deletes or extends a Logical Volume of another volume when the name of a deleted LVMVolumeGroup was given to a new one on another node: an LVMLogicalVolume created elsewhere gets the `Failed` phase with both locations in the reason."
@@ -17,7 +18,8 @@ fixes:
   - "A disk freed by the deletion of an LVMVolumeGroup no longer stays unavailable with the `LVM2_member` filesystem when udev misses the removal of the Physical Volume: the agent asks udev to read the disk again."
 # security: []
 # breaking: []
-# upgrade_notes: []
+upgrade_notes:
+  - "A thin pool that an earlier version left without its tag, and that was removed from `spec.thinPools` before the update, stays on the node: the agent cannot tell it from a thin pool created by hand, so it neither tags nor removes it. Look for thin pools that are in `status.thinPools` but not in `spec.thinPools`; the FAQ section on removing a thin pool describes what to do with them."
 # known_issues: []
 # docs: []
 # dependencies:

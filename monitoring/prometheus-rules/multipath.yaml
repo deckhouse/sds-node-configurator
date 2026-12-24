@@ -48,9 +48,9 @@
         plk_grouped_by__d8_sds_node_configurator_multipath_health: "D8SdsNodeConfiguratorMultipathHealth,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
         summary: An lvm {{ $labels.command }} scan is stuck on node {{ $labels.node }}
         description: |
-          An `lvm {{ $labels.command }}` started by the sds-node-configurator agent on node `{{ $labels.node }}` did not finish within its deadline. The agent left it running rather than killing it — killed, a scan blocked on a block device becomes a D-state process that only a reboot removes — and runs no new `{{ $labels.command }}` while it lives.
+          An `lvm {{ $labels.command }}` started by the sds-node-configurator agent on node `{{ $labels.node }}` did not finish within its deadline. The agent left it running rather than killing it — killed, a scan blocked on a block device becomes a D-state process that only a reboot removes — and does not repeat it while it lives.
 
-          Until the process exits, the agent's picture of the node's LVM is frozen for that command: BlockDevice and LVMVolumeGroup resources of the node are not refreshed from `{{ $labels.command }}`, and the process holds open every block device it had reached, which blocks a CSI driver from detaching those devices.
+          If it was a scan of the whole node, the agent's picture of the node's LVM is frozen for that command until the process exits: BlockDevice and LVMVolumeGroup resources of the node are not refreshed from `{{ $labels.command }}`. If it was an `lvs` of one Volume Group, only the thin pools of that group are not reconciled, and `VGConfigurationApplied` of its LVMVolumeGroup is `False` with the reason `ThinPoolReconcileFailed`. In both cases the process holds open every block device it had reached, which blocks a CSI driver from detaching those devices.
 
           The scan is almost always blocked on a multipath map with no usable path; `D8SdsNodeConfiguratorUnreadableMultipathMaps` on the same node names them. A map that lost its paths after the agent's filter was built is still opened once, and this is that once.
 

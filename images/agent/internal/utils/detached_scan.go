@@ -46,6 +46,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 )
@@ -55,8 +56,9 @@ import (
 var ErrScanStillRunning = errors.New("the previous scan is still running")
 
 var outstandingScans struct {
-	mu      sync.Mutex
-	started map[string]time.Time
+	mu        sync.Mutex
+	started   map[string]time.Time
+	abandoned map[string]struct{}
 }
 
 type scanOutcome struct {
@@ -78,6 +80,7 @@ func runScanDetached(ctx context.Context, key string, cmd *exec.Cmd) (stdout, st
 	if err := claimScan(key); err != nil {
 		return stdout, stderr, err
 	}
+	run := scanStartedAt(key)
 
 	out := &scanOutcome{}
 	cmd.Stdout = &out.stdout
@@ -98,22 +101,46 @@ func runScanDetached(ctx context.Context, key string, cmd *exec.Cmd) (stdout, st
 	case res := <-done:
 		return res.stdout, res.stderr, res.err
 	case <-ctx.Done():
+		abandonScan(key, run)
 		return stdout, stderr, ctx.Err()
 	}
 }
 
-// OutstandingScans reports which scans, abandoned at their deadline, are still
-// running, with the time each one started.
-func OutstandingScans() map[string]time.Time {
+// ScanOutstanding reports whether a scan of the command, of the whole node or of
+// one Volume Group, was abandoned at its deadline and is still running.
+func ScanOutstanding(command string) bool {
 	outstandingScans.mu.Lock()
 	defer outstandingScans.mu.Unlock()
 
-	out := make(map[string]time.Time, len(outstandingScans.started))
-	for key, since := range outstandingScans.started {
-		out[key] = since
+	for key := range outstandingScans.abandoned {
+		if key == command || strings.HasPrefix(key, command+" ") {
+			return true
+		}
 	}
 
-	return out
+	return false
+}
+
+func scanStartedAt(key string) time.Time {
+	outstandingScans.mu.Lock()
+	defer outstandingScans.mu.Unlock()
+
+	return outstandingScans.started[key]
+}
+
+// abandonScan marks the run of key that started at run. That one may have exited
+// by now, and the key may belong to the next one.
+func abandonScan(key string, run time.Time) {
+	outstandingScans.mu.Lock()
+	defer outstandingScans.mu.Unlock()
+
+	if since, running := outstandingScans.started[key]; !running || !since.Equal(run) {
+		return
+	}
+	if outstandingScans.abandoned == nil {
+		outstandingScans.abandoned = make(map[string]struct{})
+	}
+	outstandingScans.abandoned[key] = struct{}{}
 }
 
 func claimScan(key string) error {
@@ -137,4 +164,5 @@ func releaseScan(key string) {
 	defer outstandingScans.mu.Unlock()
 
 	delete(outstandingScans.started, key)
+	delete(outstandingScans.abandoned, key)
 }

@@ -169,6 +169,10 @@ type Reconciler struct {
 
 	recorder  conditions.EventRecorder
 	thinPools *thinpoolalloc.Locks
+
+	// untaggedPoolsLogged keeps the line about a pool the agent does not own to
+	// one per process.
+	untaggedPoolsLogged sync.Map
 }
 
 type ReconcilerConfig struct {
@@ -907,9 +911,20 @@ func (r *Reconciler) reconcileLVGUpdateFunc(
 	noteUnapplied(extendMsg, extendReason)
 	log.Debug(fmt.Sprintf("successfully ended the file-device extend operation for VG of the LVMVolumeGroup %s", lvg.Name))
 
+	// Read from the node: a pool missing from the cache, or cached before it was
+	// tagged, would be passed over here with Applied reported and no next reconcile.
+	lvs, err := r.thinPoolLVs(ctx, vg.VGName)
+	if err != nil {
+		log.Error(fmt.Sprintf("unable to list the Logical Volumes of the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
+		err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonThinPoolReconcileFailed, fmt.Sprintf("unable to reconcile thin-pools, err: %s", err.Error()))
+		if err != nil {
+			log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
+		}
+		return r.requeueInterval(), err
+	}
+
 	if lvg.Spec.ThinPools != nil {
 		log.Debug(fmt.Sprintf("starts to reconcile thin-pools of the LVMVolumeGroup %s", lvg.Name))
-		lvs, _ := r.sdsCache.GetLVs()
 		err = r.reconcileThinPoolsIfNeeded(ctx, lvg, vg, lvs)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to reconcile thin-pools of the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
@@ -923,7 +938,6 @@ func (r *Reconciler) reconcileLVGUpdateFunc(
 	}
 
 	// Outside the block above: dropping the last pool leaves spec.thinPools empty.
-	lvs, _ := r.sdsCache.GetLVs()
 	keptThinPools, err := r.removeThinPoolsDroppedFromSpec(ctx, lvg, vg.VGName, lvs)
 	if err != nil {
 		err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonThinPoolReconcileFailed, fmt.Sprintf("unable to reconcile thin-pools, err: %s", err.Error()))
@@ -1180,10 +1194,10 @@ func (r *Reconciler) createThinPools(ctx context.Context, lvg *v1alpha1.LVMVolum
 		var cmd string
 		if alignedTpSize.Value() >= vgSize.Value() {
 			log.Debug(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s will be created with full VG space size", tp.Name, lvg.Name))
-			cmd, err = r.commands.CreateThinPoolFullVGSpace(tp.Name, lvg.Spec.ActualVGNameOnTheNode)
+			cmd, err = r.commands.CreateThinPoolFullVGSpace(tp.Name, lvg.Spec.ActualVGNameOnTheNode, declaredThinPoolTag(lvg.Name))
 		} else {
 			log.Debug(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s will be created with size %s", tp.Name, lvg.Name, alignedTpSize.String()))
-			cmd, err = r.commands.CreateThinPool(tp.Name, lvg.Spec.ActualVGNameOnTheNode, alignedTpSize.Value())
+			cmd, err = r.commands.CreateThinPool(tp.Name, lvg.Spec.ActualVGNameOnTheNode, alignedTpSize.Value(), declaredThinPoolTag(lvg.Name))
 		}
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to create thin-pool %s of the LVMVolumeGroup %s, cmd: %s", tp.Name, lvg.Name, cmd), logger.Err(err))
@@ -1921,10 +1935,10 @@ func (r *Reconciler) reconcileThinPoolsIfNeeded(
 				cmd, err = r.createOnDemandThinPool(ctx, lvg, specTp.Name)
 			case alignedTpSize.Value() >= lvg.Status.VGSize.Value():
 				log.Debug(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s will be created with size 100FREE", specTp.Name, lvg.Name))
-				cmd, err = r.commands.CreateThinPoolFullVGSpace(specTp.Name, vg.VGName)
+				cmd, err = r.commands.CreateThinPoolFullVGSpace(specTp.Name, vg.VGName, declaredThinPoolTag(lvg.Name))
 			default:
 				log.Debug(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s will be created with size %s", specTp.Name, lvg.Name, alignedTpSize.String()))
-				cmd, err = r.commands.CreateThinPool(specTp.Name, vg.VGName, alignedTpSize.Value())
+				cmd, err = r.commands.CreateThinPool(specTp.Name, vg.VGName, alignedTpSize.Value(), declaredThinPoolTag(lvg.Name))
 			}
 			r.metrics.UtilsCommandsDuration(ReconcilerName, "lvcreate").Observe(r.metrics.GetEstimatedTimeInSeconds(start))
 			r.metrics.UtilsCommandsExecutionCount(ReconcilerName, "lvcreate").Inc()
@@ -1936,10 +1950,6 @@ func (r *Reconciler) reconcileThinPoolsIfNeeded(
 			}
 
 			log.Info(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s has been successfully created", specTp.Name, lvg.Name))
-
-			if err := r.tagDeclaredThinPool(ctx, lvg, vg.VGName, specTp.Name); err != nil {
-				fmt.Fprintf(&errs, "%s. ", err.Error())
-			}
 		} else {
 			if !hasLVTag(actualTp.LvTags, declaredThinPoolTag(lvg.Name)) {
 				if err := r.tagDeclaredThinPool(ctx, lvg, vg.VGName, specTp.Name); err != nil {
@@ -2022,10 +2032,16 @@ func (r *Reconciler) removeThinPoolsDroppedFromSpec(ctx context.Context, lvg *v1
 
 	var kept []string
 	for _, pool := range lvs {
-		if pool.VGName != vgName || !isThinPool(pool) || !hasLVTag(pool.LvTags, declaredThinPoolTag(lvg.Name)) {
+		if pool.VGName != vgName || !isThinPool(pool) {
 			continue
 		}
 		if _, ok := declared[pool.LVName]; ok {
+			continue
+		}
+		if !hasLVTag(pool.LvTags, declaredThinPoolTag(lvg.Name)) {
+			if _, logged := r.untaggedPoolsLogged.LoadOrStore(vgName+"/"+pool.LVName, struct{}{}); !logged {
+				r.log.Info(fmt.Sprintf("thin-pool %s of VG %s is neither in spec.thinPools of the LVMVolumeGroup %s nor tagged as declared by it earlier; the agent leaves it alone", pool.LVName, vgName, lvg.Name))
+			}
 			continue
 		}
 
@@ -2053,6 +2069,27 @@ func (r *Reconciler) removeThinPoolsDroppedFromSpec(ctx context.Context, lvg *v1
 	}
 
 	return strings.Join(kept, "; "), nil
+}
+
+func (r *Reconciler) thinPoolLVs(ctx context.Context, vgName string) ([]internal.LVData, error) {
+	if r.cfg.CmdDeadlineDuration > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.cfg.CmdDeadlineDuration)
+		defer cancel()
+	}
+	start := time.Now()
+	lvs, cmd, _, err := r.commands.ScanVGLVs(ctx, vgName)
+	r.metrics.UtilsCommandsDuration(ReconcilerName, "lvs").Observe(r.metrics.GetEstimatedTimeInSeconds(start))
+	r.metrics.UtilsCommandsExecutionCount(ReconcilerName, "lvs").Inc()
+	if errors.Is(err, context.DeadlineExceeded) {
+		r.metrics.LVMScanAbandoned("lvs")
+	}
+	r.metrics.SetLVMScanOutstanding("lvs", utils.ScanOutstanding("lvs"))
+	if err != nil {
+		r.metrics.UtilsCommandsErrorsCount(ReconcilerName, "lvs").Inc()
+		return nil, fmt.Errorf("unable to list the Logical Volumes of VG %s, cmd: %s: %w", vgName, cmd, err)
+	}
+	return lvs, nil
 }
 
 func (r *Reconciler) lvsOfVG(vgName string) []internal.LVData {

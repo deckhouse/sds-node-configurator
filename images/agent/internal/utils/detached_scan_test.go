@@ -83,3 +83,36 @@ func TestRunScanDetached_DifferentKindsDoNotBlockEachOther(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "ok\n", stdout.String())
 }
+
+// A scan of one Volume Group counts for its command, and only once its deadline
+// has left it behind: one that is merely running is not a stuck one.
+func TestScanOutstandingCountsOnlyAbandonedScans(t *testing.T) {
+	key := t.Name() + " vg"
+	assert.NoError(t, claimScan(key))
+	assert.False(t, ScanOutstanding(t.Name()))
+	releaseScan(key)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, _, err := runScanDetached(ctx, key, exec.Command("/usr/bin/env", "sleep", "0.5"))
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.True(t, ScanOutstanding(t.Name()))
+	assert.False(t, ScanOutstanding(t.Name()+"x"))
+	assert.Eventually(t, func() bool { return !ScanOutstanding(t.Name()) }, 5*time.Second, 20*time.Millisecond)
+}
+
+func TestAbandonScanLeavesTheNextRunAlone(t *testing.T) {
+	key := t.Name()
+	assert.NoError(t, claimScan(key))
+	old := scanStartedAt(key)
+	releaseScan(key)
+
+	time.Sleep(time.Millisecond)
+	assert.NoError(t, claimScan(key))
+	defer releaseScan(key)
+	abandonScan(key, old)
+	assert.False(t, ScanOutstanding(key))
+
+	abandonScan(key, scanStartedAt(key))
+	assert.True(t, ScanOutstanding(key))
+}

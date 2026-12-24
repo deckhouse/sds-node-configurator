@@ -46,13 +46,15 @@ type Commands interface {
 	GetAllLVs(ctx context.Context) (data []internal.LVData, command string, stdErr bytes.Buffer, err error)
 	GetLV(vgName, lvName string) (lvData internal.LVData, command string, stdErr bytes.Buffer, err error)
 	GetVGLVs(vgName string) (data []internal.LVData, command string, stdErr bytes.Buffer, err error)
+	// ScanVGLVs is GetVGLVs that ctx abandons, as it does the scans of the whole node.
+	ScanVGLVs(ctx context.Context, vgName string) (data []internal.LVData, command string, stdErr bytes.Buffer, err error)
 	GetAllPVs(ctx context.Context) (data []internal.PVData, command string, stdErr bytes.Buffer, err error)
 	GetPV(pvName string) (pvData internal.PVData, command string, stdErr bytes.Buffer, err error)
 	CreatePV(ctx context.Context, path string) (string, error)
 	CreateVGLocal(vgName, lvmVolumeGroupName string, pvNames []string) (string, error)
 	CreateVGShared(vgName, lvmVolumeGroupName string, pvNames []string) (string, error)
-	CreateThinPool(thinPoolName, vgName string, size int64) (string, error)
-	CreateThinPoolFullVGSpace(thinPoolName, vgName string) (string, error)
+	CreateThinPool(thinPoolName, vgName string, size int64, tag string) (string, error)
+	CreateThinPoolFullVGSpace(thinPoolName, vgName, tag string) (string, error)
 	CreateThinLogicalVolumeFromSource(name string, sourceVgName string, sourceName string) (string, error)
 	CreateThinLogicalVolumeSnapshot(name string, sourceVgName string, sourceName string, tags []string) (string, error)
 	CreateThinLogicalVolume(vgName, tpName, lvName string, size int64) (string, error)
@@ -97,7 +99,7 @@ type Commands interface {
 	GetFilesystemSpace(ctx context.Context, directory string) (string, internal.FilesystemSpace, error)
 	GetFilesystemInfo(ctx context.Context, directory string) (internal.FilesystemInfo, error)
 	GetThinPoolUsage(ctx context.Context, vgName, poolName string) (internal.ThinPoolUsage, error)
-	CreateOnDemandThinPool(ctx context.Context, vgName, poolName string, chunkBytes, metadataBytes int64) (string, error)
+	CreateOnDemandThinPool(ctx context.Context, vgName, poolName string, chunkBytes, metadataBytes int64, tag string) (string, error)
 	ExtendThinPoolMetadata(ctx context.Context, vgName, poolName string, addBytes int64) (string, error)
 	ExtendThinPoolToFreeSpace(ctx context.Context, vgName, poolName string) (string, error)
 	SetThinPoolQueueWhenFull(ctx context.Context, vgName, poolName string) (string, error)
@@ -226,10 +228,31 @@ func (commands) GetLV(vgName, lvName string) (lvData internal.LVData, command st
 	return lvData, cmd.String(), filteredStdErr, nil
 }
 
+func vgLVsArgs(vgName string) []string {
+	return []string{"lvs", "-o", "+vg_uuid,tags", "--units", "B", "--nosuffix", "--all", "--reportformat", "json", vgName}
+}
+
+func (commands) ScanVGLVs(ctx context.Context, vgName string) (data []internal.LVData, command string, stdErr bytes.Buffer, err error) {
+	cmd := lvmCommand(vgLVsArgs(vgName))
+
+	var outs bytes.Buffer
+	outs, stdErr, err = runScanDetached(ctx, "lvs "+vgName, cmd)
+	filteredStdErr := filterStdErr(cmd.String(), stdErr, benignAlwaysStdErr)
+	if err != nil {
+		return nil, cmd.String(), filteredStdErr, fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, filteredStdErr.String())
+	}
+
+	lvs, err := unmarshalLVs(outs.Bytes())
+	if err != nil {
+		return nil, cmd.String(), filteredStdErr, fmt.Errorf("unable to ScanVGLVs %s, err: %w", vgName, err)
+	}
+
+	return lvs, cmd.String(), filteredStdErr, nil
+}
+
 func (commands) GetVGLVs(vgName string) (data []internal.LVData, command string, stdErr bytes.Buffer, err error) {
 	var outs bytes.Buffer
-	args := []string{"lvs", "-o", "+vg_uuid,tags", "--units", "B", "--nosuffix", "--all", "--reportformat", "json", vgName}
-	cmd := lvmCommand(args)
+	cmd := lvmCommand(vgLVsArgs(vgName))
 	cmd.Stdout = &outs
 	cmd.Stderr = &stdErr
 
@@ -507,8 +530,15 @@ func (commands) CreateVGShared(vgName, lvmVolumeGroupName string, pvNames []stri
 	return cmd.String(), nil
 }
 
-func (commands) CreateThinPool(thinPoolName, vgName string, size int64) (string, error) {
-	args := []string{"lvcreate", "-ay", "-L", fmt.Sprintf("%dk", size/1024), "-T", fmt.Sprintf("%s/%s", vgName, thinPoolName)}
+// createThinPoolArgs has the tag set by lvcreate itself: a pool tagged by a
+// separate command is left without an owner when the agent stops in between.
+func createThinPoolArgs(vgName, poolName, tag string, options ...string) []string {
+	args := append([]string{"lvcreate", "-ay", "--addtag", tag}, options...)
+	return append(args, "-T", vgName+"/"+poolName)
+}
+
+func (commands) CreateThinPool(thinPoolName, vgName string, size int64, tag string) (string, error) {
+	args := createThinPoolArgs(vgName, thinPoolName, tag, "-L", fmt.Sprintf("%dk", size/1024))
 	cmd := lvmCommand(args)
 
 	var stderr bytes.Buffer
@@ -520,8 +550,8 @@ func (commands) CreateThinPool(thinPoolName, vgName string, size int64) (string,
 	return cmd.String(), nil
 }
 
-func (commands) CreateThinPoolFullVGSpace(thinPoolName, vgName string) (string, error) {
-	args := []string{"lvcreate", "-ay", "-l", "100%FREE", "-T", fmt.Sprintf("%s/%s", vgName, thinPoolName)}
+func (commands) CreateThinPoolFullVGSpace(thinPoolName, vgName, tag string) (string, error) {
+	args := createThinPoolArgs(vgName, thinPoolName, tag, "-l", "100%FREE")
 	cmd := lvmCommand(args)
 
 	var stderr bytes.Buffer
@@ -797,12 +827,11 @@ func parseThinPoolUsage(out []byte) (internal.ThinPoolUsage, error) {
 // it starts on (LVM would size both for the latter, and metadata cannot be
 // shrunk to fit a larger chunk later), and --errorwhenfull n so that a write
 // that overtakes the growth queues instead of failing.
-func (commands) CreateOnDemandThinPool(ctx context.Context, vgName, poolName string, chunkBytes, metadataBytes int64) (string, error) {
-	args := []string{"lvcreate", "-ay", "-l", "100%FREE", "-T",
+func (commands) CreateOnDemandThinPool(ctx context.Context, vgName, poolName string, chunkBytes, metadataBytes int64, tag string) (string, error) {
+	args := createThinPoolArgs(vgName, poolName, tag, "-l", "100%FREE",
 		"--chunksize", fmt.Sprintf("%dk", chunkBytes/1024),
 		"--poolmetadatasize", fmt.Sprintf("%dk", metadataBytes/1024),
-		"--errorwhenfull", "n",
-		vgName + "/" + poolName}
+		"--errorwhenfull", "n")
 	return runLVM(ctx, args)
 }
 

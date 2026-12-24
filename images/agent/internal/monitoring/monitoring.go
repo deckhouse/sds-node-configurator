@@ -323,7 +323,7 @@ var (
 	lvmScansOutstanding = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespace,
 		Name:      "lvm_scans_outstanding",
-		Help:      "1 while a pvs/vgs/lvs scan abandoned at its deadline is still running on the node, 0 otherwise; while it is 1 the agent runs no new scan of that kind.",
+		Help:      "1 while a pvs/vgs/lvs scan abandoned at its deadline is still running on the node, 0 otherwise; while it is 1 the agent does not repeat the stuck scan, be it of the whole node or of one Volume Group.",
 	}, []string{"node", "command"})
 
 	lvmVolumeGroupImportRefusedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{

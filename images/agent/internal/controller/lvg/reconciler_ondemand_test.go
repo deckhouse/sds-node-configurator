@@ -120,7 +120,7 @@ func TestOnDemandThinPool(t *testing.T) {
 	t.Run("created for sizeLimit, not for the file", func(t *testing.T) {
 		mc := mock_utils.NewMockCommands(gomock.NewController(t))
 		r := onDemandReconciler(t, mc)
-		mc.EXPECT().CreateOnDemandThinPool(gomock.Any(), "vg-a-on-node", "tp", chunk, meta).Return("lvcreate", nil)
+		mc.EXPECT().CreateOnDemandThinPool(gomock.Any(), "vg-a-on-node", "tp", chunk, meta, declaredThinPoolTag("vg-a")).Return("lvcreate", nil)
 		failed, err := r.createThinPools(context.Background(), onDemandLVG("1Ti"), resource.MustParse("4Gi"), resource.MustParse("4Mi"))
 		require.NoError(t, err)
 		assert.Empty(t, failed)

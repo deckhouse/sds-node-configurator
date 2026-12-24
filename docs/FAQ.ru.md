@@ -211,6 +211,14 @@ d8 k get lvg %lvg-name% -o jsonpath='{.status.conditions[?(@.type=="VGConfigurat
 
 Удаляется только thin pool, который был указан в `spec.thinPools`: агент помечает каждый такой thin pool тегом `storage.deckhouse.io/lvmVolumeGroupName=<имя LVMVolumeGroup>`. Thin pool, которого в spec никогда не было, например в группе томов, взятой модулем под управление, агент не трогает.
 
+Агент предыдущей версии мог оставить созданный им thin pool без тега. После обновления агент пометит такой thin pool, если он всё ещё указан в `spec.thinPools`. Если его убрали из `spec.thinPools` раньше, агент не может отличить его от созданного вручную: thin pool остаётся на узле, не помечается и не удаляется, а в журнале агента о нём появляется одна запись после каждого запуска. Такой thin pool есть в `status.thinPools`, но его нет в `spec.thinPools`.
+
+Если вы уверены, что thin pool не нужен, добавьте его в `spec.thinPools` с размером из `status.thinPools[].actualSize`, дождитесь, пока агент применит новую спецификацию, и снова уберите thin pool из `spec.thinPools`. Спецификация применена, когда условие `VGConfigurationApplied` равно `True`, а его `observedGeneration` совпадает с `metadata.generation`:
+
+```shell
+d8 k get lvg %lvg-name% -o jsonpath='{.metadata.generation}{" "}{.status.conditions[?(@.type=="VGConfigurationApplied")].observedGeneration}{" "}{.status.conditions[?(@.type=="VGConfigurationApplied")].status}{"\n"}'
+```
+
 Удаление thin pool из шаблона [LVMVolumeGroupSet](./cr.html#lvmvolumegroupset) удаляет его из всех LVMVolumeGroup набора.
 
 Перед удалением thin pool уберите его из классов хранения, которые его используют: LocalStorageClass модуля `sds-local-volume` и ReplicatedStoragePool модуля `sds-replicated-volume`.

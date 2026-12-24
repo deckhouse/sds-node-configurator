@@ -351,10 +351,8 @@ func (s *scanner) fillTheCache(ctx context.Context, log logger.Logger, cache *ca
 	// A scan abandoned at its deadline on an earlier pass may still be running;
 	// this pass will not start another of that kind, and the gauge is how the
 	// operator learns which process on the node to look for.
-	outstanding := utils.OutstandingScans()
 	for _, command := range []string{"pvs", "vgs", "lvs"} {
-		_, running := outstanding[command]
-		metrics.SetLVMScanOutstanding(command, running)
+		metrics.SetLVMScanOutstanding(command, utils.ScanOutstanding(command))
 	}
 
 	// the scan operations order is very important as it guarantees the consistent and reliable data from the node
@@ -554,7 +552,7 @@ func (s *scanner) scanDevicesNetlink() ([]internal.Device, bytes.Buffer, error) 
 
 // countAbandonedScan counts the scan when its error says the deadline passed:
 // that is the one failure after which the process is still there (see
-// utils.OutstandingScans), as opposed to a scan that ran and reported.
+// utils.ScanOutstanding), as opposed to a scan that ran and reported.
 func countAbandonedScan(metrics *monitoring.Metrics, command string, err error) {
 	if errors.Is(err, context.DeadlineExceeded) {
 		metrics.LVMScanAbandoned(command)

@@ -211,6 +211,14 @@ Delete those volumes first, for example the PersistentVolumeClaims behind them. 
 
 Only a thin pool that was listed in `spec.thinPools` is removed: the agent tags every such thin pool with `storage.deckhouse.io/lvmVolumeGroupName=<LVMVolumeGroup name>`. A thin pool that the spec never listed, such as one in a Volume Group the module took over, is not touched.
 
+The agent of an earlier version could leave a thin pool it had created without the tag. After the update, the agent tags such a thin pool if it is still listed in `spec.thinPools`. If it was removed from `spec.thinPools` before that, the agent cannot tell it from a thin pool created by hand: it stays on the node, is neither tagged nor removed, and is mentioned once in the agent's log after each start. Such a thin pool is in `status.thinPools` but not in `spec.thinPools`.
+
+If you are sure that the thin pool is not needed, add it to `spec.thinPools` with the size from `status.thinPools[].actualSize`, wait until the agent has applied the new spec, and remove the thin pool from `spec.thinPools` again. The spec is applied when the `VGConfigurationApplied` condition is `True` and its `observedGeneration` equals `metadata.generation`:
+
+```shell
+d8 k get lvg %lvg-name% -o jsonpath='{.metadata.generation}{" "}{.status.conditions[?(@.type=="VGConfigurationApplied")].observedGeneration}{" "}{.status.conditions[?(@.type=="VGConfigurationApplied")].status}{"\n"}'
+```
+
 Removing a thin pool from the template of an [LVMVolumeGroupSet](./cr.html#lvmvolumegroupset) removes it from every LVMVolumeGroup of the set.
 
 Before removing a thin pool, remove it from the classes of storage that use it: the LocalStorageClass of `sds-local-volume` and the ReplicatedStoragePool of `sds-replicated-volume`.

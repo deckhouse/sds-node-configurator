@@ -123,8 +123,7 @@ func TestReconcileThinPoolsTagsTheDeclaredPools(t *testing.T) {
 	}
 
 	mc.EXPECT().LVChangeAddTag(gomock.Any(), thinPoolTestVG, "existing", tag).Return("lvchange", nil)
-	mc.EXPECT().CreateThinPool("new", thinPoolTestVG, gomock.Any()).Return("lvcreate", nil)
-	mc.EXPECT().LVChangeAddTag(gomock.Any(), thinPoolTestVG, "new", tag).Return("lvchange", nil)
+	mc.EXPECT().CreateThinPool("new", thinPoolTestVG, gomock.Any(), tag).Return("lvcreate", nil)
 
 	require.NoError(t, r.reconcileThinPoolsIfNeeded(ctx, lvg, vg, lvs))
 }

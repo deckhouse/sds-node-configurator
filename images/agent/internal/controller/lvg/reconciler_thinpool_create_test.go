@@ -51,8 +51,8 @@ func TestCreateThinPoolsGoesOnAfterAFailure(t *testing.T) {
 	)
 
 	gomock.InOrder(
-		mc.EXPECT().CreateThinPool("too-big", thinPoolTestVG, gomock.Any()).Return("lvcreate", errors.New("insufficient free space")),
-		mc.EXPECT().CreateThinPool("fits", thinPoolTestVG, gomock.Any()).Return("lvcreate", nil),
+		mc.EXPECT().CreateThinPool("too-big", thinPoolTestVG, gomock.Any(), declaredThinPoolTag(lvg.Name)).Return("lvcreate", errors.New("insufficient free space")),
+		mc.EXPECT().CreateThinPool("fits", thinPoolTestVG, gomock.Any(), declaredThinPoolTag(lvg.Name)).Return("lvcreate", nil),
 	)
 
 	failed, err := r.createThinPools(context.Background(), lvg, resource.MustParse("10Gi"), resource.MustParse("4Mi"))
@@ -72,8 +72,8 @@ func TestCreateThinPoolsReportsNothingWhenAllAreCreated(t *testing.T) {
 		v1alpha1.LVMVolumeGroupThinPoolSpec{Name: "b", Size: "100%"},
 	)
 
-	mc.EXPECT().CreateThinPool("a", thinPoolTestVG, gomock.Any()).Return("lvcreate", nil)
-	mc.EXPECT().CreateThinPoolFullVGSpace("b", thinPoolTestVG).Return("lvcreate", nil)
+	mc.EXPECT().CreateThinPool("a", thinPoolTestVG, gomock.Any(), declaredThinPoolTag(lvg.Name)).Return("lvcreate", nil)
+	mc.EXPECT().CreateThinPoolFullVGSpace("b", thinPoolTestVG, declaredThinPoolTag(lvg.Name)).Return("lvcreate", nil)
 
 	failed, err := r.createThinPools(context.Background(), lvg, resource.MustParse("10Gi"), resource.MustParse("4Mi"))
 	require.NoError(t, err)
