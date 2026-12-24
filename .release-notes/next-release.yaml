@@ -9,6 +9,7 @@ highlights: []
 improvements:
   - "The agent no longer listens on port 4228 of the nodes: its health probes are served on `127.0.0.1:4202`, next to the metrics port."
 fixes:
+  - "Restoring an `LVMLogicalVolume` from an `LVMLogicalVolumeSnapshot` created without `spec.actualSnapshotNameOnTheNode` failed: the agent named the snapshot volume after the resource, but called `lvcreate` with an empty source volume name. The volume is now restored from the snapshot volume that is on the node."
   - "A disk freed by the deletion of an LVMVolumeGroup no longer stays unavailable with the `LVM2_member` filesystem when udev misses the removal of the Physical Volume: the agent asks udev to read the disk again."
 # security: []
 # breaking: []
