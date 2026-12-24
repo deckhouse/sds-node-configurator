@@ -30,6 +30,7 @@ import (
 
 const (
 	LLVSValidatorID = "LLVSValidator"
+	LLVValidatorID  = "LLVValidator"
 	LVGValidatorID  = "LVGValidator"
 	LVGMutatorID    = "LVGMutator"
 
@@ -48,6 +49,10 @@ func Handlers(log logger.Logger, cl client.Reader, fileDevicesDirectory string) 
 	if err != nil {
 		return nil, fmt.Errorf("creating the LVMLogicalVolumeSnapshot validator: %w", err)
 	}
+	llv, err := GetValidatingWebhookHandler(LLVValidate(cl, log.Named("llv-validate")), LLVValidatorID, &cn.LVMLogicalVolume{}, kwhLog)
+	if err != nil {
+		return nil, fmt.Errorf("creating the LVMLogicalVolume validator: %w", err)
+	}
 	lvg, err := GetValidatingWebhookHandler(LVGValidate(cl, log.Named("lvg-validate")), LVGValidatorID, &cn.LVMVolumeGroup{}, kwhLog)
 	if err != nil {
 		return nil, fmt.Errorf("creating the LVMVolumeGroup validator: %w", err)
@@ -64,6 +69,7 @@ func Handlers(log logger.Logger, cl client.Reader, fileDevicesDirectory string) 
 		// 404 and be denied without this route. The VWC is now replaced by a
 		// ValidatingAdmissionPolicy; this route can be dropped in a later release.
 		"/llvs-validate": llvs,
+		"/llv-validate":  llv,
 		"/lvg-validate":  lvg,
 		"/lvg-mutate":    lvgMutate,
 	}, nil

@@ -524,6 +524,29 @@ func (r *Reconciler) thinSourceLVName(ctx context.Context, llv *v1alpha1.LVMLogi
 			return "", false, errors.New("cloned volume should be in the same volume group as the source volume")
 		}
 
+		// lvcreate -s puts the clone into the thin pool of its source, whatever
+		// pool the clone asks for: the space would be checked, and the lock
+		// taken, in a pool the volume does not land in.
+		if sourceLLV.Spec.Thin == nil {
+			return "", false, fmt.Errorf("the source volume %s is not thin and cannot be cloned", sourceLLV.Name)
+		}
+		if sourceLLV.Spec.Thin.PoolName != llv.Spec.Thin.PoolName {
+			return "", false, fmt.Errorf("cloned volume should be in the same thin pool as the source volume: the pool of %s is %s, not %s",
+				sourceLLV.Name, sourceLLV.Spec.Thin.PoolName, llv.Spec.Thin.PoolName)
+		}
+
+		// A clone made before this check may itself be in another pool than its
+		// spec says, so the pool is also taken from the Logical Volume.
+		sourceLV, cmd, _, err := r.commands.GetLV(lvg.Spec.ActualVGNameOnTheNode, sourceLLV.Spec.ActualLVNameOnTheNode)
+		r.log.Debug(fmt.Sprintf("ran cmd: %s", cmd))
+		if err != nil {
+			return "", true, fmt.Errorf("unable to read the thin pool of the source volume %s: %w", sourceLLV.Name, err)
+		}
+		if sourceLV.PoolName != llv.Spec.Thin.PoolName {
+			return "", false, fmt.Errorf("cloned volume should be in the same thin pool as the source volume: the Logical Volume %s of %s is in the pool %q, not %s",
+				sourceLLV.Spec.ActualLVNameOnTheNode, sourceLLV.Name, sourceLV.PoolName, llv.Spec.Thin.PoolName)
+		}
+
 		return sourceLLV.Spec.ActualLVNameOnTheNode, false, nil
 	case "LVMLogicalVolumeSnapshot":
 		return r.snapshotSourceLVName(ctx, llv, lvg)

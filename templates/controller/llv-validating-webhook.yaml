@@ -1,0 +1,33 @@
+{{- /* ValidatingWebhookConfiguration for LVMLogicalVolumes: rejects a clone that names another thin pool than
+       its source. Only clones are sent (matchConditions). The agent makes the same check before lvcreate, so
+       an unavailable webhook lets the request through instead of stopping the creation of volumes. */ -}}
+{{- $llvValidateCA := .Values.sdsNodeConfigurator.internal.customWebhookCert.ca }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: "d8-{{ .Chart.Name }}-llv-validation"
+  annotations:
+    werf.io/deploy-dependency-controller: state=ready,kind=Deployment,name=controller,namespace=d8-{{ .Chart.Name }}
+    werf.io/deploy-dependency-service: state=present,kind=Service,name=webhooks,namespace=d8-{{ .Chart.Name }}
+  {{- include "helm_lib_module_labels" (list .) | nindent 2 }}
+webhooks:
+  - name: "d8-{{ .Chart.Name }}-llv-validation.deckhouse.io"
+    rules:
+      - apiGroups: ["storage.deckhouse.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE"]
+        resources: ["lvmlogicalvolumes"]
+        scope: Cluster
+    matchConditions:
+      - name: clone
+        expression: "has(object.spec.source) && object.spec.source.kind == 'LVMLogicalVolume'"
+    clientConfig:
+      service:
+        namespace: "d8-{{ .Chart.Name }}"
+        name: "webhooks"
+        path: "/llv-validate"
+      caBundle: {{ $llvValidateCA | b64enc | quote }}
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Ignore
+    timeoutSeconds: 5

@@ -1134,6 +1134,13 @@ func (e *clonedVolumeEnv) expectClone() *gomock.Call {
 		Times(1)
 }
 
+func (e *clonedVolumeEnv) expectSourceIn(pool string) *gomock.Call {
+	return e.mockCmds.EXPECT().
+		GetLV(cloneVGActual, cloneSrcLVName).
+		Return(internal.LVData{LVName: cloneSrcLVName, VGName: cloneVGActual, PoolName: pool}, "lvs", bytes.Buffer{}, nil).
+		Times(1)
+}
+
 func (e *clonedVolumeEnv) expectPoolListing() *gomock.Call {
 	return e.mockCmds.EXPECT().
 		GetVGLVs(cloneVGActual).
@@ -1180,6 +1187,7 @@ func TestReconcileLLVCreateFunc_ClonedVolumeExtendedToRequestedSize(t *testing.T
 	env := newClonedVolumeEnv(ctx, t, "52Mi")
 
 	gomock.InOrder(
+		env.expectSourceIn(cloneThinPool),
 		env.expectPoolListing(),
 		env.expectClone(),
 		// right after the clone the LV still reports the origin size
@@ -1214,6 +1222,7 @@ func TestReconcileLLVCreateFunc_ClonedVolumeNotExtendedWhenAlreadyLargeEnough(t 
 	env := newClonedVolumeEnv(ctx, t, "36Mi")
 
 	gomock.InOrder(
+		env.expectSourceIn(cloneThinPool),
 		env.expectPoolListing(),
 		env.expectClone(),
 		env.expectGetLV(originSize),
@@ -1245,6 +1254,7 @@ func TestReconcileLLVCreateFunc_ClonedVolumeExtensionNotConfirmed(t *testing.T) 
 	env := newClonedVolumeEnv(ctx, t, "52Mi")
 
 	gomock.InOrder(
+		env.expectSourceIn(cloneThinPool),
 		env.expectPoolListing(),
 		env.expectClone(),
 		env.expectGetLV(originSize),
@@ -1276,6 +1286,72 @@ func TestReconcileLLVCreateFunc_ClonedVolumeExtensionNotConfirmed(t *testing.T) 
 // ActualSize it publishes, have to be the rounded one. Verifying against the
 // raw request would keep the LLV out of Created forever whenever Spec.Size is
 // not a multiple of the extent.
+// lvcreate -s creates the clone in the pool of its source, so a clone that names
+// another pool must fail before the command: the strict mock has no call expected.
+func TestReconcile_CloneOutsideTheThinPoolOfItsSourceFails(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		source     *v1alpha1.LVMLogicalVolumeThinSpec
+		sourceType string
+		// actualPool is where the source is on the node; it is not read when
+		// the specs already differ.
+		actualPool string
+		wantReason string
+	}{
+		{
+			name: "another pool", sourceType: internal.Thin, source: &v1alpha1.LVMLogicalVolumeThinSpec{PoolName: "other-pool"},
+			wantReason: "the pool of source-llv is other-pool, not test-pool",
+		},
+		{
+			name: "a source placed in another pool than its spec says", sourceType: internal.Thin,
+			source: &v1alpha1.LVMLogicalVolumeThinSpec{PoolName: cloneThinPool}, actualPool: "other-pool",
+			wantReason: `is in the pool "other-pool", not test-pool`,
+		},
+		{name: "a thick source", sourceType: internal.Thick, wantReason: "is not thin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			env := newClonedVolumeEnv(ctx, t, "36Mi")
+			if tc.actualPool != "" {
+				env.expectSourceIn(tc.actualPool)
+			}
+
+			source := &v1alpha1.LVMLogicalVolume{}
+			assert.NoError(t, env.cl.Get(ctx, client.ObjectKey{Name: cloneSrcName}, source))
+			source.Spec.Type = tc.sourceType
+			source.Spec.Thin = tc.source
+			assert.NoError(t, env.cl.Update(ctx, source))
+
+			env.lvg.Status.Nodes = []v1alpha1.LVMVolumeGroupNode{{Name: "node-1"}}
+			assert.NoError(t, env.cl.Create(ctx, env.lvg))
+			env.r.cfg.NodeName = "node-1"
+			env.r.sdsCache.StoreVGs([]internal.VGData{{VGName: cloneVGActual}}, bytes.Buffer{})
+
+			result, err := env.r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMLogicalVolume]{Object: env.llv})
+			assert.NoError(t, err)
+			assert.Zero(t, result, "the pools do not change, so there is nothing to retry")
+
+			got := &v1alpha1.LVMLogicalVolume{}
+			assert.NoError(t, env.cl.Get(ctx, client.ObjectKey{Name: cloneLLVName}, got))
+			assert.Equal(t, v1alpha1.PhaseFailed, got.Status.Phase)
+			assert.Contains(t, got.Status.Reason, tc.wantReason)
+		})
+	}
+}
+
+func TestReconcileLLVCreateFunc_UnreadableCloneSourceIsRetried(t *testing.T) {
+	ctx := context.Background()
+	env := newClonedVolumeEnv(ctx, t, "36Mi")
+	env.mockCmds.EXPECT().
+		GetLV(cloneVGActual, cloneSrcLVName).
+		Return(internal.LVData{}, "lvs", bytes.Buffer{}, errors.New("not found")).
+		Times(1)
+
+	shouldRequeue, err := env.r.reconcileLLVCreateFunc(ctx, env.llv, env.lvg)
+	assert.ErrorContains(t, err, "unable to read the thin pool of the source volume source-llv")
+	assert.True(t, shouldRequeue)
+}
+
 func TestReconcileLLVUpdateFunc_ExtendsToTheAlignedRequestedSize(t *testing.T) {
 	ctx := context.Background()
 
