@@ -125,8 +125,7 @@ func TestReconcile_DeletionWithoutTheLVMVolumeGroup(t *testing.T) {
 			},
 			wantHeld: "appeared or disappeared",
 		},
-		{name: "the status has no node", vg: deleteVGActual, wantHeld: "does not say on which node"},
-		{name: "the status has no Volume Group", node: "node-1", wantHeld: "does not say on which node"},
+		{name: "the status has no Volume Group", node: "node-1", wantHeld: "does not say in which Volume Group"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -149,17 +148,22 @@ func TestReconcile_DeletionWithoutTheLVMVolumeGroup(t *testing.T) {
 	}
 }
 
+// Without a node in the status the controller reports, or every agent would.
 func TestReconcile_DeletionWithoutTheLVMVolumeGroupIsLeftToTheNodeOfTheVolume(t *testing.T) {
-	ctx := context.Background()
-	env := newDeletedVolumeEnv(ctx, t)
-	env.reconcilable(ctx, t, "node-2", deleteVGActual)
-	require.NoError(t, env.cl.Delete(ctx, env.lvg))
+	for name, node := range map[string]string{"another node": "node-2", "no node": ""} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			env := newDeletedVolumeEnv(ctx, t)
+			env.reconcilable(ctx, t, node, deleteVGActual)
+			require.NoError(t, env.cl.Delete(ctx, env.lvg))
 
-	assert.Zero(t, env.reconcile(ctx, t).RequeueAfter)
-	got := &v1alpha1.LVMLogicalVolume{}
-	require.NoError(t, env.cl.Get(ctx, client.ObjectKey{Name: deleteLLVName}, got))
-	assert.Contains(t, got.Finalizers, internal.SdsNodeConfiguratorFinalizer)
-	assert.Empty(t, got.Status.Conditions)
+			assert.Zero(t, env.reconcile(ctx, t).RequeueAfter)
+			got := &v1alpha1.LVMLogicalVolume{}
+			require.NoError(t, env.cl.Get(ctx, client.ObjectKey{Name: deleteLLVName}, got))
+			assert.Contains(t, got.Finalizers, internal.SdsNodeConfiguratorFinalizer)
+			assert.Empty(t, got.Status.Conditions)
+		})
+	}
 }
 
 func TestReconcile_DeletionWithoutTheLVMVolumeGroupWaitsForForeignFinalizers(t *testing.T) {

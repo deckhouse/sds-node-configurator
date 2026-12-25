@@ -104,7 +104,8 @@ func (r *Reconciler) reconcileDeletionWithoutLVG(ctx context.Context, llv *v1alp
 	if llv.Status != nil {
 		nodeName, vgName = llv.Status.NodeName, llv.Status.ActualVGNameOnTheNode
 	}
-	if nodeName != "" && nodeName != r.cfg.NodeName {
+	// A volume of an unknown node is nobody's: the controller reports it.
+	if nodeName != r.cfg.NodeName {
 		return controller.Result{}, nil
 	}
 	if !slices.Contains(llv.Finalizers, internal.SdsNodeConfiguratorFinalizer) {
@@ -159,8 +160,8 @@ func (r *Reconciler) reportReleaseWithoutVG(llv *v1alpha1.LVMLogicalVolume, node
 
 func (r *Reconciler) confirmLVIsGone(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, nodeName, vgName string) (vgFound bool, err error) {
 	lvgName, lvName := llv.Spec.LVMVolumeGroupName, llv.Spec.ActualLVNameOnTheNode
-	if nodeName == "" || vgName == "" {
-		return false, holdDeletion("the LVMVolumeGroup %s does not exist, and the status does not say on which node and in which Volume Group LV %s was, so nothing can confirm that it is gone. Create the LVMVolumeGroup for its Volume Group again to finish the deletion", lvgName, lvName)
+	if vgName == "" {
+		return false, holdDeletion("the LVMVolumeGroup %s does not exist, and the status does not say in which Volume Group LV %s was, so nothing can confirm that it is gone. Create the LVMVolumeGroup for its Volume Group again to finish the deletion", lvgName, lvName)
 	}
 
 	vgFound, data, err := r.readLVFromNode(ctx, vgName, lvName)
@@ -187,51 +188,7 @@ func (r *Reconciler) checkVGIsNotDisconnected(ctx context.Context, nodeName, vgN
 	return nil
 }
 
-// readLVFromNode looks for a Logical Volume with LVM itself, past the cache. A nil
-// data with a nil error means that LVM has answered and has no such volume; whether
-// it has the Volume Group is told apart.
-//
-// The Volume Groups are read on both sides of the Logical Volumes: a disk that
-// comes back or goes away in between would pass for a Volume Group without the
-// volume.
+// readLVFromNode is utils.ReadLVFromNode with the settings of the reconciler.
 func (r *Reconciler) readLVFromNode(ctx context.Context, vgName, lvName string) (vgFound bool, data *internal.LVData, err error) {
-	before, err := r.vgIsOnNode(ctx, vgName)
-	if err != nil {
-		return false, nil, err
-	}
-
-	lvs, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) ([]internal.LVData, error) {
-		lvs, cmd, _, err := r.commands.GetAllLVs(ctx)
-		r.log.Debug(cmd)
-		return lvs, err
-	})
-	if err != nil {
-		return false, nil, fmt.Errorf("unable to list the Logical Volumes: %w", err)
-	}
-	for i := range lvs {
-		if lvs[i].VGName == vgName && lvs[i].LVName == lvName {
-			return true, &lvs[i], nil
-		}
-	}
-
-	after, err := r.vgIsOnNode(ctx, vgName)
-	if err != nil {
-		return false, nil, err
-	}
-	if before != after {
-		return false, nil, fmt.Errorf("VG %s appeared or disappeared during the read", vgName)
-	}
-	return after, nil, nil
-}
-
-func (r *Reconciler) vgIsOnNode(ctx context.Context, vgName string) (bool, error) {
-	vgs, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) ([]internal.VGData, error) {
-		vgs, cmd, _, err := r.commands.GetAllVGs(ctx)
-		r.log.Debug(cmd)
-		return vgs, err
-	})
-	if err != nil {
-		return false, fmt.Errorf("unable to list the Volume Groups: %w", err)
-	}
-	return slices.ContainsFunc(vgs, func(vg internal.VGData) bool { return vg.VGName == vgName }), nil
+	return utils.ReadLVFromNode(ctx, r.log, r.commands, r.cfg.CmdDeadlineDuration, vgName, "", lvName)
 }

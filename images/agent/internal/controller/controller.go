@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -114,6 +115,12 @@ type Reconciler[T client.Object] interface {
 	Reconcile(context.Context, ReconcileRequest[T]) (Result, error)
 }
 
+// DependencyWatcher is a Reconciler whose objects may wait for other resources to
+// appear. The sources it returns put such objects back in the queue.
+type DependencyWatcher interface {
+	DependencySources(cache cache.Cache) []source.Source
+}
+
 type Discoverer interface {
 	Named
 	Discover(context.Context) (Result, error)
@@ -151,6 +158,14 @@ func AddReconciler[T client.Object](
 
 	if err != nil {
 		return err
+	}
+
+	if watcher, ok := reconciler.(DependencyWatcher); ok {
+		for _, src := range watcher.DependencySources(mgr.GetCache()) {
+			if err := c.Watch(src); err != nil {
+				return err
+			}
+		}
 	}
 
 	obj := reflect.New(t.Elem()).Interface().(T)

@@ -194,6 +194,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	err = controller.RunUnplacedVolumesReporter(mgr, baseLog)
+	if err != nil {
+		log.Error("unable to run RunUnplacedVolumesReporter", logger.Err(err))
+		os.Exit(1)
+	}
+
 	webhookOpts, webhooksEnabled, err := webhookserver.OptionsFromEnv()
 	if err != nil {
 		log.Error("unable to read the webhook server configuration", logger.Err(err))

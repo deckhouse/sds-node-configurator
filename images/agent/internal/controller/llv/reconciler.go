@@ -223,6 +223,13 @@ func (r *Reconciler) Reconcile(
 		if k8serr.IsNotFound(err) && llv.DeletionTimestamp != nil {
 			return r.reconcileDeletionWithoutLVG(ctx, llv)
 		}
+		if k8serr.IsNotFound(err) && (llv.Status == nil || llv.Status.NodeName != r.cfg.NodeName) {
+			// Every agent sees the volume, and none can tell whose it is. The
+			// controller reports the missing group, and dependencies.go brings the
+			// volume back once there is one.
+			reconcileLog.Info(fmt.Sprintf("the LVMVolumeGroup %s of the LVMLogicalVolume %s does not exist, and the volume is not known to be on this node. Reconciliation stopped", llv.Spec.LVMVolumeGroupName, llv.Name))
+			return controller.Result{}, nil
+		}
 		if k8serr.IsNotFound(err) {
 			reconcileLog.Error(fmt.Sprintf("LVMVolumeGroup %s not found for LVMLogicalVolume %s. Retry in %s", llv.Spec.LVMVolumeGroupName, llv.Name, r.cfg.VolumeGroupScanInterval.String()), logger.Err(err))
 			err = r.llvCl.UpdatePhaseIfNeeded(

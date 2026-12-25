@@ -200,7 +200,15 @@ The third case is an LVMVolumeGroup that does not exist at all: it was deleted b
 
 - The Logical Volume is still on the node. The agent does not remove it without the LVMVolumeGroup: create the LVMVolumeGroup for this Volume Group again, or remove the Logical Volume on the node by hand.
 - LVM on the node cannot be read, or the node has multipath maps with no usable path. The agent repeats the check until it succeeds.
-- The status does not say on which node and in which Volume Group the volume was. Create the LVMVolumeGroup for its Volume Group again under the same name.
+- The status does not say on which node and in which Volume Group the volume was. Create the LVMVolumeGroup for its Volume Group again under the same name. If the node is not known, this condition is written by the controller of the module.
+
+A deleted LVMLogicalVolumeSnapshot can have no node in its status, for example after a restore from a backup. Its node and Volume Group are then those of the source LVMLogicalVolume: the agent there removes the Logical Volume tagged for the snapshot and then the finalizer. If the source or its LVMVolumeGroup does not exist, the resource stays, and the `Ready` condition with `reason: Deleting` names the Logical Volume and its tag. Create the source again only in the Volume Group it was in: the agent looks for the Logical Volume of the snapshot there and nowhere else. If that is not possible, follow [Removing the agent's finalizer by hand](#removing-the-agents-finalizer-by-hand).
+
+If the Logical Volume is not in that Volume Group, or is not tagged for this snapshot, the agent removes nothing and lets the resource go. It records this in its log and as a Warning Event with the reason `ReleasedWithoutVolume`: the node, the Volume Group and the Logical Volume. If the source was created again in another Volume Group, the Logical Volume of the snapshot may still be on its old disk:
+
+```shell
+d8 k -n default get events --field-selector reason=ReleasedWithoutVolume
+```
 
 The same check is made when the LVMVolumeGroup exists but the agent does not know of the Logical Volume. If the whole Volume Group is not found on the node, its disk may be missing, and the resource stays until the disk is back or the LVMVolumeGroup is deleted.
 
@@ -216,7 +224,7 @@ If such a disk comes back, see [A disk came back with a Volume Group whose resou
 
 A Logical Volume that is tagged for another resource, or was not created by the module, is left on the node, and the resource is deleted. If the volume had been created before the ownership tag was introduced and its Logical Volume no longer matches it, the resource stays: add the tag to have the Logical Volume removed, or remove or rename it on the node by hand. See [Why does an LVMLogicalVolume not accept an existing Logical Volume?](#why-does-an-lvmlogicalvolume-not-accept-an-existing-logical-volume).
 
-If the original Volume Group is lost for good, or its Logical Volume has been removed on the node by hand, remove the agent's finalizer as described in [A node was deleted from the cluster](#a-node-was-deleted-from-the-cluster-what-happens-to-its-resources-and-how-do-i-clean-them-up).
+If the original Volume Group is lost for good, or its Logical Volume has been removed on the node by hand, follow [Removing the agent's finalizer by hand](#removing-the-agents-finalizer-by-hand).
 
 ## A disk came back with a Volume Group whose resources were deleted. What do I do with it?
 
@@ -319,7 +327,7 @@ Every removal is recorded as an Event with the reason `AgentFinalizerReleased`. 
 d8 k -n default get events --field-selector reason=AgentFinalizerReleased
 ```
 
-Deleting an LVMLogicalVolume or LVMLogicalVolumeSnapshot and removing its finalizer by hand needs the `ClusterAdmin` access level, or the superadmin role of the storage subsystem in the role model of DKP 1.78 and later: the module and the CSI drivers create and keep these resources, so `ClusterEditor` only reads them. Deleting an LVMVolumeGroup needs `ClusterEditor`.
+Deleting an LVMLogicalVolume or LVMLogicalVolumeSnapshot needs the `ClusterAdmin` access level, or the superadmin role of the storage subsystem in the role model of DKP 1.78 and later: the module and the CSI drivers create and keep these resources, so `ClusterEditor` only reads them. Deleting an LVMVolumeGroup needs `ClusterEditor`.
 
 To clean up after a node that will not come back:
 
@@ -345,14 +353,28 @@ To clean up after a node that will not come back:
 
    The resources go away once the conditions above hold. Their BlockDevices are deleted after `missingBlockDeviceRetentionHours`.
 
-1. If a resource stays in `Terminating`, the `D8SdsNodeConfiguratorResourcesOfMissingNodeStuck` alert names the reason. If the node is gone for good and nothing should wait any more, remove the agent's finalizer by hand. List the finalizers first and remove the agent's by its index, so that no other controller's finalizer is lost:
-
-   ```shell
-   d8 k get lvmlogicalvolume <name> -o jsonpath='{.metadata.finalizers}'
-   d8 k patch lvmlogicalvolume <name> --type=json -p '[{"op":"remove","path":"/metadata/finalizers/<index>"}]'
-   ```
+1. If a resource stays in `Terminating`, the `D8SdsNodeConfiguratorResourcesOfMissingNodeStuck` alert names the reason. If the reason is `ReleaseDisabled`, set `missingNodeGracePeriodMinutes` to a positive value: the controller removes the finalizer itself. The setting applies to the resources of all missing nodes. As a last resort, follow [Removing the agent's finalizer by hand](#removing-the-agents-finalizer-by-hand).
 
 If the server is later added to a cluster again, its disks still carry the Volume Groups and the data. Wipe them before reusing the disks, or let the agent import the Volume Group as described in [How do I transfer control of an existing LVM Volume Group to the controller?](#how-do-i-transfer-control-of-an-existing-lvm-volume-group-to-the-controller).
+
+## Removing the agent's finalizer by hand
+
+This is the last resort for a resource that is already being deleted. Make sure of all of the following first:
+
+- Nothing uses the volume or the snapshot any more, and the agent's finalizer is the only one left on the resource.
+- The Logical Volume has been found by its tag and removed, or its disk will never come back, or you accept that the Logical Volume stays on the disk. A node or a disk that is unavailable now does not prove that the Logical Volume is gone.
+- An LVMVolumeGroup has no LVMLogicalVolume and no LVMLogicalVolumeSnapshot left.
+
+Removing the finalizer deletes only the resource in the cluster. The Volume Group, the Logical Volume and its data stay on the disk and take up space, `volumeCleanup` is not performed, and the module no longer keeps track of them. Write down the node, the Volume Group and the Logical Volume.
+
+Deckhouse does not let users remove its finalizers, so the command runs on behalf of `system:sudouser`. That user bypasses other checks of the cluster as well: use it for this command only. Take the `resourceVersion` from the resource you have just checked:
+
+```shell
+d8 k get <resource> <name> -o yaml
+d8 k --as=system:sudouser patch <resource> <name> --type=json -p '[{"op":"test","path":"/metadata/resourceVersion","value":"<resourceVersion>"},{"op":"test","path":"/metadata/finalizers","value":["storage.deckhouse.io/sds-node-configurator"]},{"op":"remove","path":"/metadata/finalizers"}]'
+```
+
+If the resource has changed in the meantime, the command fails and changes nothing. Check the resource again.
 
 ## How do I remove a thin pool?
 
