@@ -661,6 +661,15 @@ func (r *Reconciler) reconcileLVGDeleteFunc(ctx context.Context, lvg *v1alpha1.L
 	// is a leftover and the operator asked for it to be deleted — but the storage
 	// stays and the condition says so.
 	if why, allowed := r.vgRemovalAllowed(lvg); !allowed {
+		// Another Volume Group under this name does not mean that the one of this
+		// resource is gone.
+		vgs, _ := r.sdsCache.GetVGs()
+		if uuid := lvg.Status.VGUuid; uuid != "" && !slices.ContainsFunc(vgs, func(vg internal.VGData) bool { return vg.VGUUID == uuid }) {
+			if sign := r.lostDiskSign(ctx, lvg); sign != "" {
+				return true, r.holdDeletion(ctx, lvg, fmt.Sprintf("%s; %s", why, sign))
+			}
+		}
+
 		log.Warn(fmt.Sprintf("not removing VG %s while deleting the LVMVolumeGroup %s: %s",
 			lvg.Spec.ActualVGNameOnTheNode, lvg.Name, why))
 		if err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonTerminating,
@@ -1407,6 +1416,12 @@ func (r *Reconciler) deleteLVGIfNeeded(ctx context.Context, lvg *v1alpha1.LVMVol
 			return false, true, nil
 		}
 
+		// LVM does not see a Volume Group on a disconnected disk either. Without the
+		// resource nobody would manage it once the disk is back.
+		if sign := r.lostDiskSign(ctx, lvg); sign != "" {
+			return false, true, r.holdDeletion(ctx, lvg, sign)
+		}
+
 		log.Info(fmt.Sprintf("VG %s was not yet created for the LVMVolumeGroup %s and the resource is marked as deleting. Delete the resource", lvg.Spec.ActualVGNameOnTheNode, lvg.Name))
 
 		// "No Volume Group" does not mean "nothing on the node". File devices are
@@ -1458,6 +1473,26 @@ func (r *Reconciler) deleteLVGIfNeeded(ctx context.Context, lvg *v1alpha1.LVMVol
 		return true, false, nil
 	}
 	return false, false, nil
+}
+
+func (r *Reconciler) holdDeletion(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, reason string) error {
+	r.log.Warn(fmt.Sprintf("the deletion of the LVMVolumeGroup %s is held: %s", lvg.Name, reason))
+	err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonTerminating, reason)
+	if err != nil {
+		r.log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
+	}
+	return err
+}
+
+// lostDiskSign is repository.LostDiskSign for the Volume Group of lvg. A multipath map
+// says nothing about a group that has only file devices or was never seen on the node.
+func (r *Reconciler) lostDiskSign(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup) string {
+	maps := 0
+	if lvg.Spec.BlockDeviceSelector != nil && lvg.Status.VGUuid != "" {
+		maps = utils.CountUnreadableMultipathMaps(utils.UnreadableMultipathDevices())
+	}
+	vg := repository.VGOnNode{Node: r.cfg.NodeName, Name: lvg.Spec.ActualVGNameOnTheNode, UUID: lvg.Status.VGUuid, LVMVolumeGroup: lvg.Name}
+	return repository.LostDiskSign(ctx, r.log, vg, maps, r.cl, r.apiReader)
 }
 
 func (r *Reconciler) validateLVGForCreateFunc(
@@ -2369,8 +2404,9 @@ func (r *Reconciler) deleteVGIfExist(ctx context.Context, vgName string) error {
 
 	vg := r.sdsCache.FindVG(vgName)
 	if vg == nil {
-		log.Debug(fmt.Sprintf("no VG %s found, nothing to delete", vgName))
-		return nil
+		// It was there when the deletion started, so a scan has just lost it, perhaps
+		// together with its disk. The next reconcile finds out: see deleteLVGIfNeeded.
+		return fmt.Errorf("VG %s has left the agent's cache during the deletion", vgName)
 	}
 
 	pvs, _ := r.sdsCache.GetPVs()

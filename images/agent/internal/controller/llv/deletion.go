@@ -24,12 +24,12 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/controller"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/repository"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
@@ -180,30 +180,9 @@ func (r *Reconciler) confirmLVIsGone(ctx context.Context, llv *v1alpha1.LVMLogic
 // on a disk the node has lost, rather than removed.
 func (r *Reconciler) checkVGIsNotDisconnected(ctx context.Context, nodeName, vgName string) error {
 	// LVM is kept away from such maps.
-	if maps := utils.CountUnreadableMultipathMaps(utils.UnreadableMultipathDevices()); maps > 0 {
-		return holdDeletion("VG %s is not found on the node %s, but the node has %d multipath maps with no usable path, and the Volume Group may be on one of them", vgName, nodeName, maps)
-	}
-
-	// The BlockDevice of a lost disk keeps the Volume Group it was last seen with,
-	// and one whose Volume Group was removed drops it on the next scan.
-	// The cache is enough to hold the deletion, but it can lag behind, so only the
-	// API server can tell that there is none.
-	for _, reader := range []client.Reader{r.cl, r.apiReader} {
-		devices := &v1alpha1.BlockDeviceList{}
-		if err := reader.List(ctx, devices); err != nil {
-			r.log.Error("unable to list the BlockDevices", logger.Err(err))
-			return holdDeletion("VG %s is not found on the node %s, and the BlockDevices cannot be read to tell whether its disk is missing", vgName, nodeName)
-		}
-		var names []string
-		for _, bd := range devices.Items {
-			if bd.Status.NodeName == nodeName && bd.Status.ActualVGNameOnTheNode == vgName {
-				names = append(names, bd.Name)
-			}
-		}
-		if len(names) > 0 {
-			slices.Sort(names)
-			return holdDeletion("VG %s is not found on the node %s, but the BlockDevices %s were its Physical Volumes: the disk may be disconnected. Connect it again or, if it will not come back, delete these BlockDevices", vgName, nodeName, strings.Join(names, ", "))
-		}
+	maps := utils.CountUnreadableMultipathMaps(utils.UnreadableMultipathDevices())
+	if sign := repository.LostDiskSign(ctx, r.log, repository.VGOnNode{Node: nodeName, Name: vgName}, maps, r.cl, r.apiReader); sign != "" {
+		return holdDeletion("%s", sign)
 	}
 	return nil
 }

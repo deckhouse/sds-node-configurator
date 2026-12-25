@@ -86,6 +86,10 @@ This situation can occur in four cases:
 
    Once their owners remove them, the resource and Volume Group will be automatically deleted.
 
+1. A disk of the Volume Group is disconnected.
+
+   If LVM on the node does not find the Volume Group, the agent looks for signs of a lost disk: BlockDevices of the node that still name this Volume Group and multipath maps with no usable path. While there are any, the resource stays, and the `VGConfigurationApplied` condition says why. Connect the disk again: the agent then removes the Volume Group and the resource. If the disk will not come back, delete the BlockDevices named in the condition, or remove the multipath maps with no usable path from the node. The Volume Group is not erased from the lost disk. If the disk is connected later, see [A disk came back with a Volume Group whose resources were deleted](#a-disk-came-back-with-a-volume-group-whose-resources-were-deleted-what-do-i-do-with-it).
+
 1. The node of the resource was deleted from the cluster.
 
    Only the agent of a node removes its finalizer `storage.deckhouse.io/sds-node-configurator`, and a deleted node has no agent. The controller removes the finalizer for it once the node has been gone for `missingNodeGracePeriodMinutes` of the module configuration (10 minutes by default) and no LVMLogicalVolume or LVMLogicalVolumeSnapshot is left on the resource. The Volume Group stays on the node's disks. See [A node was deleted from the cluster](#a-node-was-deleted-from-the-cluster-what-happens-to-its-resources-and-how-do-i-clean-them-up).

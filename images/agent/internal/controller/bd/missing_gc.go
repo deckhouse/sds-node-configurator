@@ -27,6 +27,7 @@ import (
 	"github.com/deckhouse/sds-common-lib/conditions"
 	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/repository"
 )
 
 // lvgReferences is what the LVMVolumeGroups of the cluster say about
@@ -108,17 +109,11 @@ func hasLiveTwin(
 			conditions.Get(other.Status.Conditions, v1alpha1.BlockDeviceConditionMissing) != nil {
 			continue
 		}
-		if sameDevice(blockDevice.Status, other.Status) {
+		if repository.SameDevice(blockDevice.Status, other.Status) {
 			return true
 		}
 	}
 	return false
-}
-
-func sameDevice(a, b v1alpha1.BlockDeviceStatus) bool {
-	return (a.PVUuid != "" && a.PVUuid == b.PVUuid) ||
-		(a.PartUUID != "" && a.PartUUID == b.PartUUID) ||
-		(a.Wwn != "" && a.Serial != "" && a.Wwn == b.Wwn && a.Serial == b.Serial)
 }
 
 // missingTrue returns the Missing condition of blockDevice when it is True,
