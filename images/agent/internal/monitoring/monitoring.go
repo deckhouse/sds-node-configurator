@@ -434,6 +434,10 @@ type Metrics struct {
 }
 
 func GetMetrics(nodeName string) *Metrics {
+	// Most nodes have no foreign loop devices and never count an event, and a
+	// query over a series that does not exist returns nothing instead of zero.
+	foreignLoopUdevEventsSkippedTotal.WithLabelValues(nodeName)
+
 	return &Metrics{
 		node:              nodeName,
 		c:                 clock.RealClock{},

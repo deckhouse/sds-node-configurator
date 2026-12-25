@@ -70,7 +70,72 @@ var ownedLoops = struct {
 	// forgotten is when each device last left the set through ForgetOwnedLoop.
 	// Only IsForeignLoopEvent reads it; see recentlyForgottenLoopGrace.
 	forgotten map[string]time.Time
-}{devices: make(map[string]struct{}), forgotten: make(map[string]time.Time)}
+	// listings is how many RefreshOwnedLoops are between starting to list the
+	// loops and storing the result. While there is one, every change of the set is
+	// kept in changes, by its number: the listing may have been taken before it.
+	listings int
+	seq      uint64
+	changes  map[string]loopChange
+	// applied is the seq at the start of the newest listing stored.
+	applied uint64
+}{devices: make(map[string]struct{}), forgotten: make(map[string]time.Time), changes: make(map[string]loopChange)}
+
+type loopChange struct {
+	seq   uint64
+	owned bool
+}
+
+// recordLoopChange is called with ownedLoops.mu held.
+func recordLoopChange(loopDev string, owned bool) {
+	ownedLoops.seq++
+	if ownedLoops.listings > 0 {
+		ownedLoops.changes[loopDev] = loopChange{seq: ownedLoops.seq, owned: owned}
+	}
+}
+
+func beginLoopListing() uint64 {
+	ownedLoops.mu.Lock()
+	defer ownedLoops.mu.Unlock()
+	ownedLoops.listings++
+	// A number of its own, so that of two listings the older one can be told.
+	ownedLoops.seq++
+	return ownedLoops.seq
+}
+
+func endLoopListing() {
+	ownedLoops.mu.Lock()
+	defer ownedLoops.mu.Unlock()
+	ownedLoops.listings--
+	if ownedLoops.listings == 0 {
+		clear(ownedLoops.changes)
+	}
+}
+
+// storeLoopListing replaces the set with a listing started at since, corrected by
+// what the agent attached and detached meanwhile. A listing older than the one
+// already stored is dropped.
+func storeLoopListing(fresh map[string]struct{}, since uint64) (previous, current int) {
+	ownedLoops.mu.Lock()
+	defer ownedLoops.mu.Unlock()
+
+	previous = len(ownedLoops.devices)
+	if since < ownedLoops.applied {
+		return previous, previous
+	}
+	for dev, change := range ownedLoops.changes {
+		if change.seq <= since {
+			continue
+		}
+		if change.owned {
+			fresh[dev] = struct{}{}
+		} else {
+			delete(fresh, dev)
+		}
+	}
+	ownedLoops.applied = since
+	ownedLoops.devices = fresh
+	return previous, len(fresh)
+}
 
 // recentlyForgottenLoopGrace is how long a detached loop still counts as the
 // agent's own for the purpose of udev events, never for the LVM filter.
@@ -98,6 +163,7 @@ func RememberOwnedLoop(loopDev string) {
 	ownedLoops.mu.Lock()
 	defer ownedLoops.mu.Unlock()
 	ownedLoops.devices[loopDev] = struct{}{}
+	recordLoopChange(loopDev, true)
 }
 
 // RememberLoopIfManaged registers loopDev only when backingPath is a file this agent
@@ -129,6 +195,7 @@ func ForgetOwnedLoop(loopDev string) {
 	ownedLoops.mu.Lock()
 	defer ownedLoops.mu.Unlock()
 	delete(ownedLoops.devices, loopDev)
+	recordLoopChange(loopDev, false)
 	for dev, at := range ownedLoops.forgotten {
 		if now.Sub(at) > recentlyForgottenLoopGrace {
 			delete(ownedLoops.forgotten, dev)
@@ -279,7 +346,9 @@ func LVMGlobalFilterForOwnedLoops() string {
 // keeping the ones whose backing file this agent named (IsManagedFileDevicePath).
 //
 // It replaces the set rather than adding to it, which is the point: a loop the
-// agent attached, then detached outside this process, has to leave. Failure leaves
+// agent attached, then detached outside this process, has to leave. What the agent
+// itself attaches or detaches while the loops are being listed is newer than the
+// listing and stays as it is (storeLoopListing). Failure leaves
 // the previous set in place and is reported — an empty set on a transient losetup
 // failure would hide the node's own file-backed Volume Groups from the very scan
 // that is about to decide whether they still exist.
@@ -288,6 +357,8 @@ func RefreshOwnedLoops(ctx context.Context, log logger.Logger, commands Commands
 		cmd     string
 		entries []internal.LoopDeviceEntry
 	}
+	since := beginLoopListing()
+	defer endLoopListing()
 	res, err := RunWithTimeout(ctx, cmdTimeout, func(ctx context.Context) (listing, error) {
 		cmd, entries, err := commands.ListLoopDevices(ctx)
 		return listing{cmd: cmd, entries: entries}, err
@@ -313,14 +384,10 @@ func RefreshOwnedLoops(ctx context.Context, log logger.Logger, commands Commands
 		fresh[entry.Device] = struct{}{}
 	}
 
-	ownedLoops.mu.Lock()
-	previous := len(ownedLoops.devices)
-	ownedLoops.devices = fresh
-	ownedLoops.mu.Unlock()
-
-	if previous != len(fresh) {
+	previous, current := storeLoopListing(fresh, since)
+	if previous != current {
 		log.Debug(fmt.Sprintf("the agent's own loop devices: %s (was %d, now %d)",
-			strings.Join(OwnedLoops(), ", "), previous, len(fresh)))
+			strings.Join(OwnedLoops(), ", "), previous, current))
 	}
 
 	return nil
