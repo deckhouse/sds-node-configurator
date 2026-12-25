@@ -22,6 +22,7 @@ fixes:
   - "Before every scan the agent asks `dmsetup` for the state of multipath maps. That request reached every device-mapper device and made the kernel commit the metadata of every thin pool on the node; on a pool whose disk no longer answers, `dmsetup` hung in uninterruptible sleep and the scan waited for it. The request no longer triggers the commit."
   - "Restoring an `LVMLogicalVolume` from an `LVMLogicalVolumeSnapshot` created without `spec.actualSnapshotNameOnTheNode` failed: the agent named the snapshot volume after the resource, but called `lvcreate` with an empty source volume name. The volume is now restored from the snapshot volume that is on the node."
   - "A disk freed by the deletion of an LVMVolumeGroup no longer stays unavailable with the `LVM2_member` filesystem when udev misses the removal of the Physical Volume: the agent asks udev to read the disk again."
+  - "The agent no longer leaves goroutines behind when a crawl of the block devices is interrupted: each interrupted crawl kept one or two of them until the agent was restarted."
 # security: []
 breaking:
   - "An LVMLogicalVolume no longer takes over an existing Logical Volume by its name alone. The Logical Volume must have the LVM tag `storage.deckhouse.io/lvmLogicalVolumeName=<LVMLogicalVolume name>`; otherwise the resource gets the `Failed` phase, and the Logical Volume is neither changed nor removed. To hand over a Logical Volume, run `lvchange --addtag` on the node."

@@ -598,13 +598,16 @@ func (s *scanner) scanLVs(ctx context.Context, log logger.Logger, cfg config.Con
 
 func (s *scanner) collectCrawlerDevices(ctx context.Context, matcher netlink.Matcher) ([]crawler.Device, error) {
 	queue := make(chan crawler.Device)
-	errs := make(chan error)
-	crawler.ExistingDevices(queue, errs, matcher)
+	// The crawler reports a wrong matcher without looking at the quit channel, so
+	// that one error needs a place to go when nobody reads errs any more.
+	errs := make(chan error, 1)
+	quit := crawler.ExistingDevices(queue, errs, matcher)
+	defer close(quit)
 
 	result := make([]crawler.Device, 0)
 	var crawlErr error
 
-	for queue != nil && errs != nil {
+	for queue != nil {
 		select {
 		case <-ctx.Done():
 			if crawlErr != nil {
@@ -617,15 +620,17 @@ func (s *scanner) collectCrawlerDevices(ctx context.Context, matcher netlink.Mat
 				continue
 			}
 			result = append(result, dev)
-		case err, ok := <-errs:
-			if !ok {
-				errs = nil
-				continue
-			}
-			if err != nil {
-				crawlErr = errors.Join(crawlErr, err)
-			}
+		case err := <-errs:
+			crawlErr = errors.Join(crawlErr, err)
 		}
+	}
+
+	// The queue is closed after the last error is sent, which may still be in the
+	// buffer.
+	select {
+	case err := <-errs:
+		crawlErr = errors.Join(crawlErr, err)
+	default:
 	}
 
 	return result, crawlErr
