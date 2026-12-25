@@ -1591,6 +1591,7 @@ func (r *Reconciler) cleanupFileDevices(ctx context.Context, lvg *v1alpha1.LVMVo
 		// just confirmed backs THIS file.
 		recordedLoop := t.loopDevice
 		confirmedFromFile := false
+		alreadyDetached := false
 		if t.filePath != "" {
 			loop, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) (string, error) {
 				cmd, loop, err := r.commands.FindLoopDeviceByFile(ctx, t.filePath)
@@ -1634,7 +1635,14 @@ func (r *Reconciler) cleanupFileDevices(ctx context.Context, lvg *v1alpha1.LVMVo
 			// The " (deleted)" marker is already off the path, on purpose: an
 			// unlinked backing file still names its owner, and a loop whose file is
 			// gone is exactly the one that must be detached rather than left behind.
-			if !utils.IsManagedFileDevicePath(backing.Path, lvg.Name) {
+			switch {
+			case backing.Path == "":
+				// Detached already, by an earlier pass of this deletion as a rule. Its
+				// backing file may still be there. losetup prints the same when it cannot
+				// read the device, so the check for a live Volume Group below stays.
+				log.Debug(fmt.Sprintf("loop %s of the LVMVolumeGroup %s has no backing file", t.loopDevice, lvg.Name))
+				alreadyDetached = true
+			case !utils.IsManagedFileDevicePath(backing.Path, lvg.Name):
 				log.Warn(fmt.Sprintf("refusing to detach loop %s backed by unmanaged file %q for LVG %s", t.loopDevice, backing.Path, lvg.Name))
 				continue
 			}
@@ -1664,7 +1672,7 @@ func (r *Reconciler) cleanupFileDevices(ctx context.Context, lvg *v1alpha1.LVMVo
 			}
 		}
 
-		if t.loopDevice != "" {
+		if t.loopDevice != "" && !alreadyDetached {
 			cmd, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) (string, error) {
 				return r.commands.DetachLoopDevice(ctx, t.loopDevice)
 			})

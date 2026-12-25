@@ -106,21 +106,14 @@ func TestDeleteLVGIfNeeded_CleansUpFileDevicesWhenTheVGWasNeverCreated(t *testin
 		mc.EXPECT().RemoveFileDevice(gomock.Any(), path).Return("rm -f", nil),
 	)
 
-	// The return value is deliberately not asserted. Dropping the last finalizer
-	// of an object that already carries a deletionTimestamp is what makes the
-	// apiserver delete it, so the DeleteLVMVolumeGroup call that follows races
-	// with a deletion that has already happened and can come back NotFound. That
-	// behaviour predates file devices and is the same for a block-device-only
-	// LVMVolumeGroup; what matters here is that the cleanup ran BEFORE the
-	// finalizer was released, which the ordered mock and the check below assert.
-	//
-	// waitForCache is asserted, though: LVM confirmed the Volume Group is not on
-	// the node, so this is the branch that cleans up rather than the one that
-	// waits, and getting that backwards would make the whole test vacuous.
-	_, waitForCache, _ := r.deleteLVGIfNeeded(context.Background(), lvg)
+	deleted, waitForCache, err := r.deleteLVGIfNeeded(context.Background(), lvg)
+	require.NoError(t, err)
+	assert.True(t, deleted)
+	// LVM confirmed the Volume Group is not on the node, so this is the branch that
+	// cleans up rather than the one that waits.
 	assert.False(t, waitForCache)
 
-	err := r.cl.Get(context.Background(), client.ObjectKey{Name: lvg.Name}, &v1alpha1.LVMVolumeGroup{})
+	err = r.cl.Get(context.Background(), client.ObjectKey{Name: lvg.Name}, &v1alpha1.LVMVolumeGroup{})
 	assert.True(t, apierrors.IsNotFound(err), "the finalizer must be released once the file devices are gone, got %v", err)
 }
 

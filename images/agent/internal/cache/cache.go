@@ -207,6 +207,35 @@ func (c *Cache) MarkLVAsRemoved(vgName, lvName string) {
 	}
 }
 
+// RemoveVG drops a Volume Group the agent has just removed from the node, with
+// its Physical Volumes, so that the next pass does not take it for a live one
+// before a scan notices. A scan that was already running may bring it back until
+// the one after it.
+func (c *Cache) RemoveVG(vgUUID string) {
+	if vgUUID == "" {
+		return
+	}
+
+	c.m.Lock()
+	defer c.m.Unlock()
+
+	vgs := make([]internal.VGData, 0, len(c.vgs))
+	for _, vg := range c.vgs {
+		if vg.VGUUID != vgUUID {
+			vgs = append(vgs, vg)
+		}
+	}
+	c.vgs = vgs
+
+	pvs := make([]internal.PVData, 0, len(c.pvs))
+	for _, pv := range c.pvs {
+		if pv.VGUuid != vgUUID {
+			pvs = append(pvs, pv)
+		}
+	}
+	c.pvs = pvs
+}
+
 func (c *Cache) FindVG(vgName string) *internal.VGData {
 	c.m.RLock()
 	defer c.m.RUnlock()

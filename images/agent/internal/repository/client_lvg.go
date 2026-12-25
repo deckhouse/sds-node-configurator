@@ -161,7 +161,9 @@ func (lvgCl *LVGClient) DeleteLVMVolumeGroup(
 	// If current LVMVolumeGroup has no nodes left, delete it.
 	if len(lvg.Status.Nodes) == 0 {
 		start := time.Now()
-		err := lvgCl.cl.Delete(ctx, lvg)
+		// Removing the last finalizer already deletes a resource being deleted, and
+		// its name may belong to a new one by now.
+		err := client.IgnoreNotFound(lvgCl.cl.Delete(ctx, lvg, client.Preconditions{UID: &lvg.UID}))
 		lvgCl.metrics.APIMethodsDuration(lvgCl.controllerName, "delete").Observe(lvgCl.metrics.GetEstimatedTimeInSeconds(start))
 		lvgCl.metrics.APIMethodsExecutionCount(lvgCl.controllerName, "delete").Inc()
 		if err != nil {

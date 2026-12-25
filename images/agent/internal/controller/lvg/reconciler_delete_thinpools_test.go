@@ -129,6 +129,10 @@ func TestDeleteRemovesTheOwnEmptyThinPoolBeforeTheVG(t *testing.T) {
 
 	f.storeLVs()
 	gomock.InOrder(
+		f.mc.EXPECT().GetAllVGs(gomock.Any()).DoAndReturn(func(context.Context) ([]internal.VGData, string, bytes.Buffer, error) {
+			vgs, _ := f.r.sdsCache.GetVGs()
+			return vgs, "vgs", bytes.Buffer{}, nil
+		}),
 		f.mc.EXPECT().RemoveVG(thinPoolTestVG).Return("vgremove", nil),
 		f.mc.EXPECT().RemovePV([]string{"/dev/sdb"}).Return("pvremove", nil),
 		f.mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdb"}).Return("udevadm trigger", nil),

@@ -27,8 +27,10 @@ import (
 	"sync"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/deckhouse/sds-common-lib/conditions"
@@ -107,15 +109,16 @@ func alignThinPoolSizeForValidation(specSize string, requested, extentSize resou
 }
 
 type Reconciler struct {
-	cl       client.Client
-	log      logger.Logger
-	lvgCl    *repository.LVGClient
-	bdCl     *repository.BDClient
-	bdAPICl  *repository.BDClient
-	metrics  *monitoring.Metrics
-	sdsCache *cache.Cache
-	cfg      ReconcilerConfig
-	commands utils.Commands
+	cl        client.Client
+	apiReader client.Reader
+	log       logger.Logger
+	lvgCl     *repository.LVGClient
+	bdCl      *repository.BDClient
+	bdAPICl   *repository.BDClient
+	metrics   *monitoring.Metrics
+	sdsCache  *cache.Cache
+	cfg       ReconcilerConfig
+	commands  utils.Commands
 	// resolver maps a /dev/* PV name to its canonical block device. It is
 	// only used to recognise a managed loop PV that lvm.static reported
 	// under a /dev/disk/by-id or /dev/block/MAJ:MIN alias. Defaults to
@@ -220,8 +223,9 @@ func NewReconciler(
 		thinPools = &thinpoolalloc.Locks{}
 	}
 	return &Reconciler{
-		cl:  cl,
-		log: log.Named(ReconcilerName),
+		cl:        cl,
+		apiReader: bdAPIReader,
+		log:       log.Named(ReconcilerName),
 		lvgCl: repository.NewLVGClient(
 			cl,
 			bdAPIReader,
@@ -2321,31 +2325,50 @@ func (r *Reconciler) tryGetVG(vgName string) (bool, internal.VGData) {
 	return false, internal.VGData{}
 }
 
+// removeLVGFinalizerIfExist retries a conflict on the resource read past the
+// cache: the Volume Group is gone from the node by now, and another pass of the
+// whole deletion would have nothing left to do there.
 func (r *Reconciler) removeLVGFinalizerIfExist(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup) (bool, error) {
 	if !slices.Contains(lvg.Finalizers, internal.SdsNodeConfiguratorFinalizer) {
 		return false, nil
 	}
 
-	for i := range lvg.Finalizers {
-		if lvg.Finalizers[i] == internal.SdsNodeConfiguratorFinalizer {
-			lvg.Finalizers = append(lvg.Finalizers[:i], lvg.Finalizers[i+1:]...)
-			break
+	uid, generation := lvg.UID, lvg.Generation
+	removed := false
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		lvg.Finalizers = slices.DeleteFunc(lvg.Finalizers, func(f string) bool { return f == internal.SdsNodeConfiguratorFinalizer })
+		updateErr := r.cl.Update(ctx, lvg)
+		if !apierrors.IsConflict(updateErr) {
+			removed = updateErr == nil
+			return updateErr
 		}
-	}
 
-	err := r.cl.Update(ctx, lvg)
-	if err != nil {
-		return false, err
-	}
+		fresh := &v1alpha1.LVMVolumeGroup{}
+		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(lvg), fresh); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if fresh.UID != uid {
+			return nil
+		}
+		if fresh.Generation != generation {
+			// The deletion was carried out for another spec.
+			return fmt.Errorf("the LVMVolumeGroup %s was changed during its deletion: %s", lvg.Name, updateErr.Error())
+		}
+		fresh.DeepCopyInto(lvg)
+		if !slices.Contains(lvg.Finalizers, internal.SdsNodeConfiguratorFinalizer) {
+			return nil
+		}
+		return updateErr
+	})
 
-	return true, nil
+	return removed, err
 }
 
 func (r *Reconciler) deleteVGIfExist(ctx context.Context, vgName string) error {
 	log := r.log
 
-	vgs, _ := r.sdsCache.GetVGs()
-	if !checkIfVGExist(vgName, vgs) {
+	vg := r.sdsCache.FindVG(vgName)
+	if vg == nil {
 		log.Debug(fmt.Sprintf("no VG %s found, nothing to delete", vgName))
 		return nil
 	}
@@ -2354,6 +2377,11 @@ func (r *Reconciler) deleteVGIfExist(ctx context.Context, vgName string) error {
 	if len(pvs) == 0 {
 		err := errors.New("no any PV found")
 		log.Error(fmt.Sprintf("no any PV was found while deleting VG %s", vgName), logger.Err(err))
+		return err
+	}
+
+	if err := r.confirmVGOnNode(ctx, vg); err != nil {
+		log.Warn(fmt.Sprintf("VG %s is not removed", vgName), logger.Err(err))
 		return err
 	}
 
@@ -2367,6 +2395,7 @@ func (r *Reconciler) deleteVGIfExist(ctx context.Context, vgName string) error {
 		r.log.Error("RemoveVG "+command, logger.Err(err))
 		return err
 	}
+	r.sdsCache.RemoveVG(vg.VGUUID)
 	log.Debug(fmt.Sprintf("VG %s was successfully deleted from the node", vgName))
 	var pvsToRemove []string
 	for _, pv := range pvs {
@@ -2392,6 +2421,24 @@ func (r *Reconciler) deleteVGIfExist(ctx context.Context, vgName string) error {
 	// label is wiped, miss the wipe, and keep calling the disk LVM2_member.
 	r.triggerUdevForPaths(ctx, pvsToRemove)
 
+	return nil
+}
+
+// confirmVGOnNode checks with LVM itself that vg is on the node. A cache that is
+// behind may still have a Volume Group that is gone, and vgremove takes a name,
+// which may belong to another one by now.
+func (r *Reconciler) confirmVGOnNode(ctx context.Context, vg *internal.VGData) error {
+	vgs, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) ([]internal.VGData, error) {
+		vgs, cmd, _, err := r.commands.GetAllVGs(ctx)
+		r.log.Debug(cmd)
+		return vgs, err
+	})
+	if err != nil {
+		return fmt.Errorf("unable to read the Volume Groups of the node before removing VG %s: %w", vg.VGName, err)
+	}
+	if !slices.ContainsFunc(vgs, func(live internal.VGData) bool { return live.VGName == vg.VGName && live.VGUUID == vg.VGUUID }) {
+		return fmt.Errorf("VG %s (UUID %s) is not found on the node although the agent's cache has it; nothing is removed until the next scan", vg.VGName, vg.VGUUID)
+	}
 	return nil
 }
 
