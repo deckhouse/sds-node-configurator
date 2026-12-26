@@ -19,6 +19,7 @@ package lvg
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -124,6 +125,67 @@ func TestUdevReadsTheDisksAgainAfterAnUnfinishedPVRemove(t *testing.T) {
 	waiting, err = r.waitForPendingChange(ctx, lvg)
 	require.NoError(t, err)
 	assert.False(t, waiting)
+}
+
+// pvremove takes all the disks of the Volume Group and fails if one of them does.
+func TestUdevReadsTheDisksAgainAfterAFailedPVRemove(t *testing.T) {
+	ctx := context.Background()
+	const vgName = "partly-wiped-vg"
+	mc := mock_utils.NewMockCommands(gomock.NewController(t))
+	r := reconcilerWithMockedCommands(t, mc)
+	vgs := []internal.VGData{{VGName: vgName, VGUUID: "vg-uuid"}}
+	r.sdsCache.StoreVGs(vgs, bytes.Buffer{})
+	r.sdsCache.StorePVs([]internal.PVData{
+		{PVName: "/dev/sda", PVUuid: "a", VGName: vgName},
+		{PVName: "/dev/sdb", PVUuid: "b", VGName: vgName},
+	}, bytes.Buffer{})
+	disks := []string{"/dev/sda", "/dev/sdb"}
+	failure := errors.New("/dev/sdb: device busy")
+	gomock.InOrder(
+		mc.EXPECT().GetAllVGs(gomock.Any()).Return(vgs, "vgs", bytes.Buffer{}, nil),
+		mc.EXPECT().RemoveVG(vgName).Return("vgremove", nil),
+		mc.EXPECT().RemovePV(vgName, disks).Return("pvremove", failure),
+		// A disk that is gone does not take the others with it.
+		mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sda"}).Return("udevadm", errors.New("no such device")),
+		mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdb"}).Return("udevadm", nil),
+	)
+	require.ErrorIs(t, r.deleteVGIfExist(ctx, vgName), failure)
+}
+
+func TestARepeatedWipeKeepsTrackOfEveryDisk(t *testing.T) {
+	ctx := context.Background()
+	const vgName = "retried-vg"
+	mc := mock_utils.NewMockCommands(gomock.NewController(t))
+	r := reconcilerWithMockedCommands(t, mc)
+	r.rememberFreedPVs(vgName, []internal.PVData{
+		{PVName: "/dev/sda", PVUuid: "a", VGName: vgName},
+		{PVName: "/dev/sdb", PVUuid: "b", VGName: vgName},
+		{PVName: "/dev/sdc", PVUuid: "c", VGName: vgName},
+	})
+	failure := errors.New("/dev/sdc: device busy")
+
+	// /dev/sda is wiped already, /dev/sdb is wiped by the pvremove that fails.
+	r.sdsCache.StorePVs([]internal.PVData{{PVName: "/dev/sdb", PVUuid: "b"}, {PVName: "/dev/sdc", PVUuid: "c"}}, bytes.Buffer{})
+	gomock.InOrder(
+		mc.EXPECT().RemovePV(vgName, []string{"/dev/sdb", "/dev/sdc"}).Return("pvremove", failure),
+		mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sda"}).Return("udevadm", errors.New("no such device")),
+		mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdb"}).Return("udevadm", nil),
+		mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdc"}).Return("udevadm", nil),
+	)
+	require.ErrorIs(t, r.wipeFreedPVs(ctx, vgName), failure)
+
+	// The next pvremove is left running: it still has /dev/sdc to itself.
+	r.sdsCache.StorePVs([]internal.PVData{{PVName: "/dev/sdc", PVUuid: "c"}}, bytes.Buffer{})
+	gomock.InOrder(
+		mc.EXPECT().RemovePV(vgName, []string{"/dev/sdc"}).Return("pvremove", utils.ErrLVMChangePending),
+		mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdb"}).Return("udevadm", nil),
+	)
+	require.ErrorIs(t, r.wipeFreedPVs(ctx, vgName), utils.ErrLVMChangePending)
+
+	r.sdsCache.StorePVs(nil, bytes.Buffer{})
+	mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdc"}).Return("udevadm", nil)
+	require.NoError(t, r.wipeFreedPVs(ctx, vgName))
+	require.NoError(t, r.wipeFreedPVs(ctx, vgName), "once is enough")
 }
 
 func TestARefusedReduceKeepsTheDisksOfTheUnfinishedOne(t *testing.T) {

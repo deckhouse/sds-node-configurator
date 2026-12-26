@@ -2499,6 +2499,14 @@ func (r *Reconciler) deleteVGIfExist(ctx context.Context, vgName string) error {
 	r.metrics.UtilsCommandsDuration(ReconcilerName, "pvremove").Observe(r.metrics.GetEstimatedTimeInSeconds(start))
 	r.metrics.UtilsCommandsExecutionCount(ReconcilerName, "pvremove").Inc()
 	r.log.Debug(command)
+	if !errors.Is(err, utils.ErrLVMChangePending) {
+		// udevd does not watch a disk while it handles an event of it. vgremove
+		// causes one, and pvremove follows at once: udev can read the disk before the
+		// label is wiped, miss the wipe, and keep calling the disk LVM2_member.
+		// A failed pvremove may have wiped some of the disks, and the next reconcile
+		// does not come back to them: the Volume Group is gone.
+		r.reprobeFreedDisks(ctx, pvsToRemove)
+	}
 	if err != nil {
 		r.metrics.UtilsCommandsErrorsCount(ReconcilerName, "pvremove").Inc()
 		r.log.Error("RemovePV "+command, logger.Err(err))
@@ -2508,11 +2516,6 @@ func (r *Reconciler) deleteVGIfExist(ctx context.Context, vgName string) error {
 		return err
 	}
 	log.Debug(fmt.Sprintf("successfully delete PVs of VG %s from the node", vgName))
-
-	// udevd does not watch a disk while it handles an event of it. vgremove
-	// causes one, and pvremove follows at once: udev can read the disk before the
-	// label is wiped, miss the wipe, and keep calling the disk LVM2_member.
-	r.triggerUdevForPaths(ctx, pvsToRemove)
 
 	return nil
 }
