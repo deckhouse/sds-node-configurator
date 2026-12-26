@@ -82,7 +82,7 @@ func TestGrowFileDevicesIfNeeded_GrowsFileThenLoopThenPV(t *testing.T) {
 		mc.EXPECT().GetFileUsage(gomock.Any(), path).Return("stat ...", internal.FileUsage{Length: int64(1) << 30, AllocatedBytes: int64(1) << 30}, nil),
 		mc.EXPECT().AllocateFileRange(gomock.Any(), path, int64(1)<<30, int64(1)<<30).Return("fallocate ...", nil),
 		mc.EXPECT().SetLoopCapacity(gomock.Any(), "/dev/loop0").Return("losetup -c ...", nil),
-		mc.EXPECT().ResizePV(gomock.Any(), "/dev/loop0").Return("pvresize ...", nil),
+		mc.EXPECT().ResizePV(gomock.Any(), gomock.Any(), "/dev/loop0").Return("pvresize ...", nil),
 	)
 
 	assert.NoError(t, r.growFileDevicesIfNeeded(context.Background(), lvg, growVG(), fileDeviceIssues{}))
@@ -182,7 +182,7 @@ func TestGrowFileDevicesIfNeeded_ChecksTheDeltaAgainstFreeSpace(t *testing.T) {
 			mc.EXPECT().GetFileUsage(gomock.Any(), path).Return("stat ...", internal.FileUsage{Length: int64(5) << 30, AllocatedBytes: int64(5) << 30}, nil),
 			mc.EXPECT().AllocateFileRange(gomock.Any(), path, int64(5)<<30, int64(5)<<30).Return("fallocate ...", nil),
 			mc.EXPECT().SetLoopCapacity(gomock.Any(), "/dev/loop0").Return("losetup -c ...", nil),
-			mc.EXPECT().ResizePV(gomock.Any(), "/dev/loop0").Return("pvresize ...", nil),
+			mc.EXPECT().ResizePV(gomock.Any(), gomock.Any(), "/dev/loop0").Return("pvresize ...", nil),
 		)
 
 		assert.NoError(t, r.growFileDevicesIfNeeded(context.Background(), lvg, growVG(), fileDeviceIssues{}))
@@ -296,7 +296,7 @@ func TestGrowFileDevicesIfNeeded_ResolvesTheLoopFromTheBackingFile(t *testing.T)
 			mc.EXPECT().GetFileUsage(gomock.Any(), path).Return("stat ...", internal.FileUsage{Length: int64(1) << 30, AllocatedBytes: int64(1) << 30}, nil),
 			mc.EXPECT().AllocateFileRange(gomock.Any(), path, int64(1)<<30, int64(1)<<30).Return("fallocate ...", nil),
 			mc.EXPECT().SetLoopCapacity(gomock.Any(), "/dev/loop7").Return("losetup -c ...", nil),
-			mc.EXPECT().ResizePV(gomock.Any(), "/dev/loop7").Return("pvresize ...", nil),
+			mc.EXPECT().ResizePV(gomock.Any(), gomock.Any(), "/dev/loop7").Return("pvresize ...", nil),
 		)
 
 		assert.NoError(t, r.growFileDevicesIfNeeded(context.Background(),
@@ -341,7 +341,7 @@ func TestGrowFileDevicesIfNeeded_IgnoresAStaleLoopInTheStatus(t *testing.T) {
 		mc.EXPECT().GetFileUsage(gomock.Any(), path).Return("stat ...", internal.FileUsage{Length: int64(1) << 30, AllocatedBytes: int64(1) << 30}, nil),
 		mc.EXPECT().AllocateFileRange(gomock.Any(), path, int64(1)<<30, int64(1)<<30).Return("fallocate ...", nil),
 		mc.EXPECT().SetLoopCapacity(gomock.Any(), "/dev/loop9").Return("losetup -c ...", nil),
-		mc.EXPECT().ResizePV(gomock.Any(), "/dev/loop9").Return("pvresize ...", nil),
+		mc.EXPECT().ResizePV(gomock.Any(), gomock.Any(), "/dev/loop9").Return("pvresize ...", nil),
 	)
 
 	assert.NoError(t, r.growFileDevicesIfNeeded(context.Background(),
@@ -446,7 +446,7 @@ func TestGrowFileDevicesIfNeeded_AllocatesByWhatIsOnDisk(t *testing.T) {
 			}
 			calls = append(calls,
 				mc.EXPECT().SetLoopCapacity(gomock.Any(), "/dev/loop0").Return("losetup -c ...", nil),
-				mc.EXPECT().ResizePV(gomock.Any(), "/dev/loop0").Return("pvresize ...", nil),
+				mc.EXPECT().ResizePV(gomock.Any(), gomock.Any(), "/dev/loop0").Return("pvresize ...", nil),
 			)
 			gomock.InOrder(calls...)
 

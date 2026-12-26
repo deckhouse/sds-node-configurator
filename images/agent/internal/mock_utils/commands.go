@@ -107,18 +107,18 @@ func (mr *MockCommandsMockRecorder) CreateOnDemandThinPool(ctx, vgName, poolName
 }
 
 // CreatePV mocks base method.
-func (m *MockCommands) CreatePV(ctx context.Context, path string) (string, error) {
+func (m *MockCommands) CreatePV(ctx context.Context, vgName, path string) (string, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CreatePV", ctx, path)
+	ret := m.ctrl.Call(m, "CreatePV", ctx, vgName, path)
 	ret0, _ := ret[0].(string)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // CreatePV indicates an expected call of CreatePV.
-func (mr *MockCommandsMockRecorder) CreatePV(ctx, path any) *gomock.Call {
+func (mr *MockCommandsMockRecorder) CreatePV(ctx, vgName, path any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreatePV", reflect.TypeOf((*MockCommands)(nil).CreatePV), ctx, path)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreatePV", reflect.TypeOf((*MockCommands)(nil).CreatePV), ctx, vgName, path)
 }
 
 // CreateThickLogicalVolume mocks base method.
@@ -789,18 +789,18 @@ func (mr *MockCommandsMockRecorder) RemoveLV(vgName, lvName any) *gomock.Call {
 }
 
 // RemovePV mocks base method.
-func (m *MockCommands) RemovePV(pvNames []string) (string, error) {
+func (m *MockCommands) RemovePV(vgName string, pvNames []string) (string, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "RemovePV", pvNames)
+	ret := m.ctrl.Call(m, "RemovePV", vgName, pvNames)
 	ret0, _ := ret[0].(string)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // RemovePV indicates an expected call of RemovePV.
-func (mr *MockCommandsMockRecorder) RemovePV(pvNames any) *gomock.Call {
+func (mr *MockCommandsMockRecorder) RemovePV(vgName, pvNames any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemovePV", reflect.TypeOf((*MockCommands)(nil).RemovePV), pvNames)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemovePV", reflect.TypeOf((*MockCommands)(nil).RemovePV), vgName, pvNames)
 }
 
 // RemoveVG mocks base method.
@@ -819,18 +819,18 @@ func (mr *MockCommandsMockRecorder) RemoveVG(vgName any) *gomock.Call {
 }
 
 // ResizePV mocks base method.
-func (m *MockCommands) ResizePV(ctx context.Context, pvName string) (string, error) {
+func (m *MockCommands) ResizePV(ctx context.Context, vgName, pvName string) (string, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ResizePV", ctx, pvName)
+	ret := m.ctrl.Call(m, "ResizePV", ctx, vgName, pvName)
 	ret0, _ := ret[0].(string)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // ResizePV indicates an expected call of ResizePV.
-func (mr *MockCommandsMockRecorder) ResizePV(ctx, pvName any) *gomock.Call {
+func (mr *MockCommandsMockRecorder) ResizePV(ctx, vgName, pvName any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResizePV", reflect.TypeOf((*MockCommands)(nil).ResizePV), ctx, pvName)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResizePV", reflect.TypeOf((*MockCommands)(nil).ResizePV), ctx, vgName, pvName)
 }
 
 // ScanVGLVs mocks base method.
@@ -986,19 +986,19 @@ func (mr *MockCommandsMockRecorder) VGChangeAddTag(ctx, vGName, tag any) *gomock
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VGChangeAddTag", reflect.TypeOf((*MockCommands)(nil).VGChangeAddTag), ctx, vGName, tag)
 }
 
-// VGChangeDelTag mocks base method.
-func (m *MockCommands) VGChangeDelTag(ctx context.Context, vGName, tag string) (string, error) {
+// VGChangeReplaceTag mocks base method.
+func (m *MockCommands) VGChangeReplaceTag(ctx context.Context, vGName, oldTag, newTag string) (string, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "VGChangeDelTag", ctx, vGName, tag)
+	ret := m.ctrl.Call(m, "VGChangeReplaceTag", ctx, vGName, oldTag, newTag)
 	ret0, _ := ret[0].(string)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
-// VGChangeDelTag indicates an expected call of VGChangeDelTag.
-func (mr *MockCommandsMockRecorder) VGChangeDelTag(ctx, vGName, tag any) *gomock.Call {
+// VGChangeReplaceTag indicates an expected call of VGChangeReplaceTag.
+func (mr *MockCommandsMockRecorder) VGChangeReplaceTag(ctx, vGName, oldTag, newTag any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VGChangeDelTag", reflect.TypeOf((*MockCommands)(nil).VGChangeDelTag), ctx, vGName, tag)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VGChangeReplaceTag", reflect.TypeOf((*MockCommands)(nil).VGChangeReplaceTag), ctx, vGName, oldTag, newTag)
 }
 
 // VGScan mocks base method.

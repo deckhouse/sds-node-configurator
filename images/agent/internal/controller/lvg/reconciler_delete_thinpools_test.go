@@ -134,7 +134,7 @@ func TestDeleteRemovesTheOwnEmptyThinPoolBeforeTheVG(t *testing.T) {
 			return vgs, "vgs", bytes.Buffer{}, nil
 		}),
 		f.mc.EXPECT().RemoveVG(thinPoolTestVG).Return("vgremove", nil),
-		f.mc.EXPECT().RemovePV([]string{"/dev/sdb"}).Return("pvremove", nil),
+		f.mc.EXPECT().RemovePV(gomock.Any(), []string{"/dev/sdb"}).Return("pvremove", nil),
 		f.mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdb"}).Return("udevadm trigger", nil),
 	)
 

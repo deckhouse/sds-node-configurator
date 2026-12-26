@@ -152,7 +152,7 @@ func (f fixture) expectGrowth(step, metaAdd int64) {
 		}),
 		f.mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), tFile).Return("losetup -j", tLoop, nil),
 		f.mc.EXPECT().SetLoopCapacity(gomock.Any(), tLoop).Return("losetup -c", nil),
-		f.mc.EXPECT().ResizePV(gomock.Any(), tLoop).DoAndReturn(func(context.Context, string) (string, error) {
+		f.mc.EXPECT().ResizePV(gomock.Any(), gomock.Any(), tLoop).DoAndReturn(func(context.Context, string, string) (string, error) {
 			f.usage.VGFreeBytes += step - tExt
 			return "pvresize", nil
 		}),
@@ -229,7 +229,7 @@ func TestGrowerKeepsTheFreeExtentsWhenMetadataFails(t *testing.T) {
 	})
 	f.mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), tFile).Return("losetup -j", tLoop, nil)
 	f.mc.EXPECT().SetLoopCapacity(gomock.Any(), tLoop).Return("losetup -c", nil)
-	f.mc.EXPECT().ResizePV(gomock.Any(), tLoop).DoAndReturn(func(context.Context, string) (string, error) {
+	f.mc.EXPECT().ResizePV(gomock.Any(), gomock.Any(), tLoop).DoAndReturn(func(context.Context, string, string) (string, error) {
 		f.usage.VGFreeBytes = step - tExt
 		return "pvresize", nil
 	})
@@ -328,7 +328,7 @@ func TestGrowerFinishesAGrowthItFindsHalfDone(t *testing.T) {
 	gomock.InOrder(
 		f.mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), tFile).Return("losetup -j", tLoop, nil),
 		f.mc.EXPECT().SetLoopCapacity(gomock.Any(), tLoop).Return("losetup -c", nil),
-		f.mc.EXPECT().ResizePV(gomock.Any(), tLoop).DoAndReturn(func(context.Context, string) (string, error) {
+		f.mc.EXPECT().ResizePV(gomock.Any(), gomock.Any(), tLoop).DoAndReturn(func(context.Context, string, string) (string, error) {
 			f.usage.VGFreeBytes = gib
 			return "pvresize", nil
 		}),
@@ -346,8 +346,8 @@ func TestGrowerFinishesAGrowthThatFailedHalfWay(t *testing.T) {
 	f.mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), tFile).Return("losetup -j", tLoop, nil).Times(2)
 	f.mc.EXPECT().SetLoopCapacity(gomock.Any(), tLoop).Return("losetup -c", nil).Times(2)
 	gomock.InOrder(
-		f.mc.EXPECT().ResizePV(gomock.Any(), tLoop).Return("pvresize", errors.New("locked")),
-		f.mc.EXPECT().ResizePV(gomock.Any(), tLoop).DoAndReturn(func(context.Context, string) (string, error) {
+		f.mc.EXPECT().ResizePV(gomock.Any(), gomock.Any(), tLoop).Return("pvresize", errors.New("locked")),
+		f.mc.EXPECT().ResizePV(gomock.Any(), gomock.Any(), tLoop).DoAndReturn(func(context.Context, string, string) (string, error) {
 			f.usage.VGFreeBytes = 2*gib - tExt
 			return "pvresize", nil
 		}),
@@ -485,7 +485,7 @@ func TestGrowerGrowsTheFileByTheMetadataDeficitOnly(t *testing.T) {
 	})
 	f.mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), tFile).Return("losetup -j", tLoop, nil)
 	f.mc.EXPECT().SetLoopCapacity(gomock.Any(), tLoop).Return("losetup -c", nil)
-	f.mc.EXPECT().ResizePV(gomock.Any(), tLoop).DoAndReturn(func(context.Context, string) (string, error) {
+	f.mc.EXPECT().ResizePV(gomock.Any(), gomock.Any(), tLoop).DoAndReturn(func(context.Context, string, string) (string, error) {
 		f.usage.VGFreeBytes += 4 * mib
 		return "pvresize", nil
 	})

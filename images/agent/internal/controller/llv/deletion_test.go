@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -409,6 +410,129 @@ func TestReconcile_ReleaseNeedsTheBlockDevicesOfTheAPIServer(t *testing.T) {
 
 			env.reconcile(ctx, t)
 			env.assertHeld(ctx, t, tc.wantHeld)
+		})
+	}
+}
+
+// Nothing expected of the mock: LVM is not even read while its state can still change.
+func TestReconcile_WaitsForAnUnfinishedLVMChange(t *testing.T) {
+	ctx := context.Background()
+	env := newDeletedVolumeEnv(ctx, t)
+	env.reconcilable(ctx, t, "node-1", deleteVGActual)
+	finish, confirm := utils.AbandonLVMChangeForTest("lvcreate", deleteVGActual)
+	defer func() { finish(); confirm() }()
+
+	env.reconcile(ctx, t)
+	env.assertHeld(ctx, t, "lvcreate is left to end by itself")
+	require.NoError(t, env.cl.Delete(ctx, env.lvg))
+	env.reconcile(ctx, t)
+	env.assertHeld(ctx, t, "lvcreate is left to end by itself")
+
+	finish()
+	env.reconcile(ctx, t)
+	env.assertHeld(ctx, t, "lvcreate is left to end by itself")
+
+	confirm()
+	env.expectNodeRead([]string{deleteVGActual})
+	env.reconcile(ctx, t)
+	assert.True(t, env.llvIsGone(ctx, t))
+}
+
+// A volume that has been Created is missing from the cache. While a command is unfinished
+// that says nothing, so the volume is neither created again nor reported as lost. The
+// strict mock is what says that LVM is not even read.
+func TestReconcile_MissingCreatedVolumeWaitsForAnUnfinishedLVMChange(t *testing.T) {
+	ctx := context.Background()
+	env := newDeletedVolumeEnv(ctx, t)
+	env.lvg.Status.VGUuid = "vg-uuid"
+	env.lvg.Status.VGFree = resource.MustParse("10Gi")
+	env.lvg.Status.VGSize = resource.MustParse("10Gi")
+	env.reconcilable(ctx, t, "node-1", deleteVGActual)
+	env.r.sdsCache = cache.New()
+	env.r.sdsCache.StoreVGs([]internal.VGData{{VGName: deleteVGActual, VGUUID: "vg-uuid", VGAttr: "wz--n-", VGTags: internal.LVMTags[0]}}, bytes.Buffer{})
+	llv := env.newLiveLLV(ctx, t, createdStatus())
+	finish, confirm := utils.AbandonLVMChangeForTest("lvextend", deleteVGActual)
+	defer func() { finish(); confirm() }()
+
+	waits := func(when string) {
+		t.Helper()
+		result, err := env.r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMLogicalVolume]{Object: llv})
+		require.NoError(t, err)
+		assert.Equal(t, env.r.cfg.VolumeGroupScanInterval, result.RequeueAfter, when)
+		require.NoError(t, env.cl.Get(ctx, client.ObjectKeyFromObject(llv), llv))
+		assert.Equal(t, v1alpha1.PhaseCreated, llv.Status.Phase, when)
+		assert.Empty(t, llv.Status.Reason, when)
+	}
+	waits("the command is running")
+	finish()
+	waits("the command has ended, and no scan has read its outcome")
+}
+
+func TestReconcile_UnfinishedRemovalIsNotAFailure(t *testing.T) {
+	ctx := context.Background()
+	env := newDeletedVolumeEnv(ctx, t)
+	env.reconcilable(ctx, t, "node-1", deleteVGActual)
+	env.r.sdsCache = cache.New()
+	env.expectNodeRead([]string{deleteVGActual}, internal.LVData{VGName: deleteVGActual, LVName: deleteLVName, LVAttr: "Vwi-a-tz--", PoolName: "test-pool", LvTags: utils.LLVTag(deleteLLVName)})
+	env.expectRemoveLV(utils.ErrLVMChangePending)
+
+	env.reconcile(ctx, t)
+	env.assertHeld(ctx, t, "is not removed yet")
+}
+
+func TestReportPendingChangeKeepsThePhase(t *testing.T) {
+	for phase, want := range map[string]string{
+		"":                     v1alpha1.PhasePending,
+		v1alpha1.PhasePending:  v1alpha1.PhasePending,
+		v1alpha1.PhaseResizing: v1alpha1.PhaseResizing,
+		v1alpha1.PhaseCreated:  v1alpha1.PhaseCreated,
+	} {
+		t.Run("phase "+phase, func(t *testing.T) {
+			ctx := context.Background()
+			env := newDeletedVolumeEnv(ctx, t)
+			env.llv.Status = nil
+			if phase != "" {
+				env.llv.Status = &v1alpha1.LVMLogicalVolumeStatus{Phase: phase}
+			}
+			finish, confirm := utils.AbandonLVMChangeForTest("lvextend", t.Name())
+			defer func() { finish(); confirm() }()
+			pending := fmt.Errorf("unable to run cmd: lvextend, err: %w", utils.LVMChangePending(t.Name()))
+
+			require.NoError(t, env.r.reportPendingChange(ctx, env.llv, pending))
+			require.NotNil(t, env.llv.Status)
+			assert.Equal(t, want, env.llv.Status.Phase)
+			if want != v1alpha1.PhaseCreated {
+				assert.Equal(t, utils.LVMChangePending(t.Name()).Error(), env.llv.Status.Reason)
+			}
+		})
+	}
+}
+
+// The agent was restarted while lvcreate was running. Nothing of it is remembered, so
+// what is done next is decided by what LVM has.
+func TestReconcile_AfterARestartDuringLVCreate(t *testing.T) {
+	for _, finished := range []bool{true, false} {
+		t.Run(fmt.Sprintf("lvcreate has finished: %t", finished), func(t *testing.T) {
+			ctx := context.Background()
+			env := newDeletedVolumeEnv(ctx, t)
+			env.lvg.Status.VGFree = resource.MustParse("10Gi")
+			env.lvg.Status.VGSize = resource.MustParse("10Gi")
+			env.reconcilable(ctx, t, "node-1", deleteVGActual)
+			llv := env.newLiveLLV(ctx, t, &v1alpha1.LVMLogicalVolumeStatus{Phase: v1alpha1.PhasePending, Reason: "a previous LVM command did not finish in time"})
+			lv := thickLV(utils.LLVTag(ownedLLV))
+			if finished {
+				env.r.sdsCache.StoreLVs([]internal.LVData{lv}, bytes.Buffer{})
+			} else {
+				env.mockCmds.EXPECT().CreateThickLogicalVolume(deleteVGActual, ownedLV, gomock.Any(), false, []string{utils.LLVTag(ownedLLV)}).Return("lvcreate", nil).Times(1)
+				env.read(lv)
+			}
+
+			_, err := env.r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMLogicalVolume]{Object: llv})
+			require.NoError(t, err)
+			got := &v1alpha1.LVMLogicalVolume{}
+			require.NoError(t, env.cl.Get(ctx, client.ObjectKey{Name: ownedLLV}, got))
+			assert.Equal(t, v1alpha1.PhaseCreated, got.Status.Phase)
+			assert.Empty(t, got.Status.Reason)
 		})
 	}
 }

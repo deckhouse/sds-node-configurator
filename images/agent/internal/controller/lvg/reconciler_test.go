@@ -2295,7 +2295,7 @@ func TestExtendFileDevicesIfNeeded_AddsNewLoopAsPV(t *testing.T) {
 		mc.EXPECT().CreateFileDevice(gomock.Any(), path, fd.Size.Value()).Return("fallocate ...", nil),
 		mc.EXPECT().SetupLoopDevice(gomock.Any(), path).Return("losetup --find ...", "/dev/loop4", nil),
 		mc.EXPECT().SetLoopDirectIO(gomock.Any(), "/dev/loop4").Return("losetup --direct-io=on ...", nil),
-		mc.EXPECT().CreatePV(gomock.Any(), "/dev/loop4").Return("pvcreate ...", nil),
+		mc.EXPECT().CreatePV(gomock.Any(), gomock.Any(), "/dev/loop4").Return("pvcreate ...", nil),
 		mc.EXPECT().ExtendVG("vg-test", []string{"/dev/loop4"}).Return("vgextend ...", nil),
 		mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/loop4"}).Return("udevadm ...", nil),
 	)
@@ -2590,7 +2590,7 @@ func TestExtendFileDevicesIfNeeded_RollsBackProvisionedOnExtendFailure(t *testin
 		mc.EXPECT().SetupLoopDevice(gomock.Any(), path).Return("losetup --find ...", "/dev/loop4", nil),
 		mc.EXPECT().SetLoopDirectIO(gomock.Any(), "/dev/loop4").Return("losetup --direct-io=on ...", nil),
 		// Extend fails on pvcreate...
-		mc.EXPECT().CreatePV(gomock.Any(), "/dev/loop4").Return("pvcreate ...", errors.New("pvcreate refused")),
+		mc.EXPECT().CreatePV(gomock.Any(), gomock.Any(), "/dev/loop4").Return("pvcreate ...", errors.New("pvcreate refused")),
 		// ...rollback first confirms the loop is not already a PV (it is not)...
 		mc.EXPECT().GetAllPVs(gomock.Any()).Return(nil, "pvs", bytes.Buffer{}, nil),
 		// ...then tears down the just-provisioned loop + file.
@@ -2683,7 +2683,7 @@ func TestExtendFileDevicesIfNeeded_DoesNotRollBackLoopThatBecamePV(t *testing.T)
 		mc.EXPECT().CreateFileDevice(gomock.Any(), path, fd.Size.Value()).Return("fallocate ...", nil),
 		mc.EXPECT().SetupLoopDevice(gomock.Any(), path).Return("losetup --find ...", "/dev/loop4", nil),
 		mc.EXPECT().SetLoopDirectIO(gomock.Any(), "/dev/loop4").Return("losetup --direct-io=on ...", nil),
-		mc.EXPECT().CreatePV(gomock.Any(), "/dev/loop4").Return("pvcreate ...", errors.New("fd leaked on lvm invocation")),
+		mc.EXPECT().CreatePV(gomock.Any(), gomock.Any(), "/dev/loop4").Return("pvcreate ...", errors.New("fd leaked on lvm invocation")),
 		// The pvcreate actually wrote the PV label despite the error, so the
 		// authoritative pvs list reports /dev/loop4 as a PV of the VG.
 		mc.EXPECT().GetAllPVs(gomock.Any()).Return(

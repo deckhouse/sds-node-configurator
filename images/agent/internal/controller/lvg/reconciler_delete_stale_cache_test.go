@@ -67,7 +67,7 @@ func (f *staleCacheFixture) expectTeardown() {
 	gomock.InOrder(
 		f.mc.EXPECT().GetAllVGs(gomock.Any()).Return([]internal.VGData{{VGName: "data-vg", VGUUID: "vg-uuid"}}, "vgs", bytes.Buffer{}, nil),
 		f.mc.EXPECT().RemoveVG("data-vg").Return("vgremove", nil),
-		f.mc.EXPECT().RemovePV([]string{"/dev/loop3"}).Return("pvremove", nil),
+		f.mc.EXPECT().RemovePV("data-vg", []string{"/dev/loop3"}).Return("pvremove", nil),
 		f.mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/loop3"}).Return("udevadm trigger", nil),
 		f.mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), f.path).Return("losetup -j", "/dev/loop3", nil),
 		f.mc.EXPECT().DetachLoopDevice(gomock.Any(), "/dev/loop3").Return("losetup -d", nil),

@@ -80,6 +80,8 @@ func (l *Locks) PotentialDataBytes(vgName, poolName string) (int64, bool) {
 	return (*src).PotentialDataBytes(vgName, poolName)
 }
 
+// Lock waits for the thin pool. The one who had it may have left an LVM command running,
+// so ErrLVMChangePending is returned then: the size of the pool is not known yet.
 func (l *Locks) Lock(ctx context.Context, vgName, poolName string) (func(), error) {
 	k := key{vgName: vgName, poolName: poolName}
 
@@ -103,12 +105,17 @@ func (l *Locks) Lock(ctx context.Context, vgName, poolName string) (func(), erro
 	}
 
 	var once sync.Once
-	return func() {
+	unlock := func() {
 		once.Do(func() {
 			<-e.held
 			l.forget(k, e)
 		})
-	}, nil
+	}
+	if err := utils.LVMChangePending(vgName); err != nil {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
 }
 
 func (l *Locks) forget(k key, e *entry) {

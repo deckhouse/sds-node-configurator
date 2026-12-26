@@ -333,7 +333,7 @@ func (r *Reconciler) growFileDevice(
 
 	start := time.Now()
 	resizeCmd, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) (string, error) {
-		return r.commands.ResizePV(ctx, loopDev)
+		return r.commands.ResizePV(ctx, lvg.Spec.ActualVGNameOnTheNode, loopDev)
 	})
 	r.metrics.UtilsCommandsDuration(ReconcilerName, "pvresize").Observe(r.metrics.GetEstimatedTimeInSeconds(start))
 	r.metrics.UtilsCommandsExecutionCount(ReconcilerName, "pvresize").Inc()
@@ -705,7 +705,7 @@ func (v *pvView) contains(path string) bool {
 // (pvLoopStateUnknown) is treated like a match: running pvcreate over a device
 // that may already be a PV fails and wedges VGConfigurationApplied, while skipping
 // it costs nothing — vgcreate/vgextend initialize a device that is not yet a PV.
-func (r *Reconciler) createPVIfNeeded(ctx context.Context, pvs *pvView, caller, path string) error {
+func (r *Reconciler) createPVIfNeeded(ctx context.Context, pvs *pvView, vgName, caller, path string) error {
 	if pvs.contains(path) {
 		r.log.Info(fmt.Sprintf("[%s] %s is already a PV; skipping pvcreate", caller, path))
 		return nil
@@ -725,7 +725,7 @@ func (r *Reconciler) createPVIfNeeded(ctx context.Context, pvs *pvView, caller, 
 
 	start := time.Now()
 	command, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) (string, error) {
-		return r.commands.CreatePV(ctx, path)
+		return r.commands.CreatePV(ctx, vgName, path)
 	})
 	r.metrics.UtilsCommandsDuration(ReconcilerName, "pvcreate").Observe(r.metrics.GetEstimatedTimeInSeconds(start))
 	r.metrics.UtilsCommandsExecutionCount(ReconcilerName, "pvcreate").Inc()

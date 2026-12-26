@@ -300,6 +300,9 @@ func (r *Reconciler) deleteLVIfNeeded(ctx context.Context, vgName string, llv *v
 
 	cmd, err := r.commands.RemoveLV(vgName, lvName)
 	log.Debug(fmt.Sprintf("runs cmd: %s", cmd))
+	if errors.Is(err, utils.ErrLVMChangePending) {
+		return true, holdDeletion("LV %s of VG %s is not removed yet: %s", lvName, vgName, utils.ErrLVMChangePending)
+	}
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to remove LV %s from VG %s", lvName, vgName), logger.Err(err))
 		return true, err

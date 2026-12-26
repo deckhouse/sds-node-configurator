@@ -18,6 +18,7 @@ package lvg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -168,9 +169,12 @@ func (r *Reconciler) releaseLostBlockDevices(ctx context.Context, lvg *v1alpha1.
 		}
 		r.forgetReleaseSighting(key)
 		view, viewErr = nil, nil
-		if err := r.reducePV(ctx, vgName, a.pvName); err != nil {
+		if err := r.reducePV(ctx, vgName, internal.PVData{PVName: a.pvName, PVUuid: a.pvUUID}); err != nil {
 			log.Error(fmt.Sprintf("unable to release the BlockDevice %s from VG %s of the LVMVolumeGroup %s", name, vgName, lvg.Name), logger.Err(err))
 			notes = append(notes, fmt.Sprintf("%s: unable to remove its Physical Volume %s from VG %s: %s", name, a.pvName, vgName, err.Error()))
+			if errors.Is(err, utils.ErrLVMChangePending) {
+				break
+			}
 			continue
 		}
 		released = true
@@ -226,30 +230,36 @@ func (r *Reconciler) readLVM(ctx context.Context, fresh bool) (lvmView, error) {
 	return lvmView{pvs: pvs, vgs: vgs, lvs: lvs}, nil
 }
 
-func (r *Reconciler) reducePV(ctx context.Context, vgName, pvName string) error {
+func (r *Reconciler) reducePV(ctx context.Context, vgName string, pv internal.PVData) error {
 	start := time.Now()
 	command, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) (string, error) {
-		return r.commands.ReduceVG(ctx, vgName, pvName)
+		return r.commands.ReduceVG(ctx, vgName, pv.PVName)
 	})
 	r.metrics.UtilsCommandsDuration(ReconcilerName, "vgreduce").Observe(r.metrics.GetEstimatedTimeInSeconds(start))
 	r.metrics.UtilsCommandsExecutionCount(ReconcilerName, "vgreduce").Inc()
 	r.log.Debug(command)
 	if err != nil {
 		r.metrics.UtilsCommandsErrorsCount(ReconcilerName, "vgreduce").Inc()
+		if errors.Is(err, utils.ErrLVMChangePending) {
+			r.rememberFreedPVs(vgName, []internal.PVData{pv})
+		}
 		return err
 	}
 
 	start = time.Now()
-	command, err = r.commands.RemovePV([]string{pvName})
+	command, err = r.commands.RemovePV(vgName, []string{pv.PVName})
 	r.metrics.UtilsCommandsDuration(ReconcilerName, "pvremove").Observe(r.metrics.GetEstimatedTimeInSeconds(start))
 	r.metrics.UtilsCommandsExecutionCount(ReconcilerName, "pvremove").Inc()
 	r.log.Debug(command)
 	if err != nil {
 		r.metrics.UtilsCommandsErrorsCount(ReconcilerName, "pvremove").Inc()
+		if errors.Is(err, utils.ErrLVMChangePending) {
+			r.rememberFreedPVs(vgName, []internal.PVData{pv})
+		}
 		return err
 	}
 
-	r.triggerUdevForPaths(ctx, []string{pvName})
+	r.triggerUdevForPaths(ctx, []string{pv.PVName})
 	return nil
 }
 

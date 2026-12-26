@@ -179,7 +179,7 @@ func TestGrowFileDevicesIfNeeded_ShareFollowsTheFilesystem(t *testing.T) {
 		mc.EXPECT().GetFileUsage(gomock.Any(), path).Return("stat", internal.FileUsage{Length: 40 * gibibyte, AllocatedBytes: 40 * gibibyte}, nil),
 		mc.EXPECT().AllocateFileRange(gomock.Any(), path, 40*gibibyte, 40*gibibyte).Return("fallocate -o -l", nil),
 		mc.EXPECT().SetLoopCapacity(gomock.Any(), "/dev/loop0").Return("losetup -c", nil),
-		mc.EXPECT().ResizePV(gomock.Any(), "/dev/loop0").Return("pvresize", nil),
+		mc.EXPECT().ResizePV(gomock.Any(), gomock.Any(), "/dev/loop0").Return("pvresize", nil),
 	)
 
 	assert.NoError(t, r.growFileDevicesIfNeeded(context.Background(),

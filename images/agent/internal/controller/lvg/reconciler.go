@@ -126,6 +126,10 @@ type Reconciler struct {
 	// utils.HostNsenterCanonicalResolver; overridable in tests.
 	resolver utils.CanonicalPathResolver
 
+	// freedPVs are the PVs ([]internal.PVData), by the VG name, that a command left
+	// running at its deadline takes out of the VG or wipes: see wipeFreedPVs.
+	freedPVs sync.Map
+
 	// aliasResolveFailures counts, per LVG name, how many consecutive
 	// extendFileDevicesIfNeeded rounds made no progress purely because
 	// alias-form PV names could not be resolved. It escalates the condition
@@ -318,6 +322,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, request controller.Reconcile
 			log.Info(fmt.Sprintf("the deletion of the LVMVolumeGroup %s waits for the finalizers %s", lvg.Name, strings.Join(foreign, ", ")))
 			return controller.Result{}, nil
 		}
+	}
+
+	if waiting, err := r.waitForPendingChange(ctx, lvg); err != nil {
+		return controller.Result{}, err
+	} else if waiting {
+		return controller.Result{RequeueAfter: r.requeueInterval()}, nil
 	}
 
 	// this case handles the situation when a user decides to remove LVMVolumeGroup resource without created VG
@@ -2307,7 +2317,7 @@ func (r *Reconciler) resizePVIfNeeded(ctx context.Context, lvg *v1alpha1.LVMVolu
 
 				start := time.Now()
 				cmd, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) (string, error) {
-					return r.commands.ResizePV(ctx, d.Path)
+					return r.commands.ResizePV(ctx, lvg.Spec.ActualVGNameOnTheNode, d.Path)
 				})
 				r.metrics.UtilsCommandsDuration(ReconcilerName, "pvresize").Observe(r.metrics.GetEstimatedTimeInSeconds(start))
 				r.metrics.UtilsCommandsExecutionCount(ReconcilerName, "pvresize").Inc()
@@ -2457,6 +2467,17 @@ func (r *Reconciler) deleteVGIfExist(ctx context.Context, vgName string) error {
 		return err
 	}
 
+	var (
+		freed       []internal.PVData
+		pvsToRemove []string
+	)
+	for _, pv := range pvs {
+		if pv.VGName == vgName {
+			freed = append(freed, pv)
+			pvsToRemove = append(pvsToRemove, pv.PVName)
+		}
+	}
+
 	start := time.Now()
 	command, err := r.commands.RemoveVG(vgName)
 	r.metrics.UtilsCommandsDuration(ReconcilerName, "vgremove").Observe(r.metrics.GetEstimatedTimeInSeconds(start))
@@ -2465,25 +2486,25 @@ func (r *Reconciler) deleteVGIfExist(ctx context.Context, vgName string) error {
 	if err != nil {
 		r.metrics.UtilsCommandsErrorsCount(ReconcilerName, "vgremove").Inc()
 		r.log.Error("RemoveVG "+command, logger.Err(err))
+		if errors.Is(err, utils.ErrLVMChangePending) {
+			r.rememberFreedPVs(vgName, freed)
+		}
 		return err
 	}
 	r.sdsCache.RemoveVG(vg.VGUUID)
 	log.Debug(fmt.Sprintf("VG %s was successfully deleted from the node", vgName))
-	var pvsToRemove []string
-	for _, pv := range pvs {
-		if pv.VGName == vgName {
-			pvsToRemove = append(pvsToRemove, pv.PVName)
-		}
-	}
 
 	start = time.Now()
-	command, err = r.commands.RemovePV(pvsToRemove)
+	command, err = r.commands.RemovePV(vgName, pvsToRemove)
 	r.metrics.UtilsCommandsDuration(ReconcilerName, "pvremove").Observe(r.metrics.GetEstimatedTimeInSeconds(start))
 	r.metrics.UtilsCommandsExecutionCount(ReconcilerName, "pvremove").Inc()
 	r.log.Debug(command)
 	if err != nil {
 		r.metrics.UtilsCommandsErrorsCount(ReconcilerName, "pvremove").Inc()
 		r.log.Error("RemovePV "+command, logger.Err(err))
+		if errors.Is(err, utils.ErrLVMChangePending) {
+			r.rememberFreedPVs(vgName, freed)
+		}
 		return err
 	}
 	log.Debug(fmt.Sprintf("successfully delete PVs of VG %s from the node", vgName))
@@ -2520,7 +2541,7 @@ func (r *Reconciler) extendVGComplex(ctx context.Context, pvs *pvView, extendPVs
 		pvs = r.newPVView(ctx, "ExtendVGComplex")
 	}
 	for _, pvPath := range extendPVs {
-		if err := r.createPVIfNeeded(ctx, pvs, "ExtendVGComplex", pvPath); err != nil {
+		if err := r.createPVIfNeeded(ctx, pvs, vgName, "ExtendVGComplex", pvPath); err != nil {
 			return err
 		}
 	}
@@ -2668,7 +2689,7 @@ func (r *Reconciler) createVGComplex(ctx context.Context, lvg *v1alpha1.LVMVolum
 
 	existingPVs := r.newPVView(ctx, "CreateVGComplex")
 	for _, path := range paths {
-		if err := r.createPVIfNeeded(ctx, existingPVs, "CreateVGComplex", path); err != nil {
+		if err := r.createPVIfNeeded(ctx, existingPVs, lvg.Spec.ActualVGNameOnTheNode, "CreateVGComplex", path); err != nil {
 			return err
 		}
 	}
@@ -2743,23 +2764,13 @@ func (r *Reconciler) updateVGTagIfNeeded(
 		}
 
 		start := time.Now()
-		cmd, err := r.commands.VGChangeDelTag(ctx, vg.VGName, fmt.Sprintf("%s=%s", internal.LVMVolumeGroupTag, tagName))
+		cmd, err := r.commands.VGChangeReplaceTag(ctx, vg.VGName,
+			fmt.Sprintf("%s=%s", internal.LVMVolumeGroupTag, tagName), fmt.Sprintf("%s=%s", internal.LVMVolumeGroupTag, lvg.Name))
 		r.metrics.UtilsCommandsDuration(ReconcilerName, "vgchange").Observe(r.metrics.GetEstimatedTimeInSeconds(start))
 		r.metrics.UtilsCommandsExecutionCount(ReconcilerName, "vgchange").Inc()
 		log.Debug(fmt.Sprintf("exec cmd: %s", cmd))
 		if err != nil {
-			log.Error(fmt.Sprintf("unable to delete LVMVolumeGroupTag: %s=%s, vg: %s", internal.LVMVolumeGroupTag, tagName, vg.VGName), logger.Err(err))
-			r.metrics.UtilsCommandsErrorsCount(ReconcilerName, "vgchange").Inc()
-			return false, err
-		}
-
-		start = time.Now()
-		cmd, err = r.commands.VGChangeAddTag(ctx, vg.VGName, fmt.Sprintf("%s=%s", internal.LVMVolumeGroupTag, lvg.Name))
-		r.metrics.UtilsCommandsDuration(ReconcilerName, "vgchange").Observe(r.metrics.GetEstimatedTimeInSeconds(start))
-		r.metrics.UtilsCommandsExecutionCount(ReconcilerName, "vgchange").Inc()
-		log.Debug(fmt.Sprintf("exec cmd: %s", cmd))
-		if err != nil {
-			log.Error(fmt.Sprintf("unable to add LVMVolumeGroupTag: %s=%s, vg: %s", internal.LVMVolumeGroupTag, lvg.Name, vg.VGName), logger.Err(err))
+			log.Error(fmt.Sprintf("unable to replace LVMVolumeGroupTag: %s=%s with %s, vg: %s", internal.LVMVolumeGroupTag, tagName, lvg.Name, vg.VGName), logger.Err(err))
 			r.metrics.UtilsCommandsErrorsCount(ReconcilerName, "vgchange").Inc()
 			return false, err
 		}

@@ -354,10 +354,14 @@ func (s *scanner) fillTheCache(ctx context.Context, log logger.Logger, cache *ca
 	for _, command := range []string{"pvs", "vgs", "lvs"} {
 		metrics.SetLVMScanOutstanding(command, utils.ScanOutstanding(command))
 	}
+	for _, command := range utils.LVMChangeCommands {
+		metrics.SetLVMChangeOutstanding(command, utils.ChangeOutstanding(command))
+	}
 
 	// the scan operations order is very important as it guarantees the consistent and reliable data from the node
 	realClock := clock.RealClock{}
 	now := time.Now()
+	started := now
 	lvs, lvsErr, err := s.scanLVs(ctx, log, cfg)
 	log.Trace(fmt.Sprintf("LVS command runs for: %s", realClock.Since(now).String()))
 	if err != nil {
@@ -503,6 +507,7 @@ func (s *scanner) fillTheCache(ctx context.Context, log logger.Logger, cache *ca
 	cache.StorePVs(pvs, pvsErr)
 	cache.StoreVGs(vgs, vgsErr)
 	cache.StoreLVs(lvs, lvsErr)
+	utils.ConfirmLVMRead(started)
 	log.Debug("successfully filled the cache")
 	cache.PrintTheCache(log)
 

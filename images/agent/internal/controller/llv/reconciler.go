@@ -322,6 +322,16 @@ func (r *Reconciler) Reconcile(
 		reconcileLog.Debug(fmt.Sprintf("no need to add the finalizer %s to the LVMLogicalVolume %s", internal.SdsNodeConfiguratorFinalizer, llv.Name))
 	}
 
+	// The cache does not have the outcome of an unfinished change yet.
+	if err := utils.LVMChangePending(lvg.Spec.ActualVGNameOnTheNode); err != nil {
+		if llv.DeletionTimestamp != nil {
+			r.reportHeldDeletion(ctx, llv, err)
+		} else if err := r.reportPendingChange(ctx, llv, err); err != nil {
+			return controller.Result{}, err
+		}
+		return controller.Result{RequeueAfter: r.cfg.VolumeGroupScanInterval}, nil
+	}
+
 	if vgs, _ := r.sdsCache.GetVGs(); llv.DeletionTimestamp == nil && utils.VGTakenBack(lvg, vgs) {
 		message := utils.VGTakenBackMessage(lvg)
 		reconcileLog.Warn(fmt.Sprintf("the LVMLogicalVolume %s is not served: %s", llv.Name, message))
@@ -370,7 +380,11 @@ func (r *Reconciler) Reconcile(
 	shouldRequeue, err := r.ReconcileLVMLogicalVolume(ctx, llv, lvg)
 	if err != nil {
 		reconcileLog.Error(fmt.Sprintf("an error occurred while reconciling the LVMLogicalVolume: %s", llv.Name), logger.Err(err))
-		if !errors.Is(err, errAlreadyRunning) && !errors.Is(err, errCleanupSameAsPreviouslyFailed) {
+		if errors.Is(err, utils.ErrLVMChangePending) {
+			if err := r.reportPendingChange(ctx, llv, err); err != nil {
+				return controller.Result{}, err
+			}
+		} else if !errors.Is(err, errAlreadyRunning) && !errors.Is(err, errCleanupSameAsPreviouslyFailed) {
 			updErr := r.llvCl.UpdatePhaseIfNeeded(ctx, llv, v1alpha1.PhaseFailed, err.Error())
 			if updErr != nil {
 				reconcileLog.Error(fmt.Sprintf("unable to update the LVMLogicalVolume %s", llv.Name), logger.Err(updErr))
@@ -385,6 +399,23 @@ func (r *Reconciler) Reconcile(
 
 	reconcileLog.Info(fmt.Sprintf("successfully ended reconciliation of the LVMLogicalVolume %s", llv.Name))
 	return controller.Result{}, nil
+}
+
+// reportPendingChange explains the wait on a volume that is being created or resized.
+// It is not a failure of the volume, and one that is ready has nothing to wait for.
+func (r *Reconciler) reportPendingChange(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, pending error) error {
+	phase := v1alpha1.PhasePending
+	if llv.Status != nil && llv.Status.Phase != "" {
+		phase = llv.Status.Phase
+	}
+	if phase != v1alpha1.PhasePending && phase != v1alpha1.PhaseResizing {
+		return nil
+	}
+	var reason *utils.PendingChangeError
+	if errors.As(pending, &reason) {
+		pending = reason
+	}
+	return r.llvCl.UpdatePhaseIfNeeded(ctx, llv, phase, pending.Error())
 }
 
 func (r *Reconciler) ReconcileLVMLogicalVolume(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, lvg *v1alpha1.LVMVolumeGroup) (bool, error) {

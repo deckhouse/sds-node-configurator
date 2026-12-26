@@ -157,7 +157,7 @@ func run() int {
 	log.Info("successfully created kubernetes manager")
 
 	metrics := monitoring.GetMetrics(cfgParams.NodeName)
-	commands := utils.NewCommands()
+	commands := utils.NewCommandsWithDeadline(cfgParams.CmdDeadlineDuration)
 	clusterTag := utils.ClusterTag(cfgParams.ClusterUUID)
 	vgOwners := utils.NewVGOwnershipSource(log, cfgParams.NodeName, clusterTag, cfgParams.CmdDeadlineDuration, mgr.GetClient(), mgr.GetAPIReader())
 

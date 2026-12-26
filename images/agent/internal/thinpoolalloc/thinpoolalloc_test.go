@@ -31,6 +31,7 @@ import (
 	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
 type listerFunc func(vgName string) ([]internal.LVData, string, bytes.Buffer, error)
@@ -145,4 +146,24 @@ func TestLocksSerializeOnePoolOnly(t *testing.T) {
 		t.Fatal("the waiter did not get the released pool")
 	}
 	assert.Zero(t, locks.Len())
+}
+
+// It was free of unfinished commands when the wait began.
+func TestLock_RefusesAfterThePreviousHolderLeftACommandRunning(t *testing.T) {
+	const vgName = "locks-pending-vg"
+	locks := &Locks{}
+	unlock, err := locks.Lock(context.Background(), vgName, "pool")
+	require.NoError(t, err)
+
+	got := make(chan error, 1)
+	go func() {
+		_, err := locks.Lock(context.Background(), vgName, "pool")
+		got <- err
+	}()
+	finish, confirm := utils.AbandonLVMChangeForTest("lvcreate", vgName)
+	defer func() { finish(); confirm() }()
+	unlock()
+
+	require.ErrorIs(t, <-got, utils.ErrLVMChangePending)
+	assert.Zero(t, locks.Len(), "the lock is let go")
 }

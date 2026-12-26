@@ -164,6 +164,9 @@ func (r *Reconciler) confirmLVIsGone(ctx context.Context, llv *v1alpha1.LVMLogic
 		return false, holdDeletion("the LVMVolumeGroup %s does not exist, and the status does not say in which Volume Group LV %s was, so nothing can confirm that it is gone. Create the LVMVolumeGroup for its Volume Group again to finish the deletion", lvgName, lvName)
 	}
 
+	if err := utils.LVMChangePending(vgName); err != nil {
+		return false, holdDeletion("%s", err.Error())
+	}
 	vgFound, data, err := r.readLVFromNode(ctx, vgName, "", lvName)
 	if err != nil {
 		return false, r.unreadableLVM(err)

@@ -185,6 +185,12 @@ func (r *Reconciler) ReconcileLVMLogicalVolumeExtension(
 		return false
 	}
 
+	// The cache does not have the outcome of an unfinished change yet.
+	if err := utils.LVMChangePending(lvg.Spec.ActualVGNameOnTheNode); err != nil {
+		log.Warn(fmt.Sprintf("the LVMLogicalVolumes of the LVMVolumeGroup %s are not extended yet: %s", lvg.Name, err))
+		return true
+	}
+
 	shouldRetry := false
 	for _, llv := range llvs {
 		log.Info(fmt.Sprintf("starts to reconcile the LVMLogicalVolume %s", llv.Name))
@@ -370,6 +376,9 @@ func (r *Reconciler) extendLV(
 	cmd, err = r.commands.ExtendLV(size.Value(), lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode)
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to extend LV %s of the LVMLogicalVolume %s, cmd: %s", llv.Spec.ActualLVNameOnTheNode, llv.Name, cmd), logger.Err(err))
+		if errors.Is(err, utils.ErrLVMChangePending) {
+			return "", err
+		}
 		return fmt.Sprintf("unable to extend LV, err: %s", err.Error()), nil
 	}
 

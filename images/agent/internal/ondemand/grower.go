@@ -18,6 +18,7 @@ package ondemand
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -506,6 +507,9 @@ func (g *Grower) inspect(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup) *tar
 
 // refresh reads the pool, the file and the metadata target of t afresh.
 func (g *Grower) refresh(ctx context.Context, t *target) error {
+	if err := utils.LVMChangePending(t.vgName); err != nil {
+		return err
+	}
 	usage, err := utils.RunWithTimeout(ctx, stepTimeout, func(ctx context.Context) (internal.ThinPoolUsage, error) {
 		return g.commands.GetThinPoolUsage(ctx, t.vgName, t.poolName)
 	})
@@ -607,6 +611,9 @@ func (g *Grower) serve(ctx context.Context, t *target, b Budget) (string, Issue)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", Issue{}
+		}
+		if errors.Is(err, utils.ErrLVMChangePending) {
+			return resultError, blockedByError(t, err)
 		}
 		return resultError, Issue{internal.ReasonFileDeviceGrowthBlocked,
 			fmt.Sprintf("the thin pool %s/%s has been locked by a volume operation for longer than %s; growth is retried on the next pass", t.vgName, t.poolName, stepTimeout)}
@@ -753,7 +760,7 @@ func (g *Grower) resizeDevice(ctx context.Context, t *target) error {
 	if err := g.run(ctx, func(ctx context.Context) (string, error) { return g.commands.SetLoopCapacity(ctx, loopDev) }); err != nil {
 		return fmt.Errorf("losetup -c: %w", err)
 	}
-	if err := g.run(ctx, func(ctx context.Context) (string, error) { return g.commands.ResizePV(ctx, loopDev) }); err != nil {
+	if err := g.run(ctx, func(ctx context.Context) (string, error) { return g.commands.ResizePV(ctx, t.vgName, loopDev) }); err != nil {
 		return fmt.Errorf("pvresize: %w", err)
 	}
 	return nil

@@ -179,7 +179,7 @@ func (f *releaseFixture) expectRelease() {
 			}
 			return "vgreduce", nil
 		}),
-		f.mc.EXPECT().RemovePV([]string{"/dev/sdb"}).Return("pvremove", nil),
+		f.mc.EXPECT().RemovePV(gomock.Any(), []string{"/dev/sdb"}).Return("pvremove", nil),
 	)
 }
 

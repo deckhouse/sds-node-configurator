@@ -326,6 +326,12 @@ var (
 		Help:      "1 while a pvs/vgs/lvs scan abandoned at its deadline is still running on the node, 0 otherwise; while it is 1 the agent does not repeat the stuck scan, be it of the whole node or of one Volume Group.",
 	}, []string{"node", "command"})
 
+	lvmChangesOutstanding = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "lvm_changes_outstanding",
+		Help:      "1 while an LVM command that changes something (lvcreate, vgextend and so on) and did not finish within CMD_DEADLINE_DURATION is still running on the node, 0 otherwise; while it is 1 the agent changes nothing else in the same Volume Group or on the same device.",
+	}, []string{"node", "command"})
+
 	lvmVolumeGroupImportRefusedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "lvm_volume_group_import_refused_total",
@@ -409,6 +415,7 @@ func init() {
 	metrics.Registry.MustRegister(unreadableMultipathMaps)
 	metrics.Registry.MustRegister(lvmScansAbandonedTotal)
 	metrics.Registry.MustRegister(lvmScansOutstanding)
+	metrics.Registry.MustRegister(lvmChangesOutstanding)
 	metrics.Registry.MustRegister(foreignLoopUdevEventsSkippedTotal)
 }
 
@@ -601,6 +608,15 @@ func (m *Metrics) SetLVMScanOutstanding(command string, outstanding bool) {
 		v = 1
 	}
 	lvmScansOutstanding.WithLabelValues(m.node, command).Set(v)
+}
+
+// SetLVMChangeOutstanding is SetLVMScanOutstanding for the commands that change LVM.
+func (m *Metrics) SetLVMChangeOutstanding(command string, outstanding bool) {
+	v := 0.0
+	if outstanding {
+		v = 1
+	}
+	lvmChangesOutstanding.WithLabelValues(m.node, command).Set(v)
 }
 
 // SetBlockDevicesMissing publishes how many of the node's BlockDevices are

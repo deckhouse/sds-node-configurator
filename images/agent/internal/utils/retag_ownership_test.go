@@ -45,13 +45,13 @@ func reTagScan(mc *mock_utils.MockCommands, vgs []internal.VGData, lvs []interna
 }
 
 func expectRetagged(t *testing.T, mc *mock_utils.MockCommands, vgName string) {
-	mc.EXPECT().LVChangeDelTag(gomock.Any(), gomock.Any(), legacyLinstorTag).
+	added := mc.EXPECT().VGChangeAddTag(gomock.Any(), vgName, managedTag).Return("vgchange --addtag", nil)
+	mc.EXPECT().LVChangeDelTag(gomock.Any(), gomock.Any(), legacyLinstorTag).After(added).
 		DoAndReturn(func(_ context.Context, lv internal.LVData, _ string) (string, error) {
 			assert.Equal(t, vgName, lv.VGName)
 			return "lvchange --deltag", nil
 		})
-	mc.EXPECT().VGChangeDelTag(gomock.Any(), vgName, legacyLinstorTag).Return("vgchange --deltag", nil)
-	mc.EXPECT().VGChangeAddTag(gomock.Any(), vgName, managedTag).Return("vgchange --addtag", nil).Times(2)
+	mc.EXPECT().VGChangeReplaceTag(gomock.Any(), vgName, legacyLinstorTag, managedTag).Return("vgchange", nil)
 }
 
 func runReTag(t *testing.T, mc *mock_utils.MockCommands, owners utils.VGOwnershipSource) error {

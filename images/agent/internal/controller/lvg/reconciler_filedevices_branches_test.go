@@ -410,7 +410,7 @@ func TestCreatePVIfNeeded_SkipsPVCreateWhenAnAliasCannotBeResolved(t *testing.T)
 		aliases: newAliasCache(),
 	}
 
-	assert.NoError(t, r.createPVIfNeeded(context.Background(), view, "test", "/dev/loop0"))
+	assert.NoError(t, r.createPVIfNeeded(context.Background(), view, "vg", "test", "/dev/loop0"))
 }
 
 // ---=== provisionFileDevices error paths ===--- //

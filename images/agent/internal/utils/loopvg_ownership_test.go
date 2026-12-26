@@ -149,14 +149,13 @@ func TestReTag_LeavesAForeignLoopBackedVGAlone(t *testing.T) {
 
 	// Only our Volume Group and its logical volume may be rewritten. Every
 	// expectation below is exact, so a call naming "guest-vg" fails the test.
-	mc.EXPECT().LVChangeDelTag(gomock.Any(), gomock.Any(), legacy).
+	added := mc.EXPECT().VGChangeAddTag(gomock.Any(), "ours", managedTag).Return("vgchange --addtag", nil)
+	mc.EXPECT().LVChangeDelTag(gomock.Any(), gomock.Any(), legacy).After(added).
 		DoAndReturn(func(_ context.Context, lv internal.LVData, _ string) (string, error) {
 			assert.Equal(t, "ours", lv.VGName, "the guest's logical volume must not be re-tagged")
 			return "lvchange --deltag", nil
 		})
-	mc.EXPECT().VGChangeDelTag(gomock.Any(), "ours", legacy).Return("vgchange --deltag", nil)
-	mc.EXPECT().VGChangeAddTag(gomock.Any(), "ours", managedTag).
-		Return("vgchange --addtag", nil).Times(2) // once from the LV pass, once from the VG pass
+	mc.EXPECT().VGChangeReplaceTag(gomock.Any(), "ours", legacy, managedTag).Return("vgchange", nil)
 
 	err := utils.ReTagForTest(context.Background(), mc, testLogger(t), monitoring.GetMetrics("test_node"), "test", ownerOf("guest-vg", "ours"), 30*time.Second)
 	assert.NoError(t, err)
