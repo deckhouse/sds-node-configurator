@@ -158,6 +158,9 @@ type LVMLogicalVolumeStatus struct {
 	// Name of the Volume Group on the node the Logical Volume resides in.
 	// +optional
 	ActualVGNameOnTheNode string `json:"actualVGNameOnTheNode,omitempty"`
+	// UUID of the Volume Group the Logical Volume resides in.
+	// +optional
+	VGUuid string `json:"vgUUID,omitempty"`
 	// Phase is derived from Conditions.
 
 	// The latest observations of the resource state. Condition type: `Ready`.

@@ -169,11 +169,11 @@ var _ = Describe("status writes against a lagging cache", func() {
 
 		llv := &v1alpha1.LVMLogicalVolume{ObjectMeta: metav1.ObjectMeta{Name: "test-llv"}}
 		Expect(api.Create(ctx, llv)).To(Succeed())
-		Expect(llvCl.UpdatePhaseToCreatedIfNeeded(ctx, llv, lvg, size)).To(Succeed())
+		Expect(llvCl.UpdatePhaseToCreatedIfNeeded(ctx, llv, lvg, size, "")).To(Succeed())
 		cache := laggingCache{Client: api, stale: llv.DeepCopy()}
 		Expect(llvCl.UpdatePhaseIfNeeded(ctx, llv, v1alpha1.PhasePending, "resizing")).To(Succeed())
 
-		Expect(repository.NewLLVClient(cache, api, logger.NewNop(), nil).UpdatePhaseToCreatedIfNeeded(ctx, llv, lvg, size)).To(Succeed())
+		Expect(repository.NewLLVClient(cache, api, logger.NewNop(), nil).UpdatePhaseToCreatedIfNeeded(ctx, llv, lvg, size, "")).To(Succeed())
 
 		got := &v1alpha1.LVMLogicalVolume{}
 		Expect(api.Get(ctx, client.ObjectKey{Name: "test-llv"}, got)).To(Succeed())

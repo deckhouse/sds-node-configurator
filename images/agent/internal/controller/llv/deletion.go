@@ -164,7 +164,7 @@ func (r *Reconciler) confirmLVIsGone(ctx context.Context, llv *v1alpha1.LVMLogic
 		return false, holdDeletion("the LVMVolumeGroup %s does not exist, and the status does not say in which Volume Group LV %s was, so nothing can confirm that it is gone. Create the LVMVolumeGroup for its Volume Group again to finish the deletion", lvgName, lvName)
 	}
 
-	vgFound, data, err := r.readLVFromNode(ctx, vgName, lvName)
+	vgFound, data, err := r.readLVFromNode(ctx, vgName, "", lvName)
 	if err != nil {
 		return false, r.unreadableLVM(err)
 	}
@@ -189,6 +189,18 @@ func (r *Reconciler) checkVGIsNotDisconnected(ctx context.Context, nodeName, vgN
 }
 
 // readLVFromNode is utils.ReadLVFromNode with the settings of the reconciler.
-func (r *Reconciler) readLVFromNode(ctx context.Context, vgName, lvName string) (vgFound bool, data *internal.LVData, err error) {
-	return utils.ReadLVFromNode(ctx, r.log, r.commands, r.cfg.CmdDeadlineDuration, vgName, "", lvName)
+func (r *Reconciler) readLVFromNode(ctx context.Context, vgName, vgUUID, lvName string) (vgFound bool, data *internal.LVData, err error) {
+	return utils.ReadLVFromNode(ctx, r.log, r.commands, r.cfg.CmdDeadlineDuration, vgName, vgUUID, lvName)
+}
+
+func (r *Reconciler) readVGs(ctx context.Context) ([]internal.VGData, error) {
+	vgs, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) ([]internal.VGData, error) {
+		vgs, cmd, _, err := r.commands.GetAllVGs(ctx)
+		r.log.Debug(cmd)
+		return vgs, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("unable to list the Volume Groups: %w", err)
+	}
+	return vgs, nil
 }

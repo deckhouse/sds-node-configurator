@@ -240,7 +240,7 @@ func (r *Reconciler) deleteLVIfNeeded(ctx context.Context, vgName string, llv *v
 	if lv == nil {
 		// The cache may be empty or behind, and the finalizer is what keeps the
 		// Logical Volume from being forgotten on the node.
-		vgFound, data, err := r.readLVFromNode(ctx, vgName, lvName)
+		vgFound, data, err := r.readLVFromNode(ctx, vgName, "", lvName)
 		if err != nil {
 			return true, r.unreadableLVM(err)
 		}

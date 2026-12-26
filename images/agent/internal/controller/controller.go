@@ -126,10 +126,13 @@ type Discoverer interface {
 	Discover(context.Context) (Result, error)
 }
 
+// AddReconciler starts reconciler for the objects of its type. watches are the other
+// reasons to reconcile one.
 func AddReconciler[T client.Object](
 	mgr manager.Manager,
 	log logger.Logger,
 	reconciler Reconciler[T],
+	watches ...source.TypedSource[reconcile.Request],
 ) error {
 	t := reflect.TypeFor[T]()
 	if t.Kind() != reflect.Pointer {
@@ -165,6 +168,12 @@ func AddReconciler[T client.Object](
 			if err := c.Watch(src); err != nil {
 				return err
 			}
+		}
+	}
+
+	for _, watch := range watches {
+		if err := c.Watch(watch); err != nil {
+			return err
 		}
 	}
 

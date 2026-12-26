@@ -130,6 +130,7 @@ func (llvCl *LLVClient) UpdatePhaseToCreatedIfNeeded(
 	llv *v1alpha1.LVMLogicalVolume,
 	lvg *v1alpha1.LVMVolumeGroup,
 	actualSize resource.Quantity,
+	vgUUID string,
 ) error {
 	log := llvCl.log
 
@@ -155,7 +156,7 @@ func (llvCl *LLVClient) UpdatePhaseToCreatedIfNeeded(
 		fresh.Status.Reason = ""
 		fresh.Status.ActualSize = actualSize
 		fresh.Status.Contiguous = contiguous
-		setLocation(fresh, lvg)
+		setLocation(fresh, lvg, vgUUID)
 		fresh.Status.ObservedGeneration = fresh.Generation
 		conditions.Set(&fresh.Status.Conditions,
 			internal.ReadyConditionForPhase(fresh.Generation, v1alpha1.PhaseCreated, "", "LVMLogicalVolume"))
@@ -178,10 +179,12 @@ func (llvCl *LLVClient) UpdateLocationIfNeeded(
 	ctx context.Context,
 	llv *v1alpha1.LVMLogicalVolume,
 	lvg *v1alpha1.LVMVolumeGroup,
+	vgUUID string,
 ) error {
 	if llv.Status != nil &&
 		llv.Status.NodeName == lvg.Spec.Local.NodeName &&
-		llv.Status.ActualVGNameOnTheNode == lvg.Spec.ActualVGNameOnTheNode {
+		llv.Status.ActualVGNameOnTheNode == lvg.Spec.ActualVGNameOnTheNode &&
+		(vgUUID == "" || llv.Status.VGUuid == vgUUID) {
 		return nil
 	}
 
@@ -192,7 +195,7 @@ func (llvCl *LLVClient) UpdateLocationIfNeeded(
 		if fresh.Status == nil {
 			fresh.Status = new(v1alpha1.LVMLogicalVolumeStatus)
 		}
-		setLocation(fresh, lvg)
+		setLocation(fresh, lvg, vgUUID)
 	})
 	if err != nil {
 		return err
@@ -210,12 +213,18 @@ func (llvCl *LLVClient) UpdateLocationIfNeeded(
 // the volume from one of the same name in the LVMVolumeGroup that took over the
 // name of its own (see utils.LLVLocationMismatch). llv is the object just read
 // from the API server, so a deletion the caller has not seen counts as well.
-func setLocation(llv *v1alpha1.LVMLogicalVolume, lvg *v1alpha1.LVMVolumeGroup) {
+//
+// vgUUID is the one LVM reports for the Logical Volume itself, or empty if it is not
+// known. The one in lvg may already be of another Volume Group of the same name.
+func setLocation(llv *v1alpha1.LVMLogicalVolume, lvg *v1alpha1.LVMVolumeGroup, vgUUID string) {
 	if utils.LLVLocationMismatch(llv, lvg) != "" {
 		return
 	}
 	llv.Status.NodeName = lvg.Spec.Local.NodeName
 	llv.Status.ActualVGNameOnTheNode = lvg.Spec.ActualVGNameOnTheNode
+	if vgUUID != "" {
+		llv.Status.VGUuid = vgUUID
+	}
 }
 
 // SetDeletingIfNeeded reports, as Ready=False with the reason Deleting, a volume

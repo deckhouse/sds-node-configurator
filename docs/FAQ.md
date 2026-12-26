@@ -180,6 +180,29 @@ The agent records the `AdoptedFromLINSTOR` Event on the LVMLogicalVolume. After 
 
 If a condition is not met, the LVMLogicalVolume gets the `Failed` phase, the Logical Volume is left alone, and the agent log says which condition it is. Check the Logical Volume and add the tag by hand as described [above](#why-does-an-lvmlogicalvolume-not-accept-an-existing-logical-volume). The same applies to LVMLogicalVolumes with other names that you create for LINSTOR volumes yourself.
 
+## Why is an LVMLogicalVolume `Failed` with "is no longer in VG"?
+
+The volume was created, and later its Logical Volume disappeared from the Volume Group: for example, the disk with its thin pool failed and `vgreduce --removemissing --force` was run, or the Logical Volume was removed or renamed by hand. The agent does not create such a volume again: the new one would be empty, and an application would take it for its own data.
+
+The agent decides so only when LVM shows the whole Volume Group and the volume is not in it. While a disk is missing, the Volume Group is not found or LVM cannot be read, the phase does not change. The same goes for a Volume Group that has been replaced by another one of the same name: its UUID is not the one in `status.vgUUID` of the volume. If the old Volume Group will not come back, delete the volume.
+
+What to do:
+
+- **The data is lost or is in a backup.** Delete the volume and create a new one. For a volume of `sds-local-volume`, stop its Pods, delete the PersistentVolumeClaim, create it again and restore the data. With the `Retain` policy, delete the PersistentVolume and the LVMLogicalVolume as well.
+- **The Logical Volume was renamed.** Give it back the name from `spec.actualLVNameOnTheNode` with `lvrename`.
+- **The Logical Volume was removed by mistake.** Stop using the Volume Group and restore its metadata with `vgcfgrestore`. This rolls back every later change in the Volume Group and does not guarantee that the data is intact.
+- **An empty volume under the same name is fine**, for example when the application replicates the data itself. Create the Logical Volume by hand with the tag of the resource and a size not less than `status.actualSize`:
+
+  ```shell
+  lvcreate -T <vg>/<thin pool> -V <size> -n <lv> --addtag storage.deckhouse.io/lvmLogicalVolumeName=<name>
+  ```
+
+  For a thick volume, use `lvcreate -L <size> -n <lv> --addtag storage.deckhouse.io/lvmLogicalVolumeName=<name> <vg>`, and add `-C y` if `spec.thick.contiguous` is `true`. The type and the thin pool must be the ones from the spec, otherwise the resource stays `Failed`.
+
+Once a Logical Volume with the right name and tag is there, the agent returns the resource to `Created` by itself.
+
+Before rolling the module back to a version without this check, deal with every volume whose Logical Volume is not on the node, including those still `Created` because the Volume Group was replaced by another one of the same name: the agent of that version creates them again, empty.
+
 ## Why is an LVMLogicalVolume not deleted?
 
 The agent removes the Logical Volume only after every other controller has removed its finalizer from the [LVMLogicalVolume](./cr.html#lvmlogicalvolume): a finalizer of another module, such as `storage.deckhouse.io/sds-local-volume-csi` of `sds-local-volume`, means the volume may still be in use. While it waits, the resource reports it in the `Ready` condition: `status: "False"`, `reason: Deleting`, and the finalizers it waits for in the message:

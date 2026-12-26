@@ -110,6 +110,9 @@ spec:
                 actualVGNameOnTheNode:
                   description: |
                     Фактическое имя группы томов на узле, в которой находится логический том.
+                vgUUID:
+                  description: |
+                    UUID группы томов, в которой находится логический том.
       subresources:
         status: {}
       additionalPrinterColumns:

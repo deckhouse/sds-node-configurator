@@ -332,6 +332,16 @@ func (r *Reconciler) Reconcile(
 		}
 	}
 
+	// Before the validation, which fails a volume for the lack of its thin pool.
+	held, err := r.holdLostVolume(ctx, llv, lvg)
+	if err != nil {
+		reconcileLog.Error(fmt.Sprintf("unable to update the LVMLogicalVolume %s", llv.Name), logger.Err(err))
+		return controller.Result{}, err
+	}
+	if held {
+		return controller.Result{RequeueAfter: r.cfg.VolumeGroupScanInterval}, nil
+	}
+
 	reconcileLog.Info(fmt.Sprintf("starts to validate the LVMLogicalVolume %s", llv.Name))
 	valid, reason := r.validateLVMLogicalVolume(llv, lvg)
 	if !valid {
@@ -391,7 +401,7 @@ func (r *Reconciler) ReconcileLVMLogicalVolume(ctx context.Context, llv *v1alpha
 				return true, err
 			}
 		}
-		if err := r.llvCl.UpdateLocationIfNeeded(ctx, llv, lvg); err != nil {
+		if err := r.llvCl.UpdateLocationIfNeeded(ctx, llv, lvg, r.cachedVGUUID(llv, lvg)); err != nil {
 			return true, err
 		}
 	}
@@ -417,6 +427,22 @@ func (r *Reconciler) reconcileLLVCreateFunc(
 
 	log.Debug(fmt.Sprintf("starts reconciliation for the LVMLogicalVolume %s", llv.Name))
 
+	// The cache may have lost the volume only after holdLostVolume looked at it, and llv
+	// itself may be older than the record of its creation.
+	fresh := &v1alpha1.LVMLogicalVolume{}
+	if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(llv), fresh); err != nil {
+		log.Error(fmt.Sprintf("the LV of the LVMLogicalVolume %s is not created until the resource can be read", llv.Name), logger.Err(err))
+		return true, nil
+	}
+	if fresh.UID != llv.UID || fresh.DeletionTimestamp != nil {
+		log.Info(fmt.Sprintf("the LVMLogicalVolume %s has been deleted meanwhile, its LV is not created", llv.Name))
+		return true, nil
+	}
+	if utils.WasLLVCreated(llv) || utils.WasLLVCreated(fresh) {
+		log.Warn(fmt.Sprintf("the LV %s of the LVMLogicalVolume %s is not found, and it is not created again", llv.Spec.ActualLVNameOnTheNode, llv.Name))
+		return true, nil
+	}
+
 	// this check prevents infinite resource updating after retries
 	if llv.Status == nil {
 		err := r.llvCl.UpdatePhaseIfNeeded(ctx, llv, v1alpha1.PhasePending, "")
@@ -439,12 +465,12 @@ func (r *Reconciler) reconcileLLVCreateFunc(
 		return true, err
 	}
 
-	actualSize, shouldRequeue, err := r.createLV(ctx, llv, lvg, llvRequestSize, alignedRequestSize)
+	created, shouldRequeue, err := r.createLV(ctx, llv, lvg, llvRequestSize, alignedRequestSize)
 	if shouldRequeue || err != nil {
 		return shouldRequeue, err
 	}
 
-	if err := r.llvCl.UpdatePhaseToCreatedIfNeeded(ctx, llv, lvg, actualSize); err != nil {
+	if err := r.llvCl.UpdatePhaseToCreatedIfNeeded(ctx, llv, lvg, created.LVSize, created.VGUuid); err != nil {
 		return true, err
 	}
 
@@ -457,18 +483,18 @@ func (r *Reconciler) createLV(
 	llv *v1alpha1.LVMLogicalVolume,
 	lvg *v1alpha1.LVMVolumeGroup,
 	llvRequestSize, alignedRequestSize resource.Quantity,
-) (resource.Quantity, bool, error) {
+) (internal.LVData, bool, error) {
 	log := r.log
 
 	sourceLVName, shouldRequeue, err := r.thinSourceLVName(ctx, llv, lvg)
 	if err != nil {
-		return resource.Quantity{}, shouldRequeue, err
+		return internal.LVData{}, shouldRequeue, err
 	}
 
 	unlock, err := r.lockThinPool(ctx, llv, lvg)
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to start creating the LV %s of the LVMLogicalVolume %s", llv.Spec.ActualLVNameOnTheNode, llv.Name), logger.Err(err))
-		return resource.Quantity{}, true, err
+		return internal.LVData{}, true, err
 	}
 	defer unlock()
 
@@ -476,7 +502,7 @@ func (r *Reconciler) createLV(
 		log.Trace(fmt.Sprintf("the LVMLogicalVolume %s, LV: %s, VG: %s, thin pool: %s, requested size: %s, aligned size: %s, source LV: %s", llv.Name, llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode, llv.Spec.Thin.PoolName, llvRequestSize.String(), alignedRequestSize.String(), sourceLVName))
 		if err := r.checkThinPoolSpace(lvg, llv.Spec.Thin.PoolName, llv.Spec.ActualLVNameOnTheNode, sourceLVName, alignedRequestSize); err != nil {
 			log.Error(fmt.Sprintf("the LV %s of the LVMLogicalVolume %s cannot be created in the thin pool %s", llv.Spec.ActualLVNameOnTheNode, llv.Name, llv.Spec.Thin.PoolName), logger.Err(err))
-			return resource.Quantity{}, true, err
+			return internal.LVData{}, true, err
 		}
 	} else {
 		freeSpace := utils.GetFreeLVGSpaceForLLV(lvg, llv)
@@ -486,7 +512,7 @@ func (r *Reconciler) createLV(
 			err = errors.New("not enough space")
 			log.Error(fmt.Sprintf("the LV %s aligned requested size %s of the LVMLogicalVolume %s is more than the actual free space %s", llv.Spec.ActualLVNameOnTheNode, alignedRequestSize.String(), llv.Name, freeSpace.String()), logger.Err(err))
 
-			return resource.Quantity{}, true, err
+			return internal.LVData{}, true, err
 		}
 	}
 
@@ -502,14 +528,14 @@ func (r *Reconciler) createLV(
 	case llv.Spec.Source.Kind == "LVMLogicalVolume", llv.Spec.Source.Kind == "LVMLogicalVolumeSnapshot":
 		if err := r.checkSourceLV(ctx, llv, lvg.Spec.ActualVGNameOnTheNode, sourceLVName); err != nil {
 			log.Error(fmt.Sprintf("the LV %s of the LVMLogicalVolume %s is not created from the LV %s", llv.Spec.ActualLVNameOnTheNode, llv.Name, sourceLVName), logger.Err(err))
-			return resource.Quantity{}, true, err
+			return internal.LVData{}, true, err
 		}
 		cmd, err = r.commands.CreateThinLogicalVolumeFromSource(llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode, sourceLVName, tags)
 	}
 	log.Debug(fmt.Sprintf("ran cmd: %s", cmd))
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to create a %s LogicalVolume for the LVMLogicalVolume %s", llv.Spec.Type, llv.Name), logger.Err(err))
-		return resource.Quantity{}, true, err
+		return internal.LVData{}, true, err
 	}
 
 	log.Info(fmt.Sprintf("successfully created LV %s in VG %s for LVMLogicalVolume resource with name: %s", llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode, llv.Name))
@@ -522,19 +548,19 @@ func (r *Reconciler) createLV(
 	log.Debug(fmt.Sprintf("ran cmd: %s", cmd))
 	if getLVErr != nil {
 		log.Warn(fmt.Sprintf("unable to get LV %s info from LVM: %s, will retry", llv.Spec.ActualLVNameOnTheNode, getLVErr.Error()))
-		return resource.Quantity{}, true, nil
+		return internal.LVData{}, true, nil
 	}
 	ownership, err := r.llvCl.LVOwnership(ctx, llv, &lvData)
 	if err != nil {
-		return resource.Quantity{}, true, err
+		return internal.LVData{}, true, err
 	}
 	if !ownership.Own {
-		return resource.Quantity{}, true, errors.New(ownership.Reason)
+		return internal.LVData{}, true, errors.New(ownership.Reason)
 	}
 	actualSize := lvData.LVSize
 	if actualSize.Value() == 0 {
 		log.Warn(fmt.Sprintf("LV %s in VG %s returned zero size from LVM, retry...", llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode))
-		return resource.Quantity{}, true, nil
+		return internal.LVData{}, true, nil
 	}
 	log.Debug(fmt.Sprintf("successfully got the LV %s actual size", llv.Spec.ActualLVNameOnTheNode))
 	log.Trace(fmt.Sprintf("the LV %s in VG: %s has actual size: %s", llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode, actualSize.String()))
@@ -548,12 +574,13 @@ func (r *Reconciler) createLV(
 
 		extendedSize, shouldRequeue, extendErr := r.extendLVToSize("reconcileLLVCreateFunc", llv, lvg, alignedRequestSize)
 		if shouldRequeue {
-			return resource.Quantity{}, true, extendErr
+			return internal.LVData{}, true, extendErr
 		}
 		actualSize = extendedSize
 	}
 
-	return actualSize, false, nil
+	lvData.LVSize = actualSize
+	return lvData, false, nil
 }
 
 func (r *Reconciler) thinSourceLVName(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, lvg *v1alpha1.LVMVolumeGroup) (string, bool, error) {
@@ -648,7 +675,7 @@ func (r *Reconciler) reconcileLLVUpdateFunc(
 	if actualSize.Value() >= alignedRequestSize.Value() {
 		log.Warn(fmt.Sprintf("the LV %s in VG %s actual size %s is already >= aligned requested size %s", llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode, actualSize.String(), alignedRequestSize.String()))
 
-		if err := r.llvCl.UpdatePhaseToCreatedIfNeeded(ctx, llv, lvg, actualSize); err != nil {
+		if err := r.llvCl.UpdatePhaseToCreatedIfNeeded(ctx, llv, lvg, actualSize, r.cachedVGUUID(llv, lvg)); err != nil {
 			return true, err
 		}
 
@@ -680,7 +707,7 @@ func (r *Reconciler) reconcileLLVUpdateFunc(
 	}
 
 	// need this here as a user might create the LLV with existing LV
-	if err := r.llvCl.UpdatePhaseToCreatedIfNeeded(ctx, llv, lvg, newActualSize); err != nil {
+	if err := r.llvCl.UpdatePhaseToCreatedIfNeeded(ctx, llv, lvg, newActualSize, r.cachedVGUUID(llv, lvg)); err != nil {
 		return true, err
 	}
 
@@ -860,6 +887,15 @@ func (r *Reconciler) removeLLVFinalizersIfExist(
 	}
 
 	return nil
+}
+
+// cachedVGUUID returns the UUID of the Volume Group the Logical Volume of llv is in, or
+// an empty string until a scan has read it.
+func (r *Reconciler) cachedVGUUID(llv *v1alpha1.LVMLogicalVolume, lvg *v1alpha1.LVMVolumeGroup) string {
+	if lv := r.sdsCache.FindLV(lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode); lv != nil {
+		return lv.Data.VGUuid
+	}
+	return ""
 }
 
 func (r *Reconciler) getLVActualSize(vgName, lvName string) resource.Quantity {

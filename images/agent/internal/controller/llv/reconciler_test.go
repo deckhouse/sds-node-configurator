@@ -871,7 +871,7 @@ func TestLVMLogicalVolumeWatcher(t *testing.T) {
 			},
 		}
 
-		err = r.llvCl.UpdatePhaseToCreatedIfNeeded(ctx, oldLLV, lvg, *newSize)
+		err = r.llvCl.UpdatePhaseToCreatedIfNeeded(ctx, oldLLV, lvg, *newSize, "")
 		if assert.NoError(t, err) {
 			newLLV := &v1alpha1.LVMLogicalVolume{}
 			err = r.cl.Get(ctx, client.ObjectKey{
@@ -909,7 +909,7 @@ func TestLVMLogicalVolumeWatcher(t *testing.T) {
 			},
 		}
 
-		if assert.NoError(t, r.llvCl.UpdateLocationIfNeeded(ctx, llv, lvg)) {
+		if assert.NoError(t, r.llvCl.UpdateLocationIfNeeded(ctx, llv, lvg, "")) {
 			got := &v1alpha1.LVMLogicalVolume{}
 			if err := r.cl.Get(ctx, client.ObjectKey{Name: llv.Name}, got); err != nil {
 				t.Fatal(err)
@@ -920,7 +920,7 @@ func TestLVMLogicalVolumeWatcher(t *testing.T) {
 			assert.Equal(t, "1Gi", got.Status.ActualSize.String())
 
 			resourceVersion := got.ResourceVersion
-			assert.NoError(t, r.llvCl.UpdateLocationIfNeeded(ctx, got, lvg))
+			assert.NoError(t, r.llvCl.UpdateLocationIfNeeded(ctx, got, lvg, ""))
 			assert.Equal(t, resourceVersion, got.ResourceVersion)
 		}
 	})
@@ -1685,7 +1685,7 @@ func TestUpdatePhaseToCreated_KeepsTheLocationOfADeletedVolume(t *testing.T) {
 
 	stale := env.llv.DeepCopy()
 	stale.DeletionTimestamp = nil
-	assert.NoError(t, env.r.llvCl.UpdatePhaseToCreatedIfNeeded(ctx, stale, env.lvg, resource.MustParse("1Gi")))
+	assert.NoError(t, env.r.llvCl.UpdatePhaseToCreatedIfNeeded(ctx, stale, env.lvg, resource.MustParse("1Gi"), ""))
 
 	got := &v1alpha1.LVMLogicalVolume{}
 	assert.NoError(t, env.cl.Get(ctx, client.ObjectKey{Name: deleteLLVName}, got))

@@ -264,6 +264,8 @@ func run() int {
 		return 1
 	}
 
+	lostVolumes := llv.NewLostVolumeFinder(mgr.GetClient(), log, sdsCache, cfgParams.NodeName)
+
 	// One discovery pass, and the only place the order of the two discoverers is
 	// stated. Everything that runs discovery runs this — the BlockDeviceFilter
 	// reconciler below and the scanner further down — so neither can run the
@@ -282,7 +284,7 @@ func run() int {
 		ctx,
 		log,
 		controller.DiscoveryPassName,
-		controller.DiscoverInOrder(rediscoverBlockDevices, rediscoverLVGs),
+		controller.DiscoverInOrder(rediscoverBlockDevices, rediscoverLVGs, lostVolumes.Discover),
 	)
 
 	err = controller.AddReconciler(
@@ -382,6 +384,7 @@ func run() int {
 			internal.NewEventRecorder(mgr, llv.ReconcilerName),
 			thinPoolCfgs.llv,
 		),
+		lostVolumes.Source(),
 	)
 	if err != nil {
 		log.Error("unable to controller.RunLVMVolumeGroupWatcherController", logger.Err(err))

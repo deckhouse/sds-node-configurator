@@ -79,10 +79,10 @@ var _ = Describe("condition Events", func() {
 		Expect(llvCl.UpdatePhaseIfNeeded(ctx, llv, v1alpha1.PhasePending, "")).To(Succeed())
 		Expect(drainEvents(fake)).To(BeEmpty(), "a volume being created is not broken")
 
-		Expect(llvCl.UpdatePhaseToCreatedIfNeeded(ctx, llv, lvg, size)).To(Succeed())
+		Expect(llvCl.UpdatePhaseToCreatedIfNeeded(ctx, llv, lvg, size, "")).To(Succeed())
 		Expect(drainEvents(fake)).To(Equal([]string{created}))
 
-		Expect(llvCl.UpdatePhaseToCreatedIfNeeded(ctx, llv, lvg, size)).To(Succeed())
+		Expect(llvCl.UpdatePhaseToCreatedIfNeeded(ctx, llv, lvg, size, "")).To(Succeed())
 		Expect(drainEvents(fake)).To(BeEmpty(), "a pass that changes nothing records nothing")
 
 		Expect(llvCl.UpdatePhaseIfNeeded(ctx, llv, v1alpha1.PhaseFailed, "lvcreate: exit status 5")).To(Succeed())
@@ -94,7 +94,7 @@ var _ = Describe("condition Events", func() {
 		Expect(llvCl.UpdatePhaseIfNeeded(ctx, llv, v1alpha1.PhaseResizing, "")).To(Succeed())
 		Expect(drainEvents(fake)).To(BeEmpty(), "a volume being resized is not broken")
 
-		Expect(llvCl.UpdatePhaseToCreatedIfNeeded(ctx, llv, lvg, size)).To(Succeed())
+		Expect(llvCl.UpdatePhaseToCreatedIfNeeded(ctx, llv, lvg, size, "")).To(Succeed())
 		Expect(drainEvents(fake)).To(Equal([]string{created}))
 
 		changed, err := llvCl.SetDeletingIfNeeded(ctx, llv, "waiting for the finalizers example.com/consumer")
