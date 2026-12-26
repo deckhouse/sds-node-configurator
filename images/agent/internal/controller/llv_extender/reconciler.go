@@ -166,6 +166,12 @@ func (r *Reconciler) ReconcileLVMLogicalVolumeExtension(
 ) bool {
 	log := r.log
 
+	// Returning the tag changes the conditions of lvg, which starts another pass.
+	if vgs, _ := r.sdsCache.GetVGs(); utils.VGTakenBack(lvg, vgs) {
+		log.Warn(fmt.Sprintf("the LVMLogicalVolumes of the LVMVolumeGroup %s are not extended: %s", lvg.Name, utils.VGTakenBackMessage(lvg)))
+		return false
+	}
+
 	log.Debug(fmt.Sprintf("tries to get LLV resources with percent size for the LVMVolumeGroup %s", lvg.Name))
 	llvs, err := r.getAllLLVsWithPercentSize(ctx, lvg.Name)
 	if err != nil {

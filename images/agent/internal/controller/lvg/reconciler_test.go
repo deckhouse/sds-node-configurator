@@ -2813,7 +2813,8 @@ func TestVGRemovalAllowed(t *testing.T) {
 
 	t.Run("no VG of that name on the node — nothing to guard, the caller no-ops", func(t *testing.T) {
 		r := withVGs(internal.VGData{VGName: "someone-else", VGUUID: "u"})
-		why, allowed := r.vgRemovalAllowed(newLVG(ourUUID))
+		vgs, _ := r.sdsCache.GetVGs()
+		why, allowed := vgRemovalAllowed(newLVG(ourUUID), vgs)
 		assert.True(t, allowed, why)
 	})
 
@@ -2822,7 +2823,8 @@ func TestVGRemovalAllowed(t *testing.T) {
 			VGName: vgName, VGUUID: ourUUID,
 			VGTags: "storage.deckhouse.io/enabled=true,storage.deckhouse.io/lvmVolumeGroupName=" + lvgName,
 		})
-		why, allowed := r.vgRemovalAllowed(newLVG(ourUUID))
+		vgs, _ := r.sdsCache.GetVGs()
+		why, allowed := vgRemovalAllowed(newLVG(ourUUID), vgs)
 		assert.True(t, allowed, why)
 	})
 
@@ -2833,7 +2835,8 @@ func TestVGRemovalAllowed(t *testing.T) {
 			VGName: vgName, VGUUID: "uuid-theirs",
 			VGTags: "storage.deckhouse.io/enabled=true,storage.deckhouse.io/lvmVolumeGroupName=lvg-someone-else",
 		})
-		why, allowed := r.vgRemovalAllowed(newLVG(""))
+		vgs, _ := r.sdsCache.GetVGs()
+		why, allowed := vgRemovalAllowed(newLVG(""), vgs)
 		assert.False(t, allowed)
 		assert.Contains(t, why, "lvg-someone-else")
 	})
@@ -2842,7 +2845,8 @@ func TestVGRemovalAllowed(t *testing.T) {
 	// node's on the next, so a stale resource must not remove it when the LUN arrives.
 	t.Run("a different VG under the same name is left alone", func(t *testing.T) {
 		r := withVGs(internal.VGData{VGName: vgName, VGUUID: "uuid-a-different-vg"})
-		why, allowed := r.vgRemovalAllowed(newLVG(ourUUID))
+		vgs, _ := r.sdsCache.GetVGs()
+		why, allowed := vgRemovalAllowed(newLVG(ourUUID), vgs)
 		assert.False(t, allowed)
 		assert.Contains(t, why, "uuid-a-different-vg")
 		assert.Contains(t, why, ourUUID)
@@ -2853,7 +2857,8 @@ func TestVGRemovalAllowed(t *testing.T) {
 			internal.VGData{VGName: vgName, VGUUID: ourUUID},
 			internal.VGData{VGName: vgName, VGUUID: "uuid-the-guests"},
 		)
-		why, allowed := r.vgRemovalAllowed(newLVG(ourUUID))
+		vgs, _ := r.sdsCache.GetVGs()
+		why, allowed := vgRemovalAllowed(newLVG(ourUUID), vgs)
 		assert.False(t, allowed)
 		assert.Contains(t, why, "answer to this name")
 	})
@@ -2863,8 +2868,17 @@ func TestVGRemovalAllowed(t *testing.T) {
 	// as a status has nothing to compare a UUID against.
 	t.Run("an untagged VG is still removed", func(t *testing.T) {
 		r := withVGs(internal.VGData{VGName: vgName, VGUUID: ourUUID})
-		why, allowed := r.vgRemovalAllowed(newLVG(""))
+		vgs, _ := r.sdsCache.GetVGs()
+		why, allowed := vgRemovalAllowed(newLVG(""), vgs)
 		assert.True(t, allowed, why)
+	})
+
+	t.Run("a VG this resource served without the module's tag now is left alone", func(t *testing.T) {
+		r := withVGs(internal.VGData{VGName: vgName, VGUUID: ourUUID, VGTags: internal.LVMVolumeGroupTag + "=" + lvgName})
+		vgs, _ := r.sdsCache.GetVGs()
+		why, allowed := vgRemovalAllowed(newLVG(ourUUID), vgs)
+		assert.False(t, allowed)
+		assert.Contains(t, why, internal.LVMTags[0])
 	})
 
 	t.Run("a managed VG with no name tag is still removed", func(t *testing.T) {
@@ -2872,7 +2886,8 @@ func TestVGRemovalAllowed(t *testing.T) {
 			VGName: vgName, VGUUID: ourUUID,
 			VGTags: "storage.deckhouse.io/enabled=true",
 		})
-		why, allowed := r.vgRemovalAllowed(newLVG(ourUUID))
+		vgs, _ := r.sdsCache.GetVGs()
+		why, allowed := vgRemovalAllowed(newLVG(ourUUID), vgs)
 		assert.True(t, allowed, why)
 	})
 }

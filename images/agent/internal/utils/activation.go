@@ -84,7 +84,8 @@ func FilterVGsByTag(vgs []internal.VGData, tags []string) []internal.VGData {
 	filtered := make([]internal.VGData, 0, len(vgs))
 	for _, vg := range vgs {
 		for _, tag := range tags {
-			if strings.Contains(vg.VGTags, tag) {
+			// The current tag is matched as a whole, like everywhere else.
+			if HasManagedTag(vg.VGTags) || (tag != internal.LVMTags[0] && strings.Contains(vg.VGTags, tag)) {
 				filtered = append(filtered, vg)
 				break
 			}

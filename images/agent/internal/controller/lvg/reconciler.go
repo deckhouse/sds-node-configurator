@@ -109,12 +109,13 @@ func alignThinPoolSizeForValidation(specSize string, requested, extentSize resou
 }
 
 type Reconciler struct {
-	cl        client.Client
+	cl      client.Client
+	log     logger.Logger
+	lvgCl   *repository.LVGClient
+	bdCl    *repository.BDClient
+	bdAPICl *repository.BDClient
+	// apiReader is for what a deletion must not take from a cache that lags behind.
 	apiReader client.Reader
-	log       logger.Logger
-	lvgCl     *repository.LVGClient
-	bdCl      *repository.BDClient
-	bdAPICl   *repository.BDClient
 	metrics   *monitoring.Metrics
 	sdsCache  *cache.Cache
 	cfg       ReconcilerConfig
@@ -223,9 +224,8 @@ func NewReconciler(
 		thinPools = &thinpoolalloc.Locks{}
 	}
 	return &Reconciler{
-		cl:        cl,
-		apiReader: bdAPIReader,
-		log:       log.Named(ReconcilerName),
+		cl:  cl,
+		log: log.Named(ReconcilerName),
 		lvgCl: repository.NewLVGClient(
 			cl,
 			bdAPIReader,
@@ -237,6 +237,7 @@ func NewReconciler(
 		),
 		bdCl:                 repository.NewBDClient(cl, metrics),
 		bdAPICl:              repository.NewBDClient(bdAPIReader, metrics),
+		apiReader:            bdAPIReader,
 		metrics:              metrics,
 		sdsCache:             sdsCache,
 		cfg:                  cfg,
@@ -393,6 +394,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, request controller.Reconcile
 		message := fmt.Sprintf("VG %s on the node %s is already described by the LVMVolumeGroup %s; this resource is not served, delete it",
 			lvg.Spec.ActualVGNameOnTheNode, lvg.Spec.Local.NodeName, serving)
 		log.Warn(fmt.Sprintf("the LVMVolumeGroup %s duplicates the LVMVolumeGroup %s", lvg.Name, serving))
+		if err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonValidationFailed, message); err != nil {
+			log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
+			return controller.Result{}, err
+		}
+		return controller.Result{RequeueAfter: r.requeueInterval()}, nil
+	}
+
+	if vgs, _ := r.sdsCache.GetVGs(); utils.VGTakenBack(lvg, vgs) {
+		message := utils.VGTakenBackMessage(lvg)
+		log.Warn(fmt.Sprintf("the LVMVolumeGroup %s is not served: %s", lvg.Name, message))
 		if err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonValidationFailed, message); err != nil {
 			log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
 			return controller.Result{}, err
@@ -660,22 +671,47 @@ func (r *Reconciler) reconcileLVGDeleteFunc(ctx context.Context, lvg *v1alpha1.L
 	// before anything is removed. When it is not, the resource still goes away — it
 	// is a leftover and the operator asked for it to be deleted — but the storage
 	// stays and the condition says so.
-	if why, allowed := r.vgRemovalAllowed(lvg); !allowed {
+	vgs, _ := r.sdsCache.GetVGs()
+	why, allowed := vgRemovalAllowed(lvg, vgs)
+	if allowed && lvg.Status.VGUuid != "" && checkIfVGExist(lvg.Spec.ActualVGNameOnTheNode, vgs) {
+		// The group may have been taken back or replaced since the last scan.
+		var err error
+		if vgs, err = r.readVGs(ctx); err != nil {
+			log.Error(fmt.Sprintf("unable to read the VGs before removing VG %s", lvg.Spec.ActualVGNameOnTheNode), logger.Err(err))
+			if errors.Is(err, utils.ErrScanStillRunning) {
+				// Its text has the age of the scan, and would write the status on every pass.
+				err = utils.ErrScanStillRunning
+			}
+			err = fmt.Errorf("VG %s is not removed until its tags can be read: %w", lvg.Spec.ActualVGNameOnTheNode, err)
+			return true, errors.Join(err, r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonTerminating, err.Error()))
+		}
+		why, allowed = vgRemovalAllowed(lvg, vgs)
+	}
+	if !allowed {
 		// Another Volume Group under this name does not mean that the one of this
 		// resource is gone.
-		vgs, _ := r.sdsCache.GetVGs()
 		if uuid := lvg.Status.VGUuid; uuid != "" && !slices.ContainsFunc(vgs, func(vg internal.VGData) bool { return vg.VGUUID == uuid }) {
 			if sign := r.lostDiskSign(ctx, lvg); sign != "" {
 				return true, r.holdDeletion(ctx, lvg, fmt.Sprintf("%s; %s", why, sign))
 			}
 		}
 
+		if utils.VGTakenBack(lvg, vgs) {
+			held, err := r.holdForVolumes(ctx, lvg)
+			if held || err != nil {
+				return true, err
+			}
+		}
 		log.Warn(fmt.Sprintf("not removing VG %s while deleting the LVMVolumeGroup %s: %s",
 			lvg.Spec.ActualVGNameOnTheNode, lvg.Name, why))
-		if err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonTerminating,
-			fmt.Sprintf("removing the resource without touching VG %s: %s", lvg.Spec.ActualVGNameOnTheNode, why)); err != nil {
-			log.Error(fmt.Sprintf("unable to add the condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
-			return true, err
+		// With file devices finishLVGDeletion may refuse and say why. The two messages
+		// would replace each other forever, each write waking the agent.
+		if len(lvg.Spec.FileDevices) == 0 && !slices.ContainsFunc(lvg.Status.Nodes, func(n v1alpha1.LVMVolumeGroupNode) bool { return len(n.FileDevices) > 0 }) {
+			if err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonTerminating,
+				fmt.Sprintf("removing the resource without touching VG %s: %s", lvg.Spec.ActualVGNameOnTheNode, why)); err != nil {
+				log.Error(fmt.Sprintf("unable to add the condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
+				return true, err
+			}
 		}
 		return r.finishLVGDeletion(ctx, lvg)
 	}
@@ -2464,11 +2500,7 @@ func (r *Reconciler) deleteVGIfExist(ctx context.Context, vgName string) error {
 // behind may still have a Volume Group that is gone, and vgremove takes a name,
 // which may belong to another one by now.
 func (r *Reconciler) confirmVGOnNode(ctx context.Context, vg *internal.VGData) error {
-	vgs, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) ([]internal.VGData, error) {
-		vgs, cmd, _, err := r.commands.GetAllVGs(ctx)
-		r.log.Debug(cmd)
-		return vgs, err
-	})
+	vgs, err := r.readVGs(ctx)
 	if err != nil {
 		return fmt.Errorf("unable to read the Volume Groups of the node before removing VG %s: %w", vg.VGName, err)
 	}
@@ -2844,14 +2876,13 @@ func (r *Reconciler) addLVGLabelIfNeeded(ctx context.Context, lvg *v1alpha1.LVMV
 //   - a duplicated name. Two Volume Groups answering to one name — a guest's LVM
 //     inside a disk this node can see is enough — and `vgremove <name>` is then a
 //     coin toss.
+//   - a Volume Group taken back from the module: see utils.VGTakenBack.
 //
 // The permissive answer is deliberate for the two honest cases: no Volume Group of
 // that name on the node (nothing to remove, and the caller no-ops), and a Volume
 // Group with no owner tag at all (a manually created one this module adopted, whose
 // removal on delete is the documented behaviour).
-func (r *Reconciler) vgRemovalAllowed(lvg *v1alpha1.LVMVolumeGroup) (string, bool) {
-	vgs, _ := r.sdsCache.GetVGs()
-
+func vgRemovalAllowed(lvg *v1alpha1.LVMVolumeGroup, vgs []internal.VGData) (string, bool) {
 	matched := make([]internal.VGData, 0, 1)
 	for _, vg := range vgs {
 		if vg.VGName == lvg.Spec.ActualVGNameOnTheNode {
@@ -2882,6 +2913,10 @@ func (r *Reconciler) vgRemovalAllowed(lvg *v1alpha1.LVMVolumeGroup) (string, boo
 			vg.VGUUID, lvg.Status.VGUuid), false
 	}
 
+	if utils.VGTakenBack(lvg, matched) {
+		return fmt.Sprintf("the tag %s was removed from it, so it was taken back from the module", internal.LVMTags[0]), false
+	}
+
 	// The first return of ReadValueFromTags says whether the VG is managed at all,
 	// not whether the key was found, so the value is what has to be looked at. An
 	// empty owner covers both honest cases — an unmanaged Volume Group and a managed
@@ -2891,6 +2926,37 @@ func (r *Reconciler) vgRemovalAllowed(lvg *v1alpha1.LVMVolumeGroup) (string, boo
 	}
 
 	return "", true
+}
+
+func (r *Reconciler) readVGs(ctx context.Context) ([]internal.VGData, error) {
+	return utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) ([]internal.VGData, error) {
+		vgs, cmd, _, err := r.commands.GetAllVGs(ctx)
+		r.log.Debug(cmd)
+		return vgs, err
+	})
+}
+
+// holdForVolumes keeps an LVMVolumeGroup whose Volume Group stays on the node while
+// there are LVMLogicalVolumes on it: without it nobody could remove their volumes.
+func (r *Reconciler) holdForVolumes(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup) (bool, error) {
+	llvs := &v1alpha1.LVMLogicalVolumeList{}
+	if err := r.apiReader.List(ctx, llvs); err != nil {
+		return true, fmt.Errorf("unable to list the LVMLogicalVolumes: %w", err)
+	}
+	var names []string
+	for i := range llvs.Items {
+		if llvs.Items[i].Spec.LVMVolumeGroupName == lvg.Name {
+			names = append(names, llvs.Items[i].Name)
+		}
+	}
+	if len(names) == 0 {
+		return false, nil
+	}
+	slices.Sort(names)
+	shown := names[:min(len(names), 5)]
+	message := fmt.Sprintf("the tag %s was removed from VG %s, but %d LVMLogicalVolumes are still on it (%s); delete them first",
+		internal.LVMTags[0], lvg.Spec.ActualVGNameOnTheNode, len(names), strings.Join(shown, ", "))
+	return true, r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonTerminating, message)
 }
 
 func checkIfVGExist(vgName string, vgs []internal.VGData) bool {

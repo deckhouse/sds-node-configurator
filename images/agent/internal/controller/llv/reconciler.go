@@ -322,6 +322,17 @@ func (r *Reconciler) Reconcile(
 		reconcileLog.Debug(fmt.Sprintf("no need to add the finalizer %s to the LVMLogicalVolume %s", internal.SdsNodeConfiguratorFinalizer, llv.Name))
 	}
 
+	if vgs, _ := r.sdsCache.GetVGs(); llv.DeletionTimestamp == nil && utils.VGTakenBack(lvg, vgs) {
+		message := utils.VGTakenBackMessage(lvg)
+		reconcileLog.Warn(fmt.Sprintf("the LVMLogicalVolume %s is not served: %s", llv.Name, message))
+		if llv.Status == nil || llv.Status.Phase != v1alpha1.PhaseCreated {
+			if err := r.llvCl.UpdatePhaseIfNeeded(ctx, llv, v1alpha1.PhasePending, message); err != nil {
+				return controller.Result{}, err
+			}
+		}
+		return controller.Result{RequeueAfter: r.cfg.VolumeGroupScanInterval}, nil
+	}
+
 	if llv.DeletionTimestamp == nil {
 		owned, err := r.ensureLVIsOwn(ctx, llv, lvg.Spec.ActualVGNameOnTheNode)
 		if err != nil {

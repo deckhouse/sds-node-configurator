@@ -713,6 +713,7 @@ func (d *Discoverer) ReconcileUnhealthyLVMVolumeGroups(
 	}
 	vgNamesToSkip := make(map[string]struct{}, len(candidates))
 	pvs, _ := d.sdsCache.GetPVs()
+	vgs, _ := d.sdsCache.GetVGs()
 
 	var err error
 	for _, lvg := range lvgs {
@@ -722,7 +723,11 @@ func (d *Discoverer) ReconcileUnhealthyLVMVolumeGroups(
 			candidate, exist := candidateMap[lvg.Spec.ActualVGNameOnTheNode]
 			if !exist {
 				log.Warn(fmt.Sprintf("the LVMVolumeGroup %s misses its VG %s", lvg.Name, lvg.Spec.ActualVGNameOnTheNode))
-				fmt.Fprintf(&messageBldr, "Unable to find VG %s (it should be created with special tag %s). ", lvg.Spec.ActualVGNameOnTheNode, internal.LVMTags[0])
+				if utils.VGTakenBack(&lvg, vgs) {
+					messageBldr.WriteString(utils.VGTakenBackMessage(&lvg))
+				} else {
+					fmt.Fprintf(&messageBldr, "Unable to find VG %s (it should be created with special tag %s). ", lvg.Spec.ActualVGNameOnTheNode, internal.LVMTags[0])
+				}
 			} else if lost := pvsGoneFromVG(lvg, candidate, pvs); len(lost) > 0 {
 				// The thin pools of the status can be gone or smaller together with
 				// these Physical Volumes, and the reconciler creates them again only
@@ -846,7 +851,7 @@ func (d *Discoverer) GetLVMVolumeGroupCandidates(ctx context.Context, bds map[st
 	log := d.log
 
 	vgs, vgErrs := d.sdsCache.GetVGs()
-	vgWithTag := filterVGByTag(vgs, internal.LVMTags)
+	vgWithTag := filterManagedVGs(vgs)
 	candidates := make([]internal.LVMVolumeGroupCandidate, 0, len(vgWithTag))
 
 	// If there is no VG with our tag, then there is no any candidate.
@@ -2962,11 +2967,11 @@ func lvgNameForCandidate(vg internal.VGData) (name string, fromTag, ok bool) {
 	return tagged, true, true
 }
 
-func filterVGByTag(vgs []internal.VGData, tag []string) []internal.VGData {
+func filterManagedVGs(vgs []internal.VGData) []internal.VGData {
 	filtered := make([]internal.VGData, 0, len(vgs))
 
 	for _, vg := range vgs {
-		if strings.Contains(vg.VGTags, tag[0]) {
+		if utils.HasManagedTag(vg.VGTags) {
 			filtered = append(filtered, vg)
 		}
 	}

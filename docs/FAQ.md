@@ -587,7 +587,18 @@ Remove the LVM tag `storage.deckhouse.io/enabled=true` from the desired LVM Volu
 vgchange myvg-0 --deltag storage.deckhouse.io/enabled=true
 ```
 
-After this, the controller will stop tracking the selected Volume Group and will independently delete the associated [LVMVolumeGroup](./cr.html#lvmvolumegroup) resource.
+The agent then no longer changes the Volume Group, and the `VGReady` condition of its [LVMVolumeGroup](./cr.html#lvmvolumegroup) resource says that the tag was removed. Wait for this message and delete the resource:
+
+```shell
+d8 k get lvg <name> -o jsonpath='{.status.conditions[?(@.type=="VGReady")].message}'
+d8 k delete lvg <name>
+```
+
+The Volume Group and its Logical Volumes stay on the node. The agent does not delete the resource by itself, since it may describe volumes that are in use: while there are LVMLogicalVolume resources on it, its deletion waits for them.
+
+To give the Volume Group back to the module instead, add the tag again.
+
+A Volume Group with file-backed devices (`spec.fileDevices`) cannot be taken back this way: the deletion of the resource waits while the Volume Group uses the files.
 
 ## Why does `lvs` not show the module's volume groups on a node with an LVM devices file (RHEL 9, Rocky Linux 9, AlmaLinux 9)?
 

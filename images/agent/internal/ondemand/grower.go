@@ -803,7 +803,8 @@ func (g *Grower) run(ctx context.Context, f func(context.Context) (string, error
 }
 
 // ownsVG reports whether the Volume Group the cache has under lvg's name is the
-// one lvg owns: the UUID recorded in its status and the tag naming it.
+// one lvg owns: the UUID recorded in its status and the tag naming it. One taken
+// back from the module (see utils.VGTakenBack) is not.
 func (g *Grower) ownsVG(lvg *v1alpha1.LVMVolumeGroup) bool {
 	if lvg.Status.VGUuid == "" {
 		return false
@@ -811,7 +812,7 @@ func (g *Grower) ownsVG(lvg *v1alpha1.LVMVolumeGroup) bool {
 	vgs, _ := g.cache.GetVGs()
 	for _, vg := range vgs {
 		if vg.VGName == lvg.Spec.ActualVGNameOnTheNode && vg.VGUUID == lvg.Status.VGUuid &&
-			utils.HasTag(vg.VGTags, internal.LVMVolumeGroupTag+"="+lvg.Name) {
+			utils.HasManagedTag(vg.VGTags) && utils.HasTag(vg.VGTags, internal.LVMVolumeGroupTag+"="+lvg.Name) {
 			return true
 		}
 	}

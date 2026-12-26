@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -1732,4 +1733,30 @@ func setupReconciler() *Reconciler {
 	metrics := monitoring.GetMetrics("")
 
 	return NewReconciler(cl, cl, log, metrics, cache.New(), utils.NewCommands(), nil, ReconcilerConfig{ThinPools: &thinpoolalloc.Locks{}})
+}
+
+// The strict mock says that nothing is created or tagged.
+func TestReconcile_VolumeInAVGTakenBackFromTheModule(t *testing.T) {
+	for phase, want := range map[string]string{v1alpha1.PhasePending: v1alpha1.PhasePending, v1alpha1.PhaseCreated: v1alpha1.PhaseCreated} {
+		t.Run(phase, func(t *testing.T) {
+			ctx := context.Background()
+			env := newDeletedVolumeEnv(ctx, t)
+			env.lvg.Status.VGUuid = "own"
+			env.reconcilable(ctx, t, "node-1", deleteVGActual)
+			env.r.sdsCache.StoreVGs([]internal.VGData{{VGName: deleteVGActual, VGUUID: "own"}}, bytes.Buffer{})
+			llv := &v1alpha1.LVMLogicalVolume{ObjectMeta: v1.ObjectMeta{Name: "new"}, Spec: env.llv.Spec}
+			require.NoError(t, env.cl.Create(ctx, llv))
+			llv.Status = &v1alpha1.LVMLogicalVolumeStatus{Phase: phase}
+			require.NoError(t, env.cl.Status().Update(ctx, llv))
+
+			result, err := env.r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMLogicalVolume]{Object: llv})
+			require.NoError(t, err)
+			assert.Positive(t, result.RequeueAfter)
+			require.NoError(t, env.cl.Get(ctx, client.ObjectKeyFromObject(llv), llv))
+			assert.Equal(t, want, llv.Status.Phase)
+			if phase == v1alpha1.PhasePending {
+				assert.Contains(t, llv.Status.Reason, "the module does not manage it")
+			}
+		})
+	}
 }

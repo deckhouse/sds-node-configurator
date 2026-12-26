@@ -99,7 +99,7 @@ func newFixture(t *testing.T, lvg *v1alpha1.LVMVolumeGroup, fs internal.Filesyst
 	require.NoError(t, cl.Create(context.Background(), lvg))
 
 	c := cache.New()
-	c.StoreVGs([]internal.VGData{{VGName: tVG, VGUUID: tUUID, VGTags: internal.LVMVolumeGroupTag + "=" + tLVG}}, bytes.Buffer{})
+	c.StoreVGs([]internal.VGData{{VGName: tVG, VGUUID: tUUID, VGTags: internal.LVMTags[0] + "," + internal.LVMVolumeGroupTag + "=" + tLVG}}, bytes.Buffer{})
 
 	cond := &conditionLog{}
 	g := NewGrower(cl, logger.NewNop(), monitoring.GetMetrics(tNode), mc, c, &thinpoolalloc.Locks{}, cond, Config{
@@ -541,7 +541,7 @@ func TestGrowerRemembersTheSpareThroughAFailedRead(t *testing.T) {
 	cl := test_utils.NewFakeClient()
 	require.NoError(t, cl.Create(context.Background(), tLVGObject("100Gi")))
 	c := cache.New()
-	c.StoreVGs([]internal.VGData{{VGName: tVG, VGUUID: tUUID, VGTags: internal.LVMVolumeGroupTag + "=" + tLVG}}, bytes.Buffer{})
+	c.StoreVGs([]internal.VGData{{VGName: tVG, VGUUID: tUUID, VGTags: internal.LVMTags[0] + "," + internal.LVMVolumeGroupTag + "=" + tLVG}}, bytes.Buffer{})
 	g := NewGrower(cl, logger.NewNop(), monitoring.GetMetrics(tNode), mc, c, &thinpoolalloc.Locks{}, &conditionLog{}, Config{
 		NodeName: tNode, ThresholdPercent: 70, StepPercent: 25, StepMinBytes: 2 * gib, MinFreeSpacePercent: 15,
 	})
@@ -574,4 +574,16 @@ func TestGrowerRemembersTheSpareThroughAFailedRead(t *testing.T) {
 	readFails = false
 	usage.VGFreeBytes = gib
 	g.Pass(context.Background()) // no second ExtendThinPoolMetadata
+}
+
+func TestGrowerDoesNotOwnAVGTakenBackFromTheModule(t *testing.T) {
+	c := cache.New()
+	g := &Grower{cache: c}
+	lvg := &v1alpha1.LVMVolumeGroup{Spec: v1alpha1.LVMVolumeGroupSpec{ActualVGNameOnTheNode: tVG}, Status: v1alpha1.LVMVolumeGroupStatus{VGUuid: tUUID}}
+	lvg.Name = tLVG
+	name := internal.LVMVolumeGroupTag + "=" + tLVG
+	c.StoreVGs([]internal.VGData{{VGName: tVG, VGUUID: tUUID, VGTags: internal.LVMTags[0] + "," + name}}, bytes.Buffer{})
+	assert.True(t, g.ownsVG(lvg))
+	c.StoreVGs([]internal.VGData{{VGName: tVG, VGUUID: tUUID, VGTags: name}}, bytes.Buffer{})
+	assert.False(t, g.ownsVG(lvg))
 }
