@@ -6,7 +6,7 @@ require (
 	github.com/deckhouse/sds-common-lib v0.32.3
 	github.com/deckhouse/sds-local-volume/api v0.1.0
 	github.com/deckhouse/sds-node-configurator/api v0.0.0-20250424082358-e271071c2a57
-	github.com/deckhouse/sds-replicated-volume/api v0.0.0-20261215071745-a13c97fd04a3
+	github.com/deckhouse/sds-replicated-volume/api v0.1.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
 	github.com/spf13/cobra v1.10.2
