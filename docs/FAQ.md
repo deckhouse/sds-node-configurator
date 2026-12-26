@@ -441,16 +441,43 @@ Before removing a thin pool, remove it from the classes of storage that use it: 
 
 The scheduler extender does not offer a node for a new `sds-local-volume` volume if the thin pool that the class uses there is not in `spec.thinPools`. If no other node fits, the Pod stays `Pending`, and its events name the LVMVolumeGroup and the thin pool. Pods with volumes that are already in such a thin pool are still scheduled to its node.
 
+New volumes in a thin pool that is not in `spec.thinPools` are rejected, see [What is rejected in a thin pool that is not in the LVMVolumeGroup spec?](#what-is-rejected-in-a-thin-pool-that-is-not-in-the-lvmvolumegroup-spec).
+
+## What is rejected in a thin pool that is not in the LVMVolumeGroup spec?
+
+The module extends only the thin pools listed in `spec.thinPools` of the [LVMVolumeGroup](./cr.html#lvmvolumegroup). Any other thin pool on the node can run out of data or metadata space, so the module's webhook rejects the creation of:
+
+- a thin [LVMLogicalVolume](./cr.html#lvmlogicalvolume) in such a pool, including a clone;
+- a volume restored from a snapshot that is in such a pool.
+
+> **Warning.** The next version of the module will also reject new [LVMLogicalVolumeSnapshots](./cr.html#lvmlogicalvolumesnapshot) of volumes in such a pool. VolumeSnapshots of their PersistentVolumeClaims, and the backups that rely on them, will then stop being created. Add the thin pools to the spec before that update.
+
+The message names the thin pool and the LVMVolumeGroup. To allow new volumes, clones and restores, and to keep snapshots working after the next update, add the thin pool to `spec.thinPools` with a size not less than `status.thinPools[].actualSize`:
+
+```shell
+d8 k get lvg %lvg-name% -o jsonpath='{range .status.thinPools[*]}{.name}{"\t"}{.actualSize}{"\n"}{end}'
+```
+
+Volumes and snapshots that are already in such a thin pool keep working and can be extended and deleted. A resource that is created again, for example from a backup, is checked like a new one.
+
+While the webhook is unavailable, requests are let through.
+
+A volume restored from a snapshot whose source volume has been deleted is checked only by its own `spec.thin.poolName`: the snapshot does not record its thin pool. LVM still restores the volume in the thin pool of the snapshot, even if that pool is not in `spec.thinPools`, and the alert below does not report such a volume. Before restoring, return the thin pool of the snapshot to `spec.thinPools`.
+
+The [D8SdsNodeConfiguratorThinPoolOutsideSpecHasVolumes](#what-does-the-d8sdsnodeconfiguratorthinpooloutsidespechasvolumes-alert-mean) alert reports volumes that got into such a thin pool.
+
 ## What does the D8SdsNodeConfiguratorThinPoolOutsideSpecHasVolumes alert mean?
 
 A thin pool that is on the node but not in `spec.thinPools` of its [LVMVolumeGroup](./cr.html#lvmvolumegroup) holds volumes or snapshots of the module. This happens in two cases:
 
 - the thin pool was removed from `spec.thinPools` while it still held volumes;
-- the thin pool was created on the node by hand, or came with a Volume Group the module took over, and was never added to `spec.thinPools`. Volumes may have got there through a LocalStorageClass that names the thin pool. The scheduler extender no longer places new `sds-local-volume` volumes in it, but it does not take part in creating volumes of a class with `Immediate` binding or LVMLogicalVolumes created directly.
+- the thin pool was created on the node by hand, or came with a Volume Group the module took over, and was never added to `spec.thinPools`. Volumes may have got there through a LocalStorageClass that names the thin pool. New volumes in such a thin pool are [rejected](#what-is-rejected-in-a-thin-pool-that-is-not-in-the-lvmvolumegroup-spec), but those created by an earlier version or while the module's webhook was unavailable stay there.
 
 The module does not manage such a pool and does not extend it. If the pool runs out of data or metadata space, writes to its volumes fail.
 
 To list the volumes, use the `sds_node_configurator_thin_pool_outside_spec_volume` metric: it has one series for each volume. A snapshot whose source volume has been deleted is not in it, because nothing in the resource says which pool holds it.
+
+New volumes in the pool, clones and restored volumes included, are [rejected](#what-is-rejected-in-a-thin-pool-that-is-not-in-the-lvmvolumegroup-spec). The next version of the module will also reject new snapshots of the volumes in it: their VolumeSnapshots, and the backups that rely on them, will stop being created.
 
 To keep the thin pool, add it to `spec.thinPools` with a size not less than `status.thinPools[].actualSize`. To get rid of it, follow [How do I remove a thin pool?](#how-do-i-remove-a-thin-pool).
 

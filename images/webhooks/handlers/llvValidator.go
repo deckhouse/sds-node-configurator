@@ -29,44 +29,72 @@ import (
 	cn "github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 )
 
-const llvSourceKindLLV = "LVMLogicalVolume"
+const (
+	llvSourceKindLLV  = "LVMLogicalVolume"
+	llvSourceKindLLVS = "LVMLogicalVolumeSnapshot"
+)
 
-// LLVValidate rejects a clone of an LVMLogicalVolume that names another thin pool
+// LLVValidate rejects a thin volume in a thin pool outside spec.thinPools of its
+// LVMVolumeGroup, and a clone of an LVMLogicalVolume that names another thin pool
 // than its source: LVM creates the clone in the pool of the source.
 //
-// Both fields are immutable, so only CREATE is checked. A source that cannot be
-// read lets the request through: the agent makes the same check before it runs
-// lvcreate, and a clone may be created together with its source.
+// The fields are immutable, so only CREATE is checked, and the volumes that are
+// already in such a pool can still be changed and deleted. An object that cannot
+// be read lets the request through: a volume may be created together with its
+// source or its group.
 func LLVValidate(cl client.Reader, log logger.Logger) func(context.Context, *model.AdmissionReview, metav1.Object) (*kwhvalidating.ValidatorResult, error) {
 	return func(ctx context.Context, ar *model.AdmissionReview, obj metav1.Object) (*kwhvalidating.ValidatorResult, error) {
-		valid := &kwhvalidating.ValidatorResult{Valid: true}
-
 		llv, ok := obj.(*cn.LVMLogicalVolume)
-		if !ok || ar.Operation != model.OperationCreate {
-			return valid, nil
-		}
-		if llv.Spec.Thin == nil || llv.Spec.Source == nil || llv.Spec.Source.Kind != llvSourceKindLLV {
-			return valid, nil
+		if !ok || ar.Operation != model.OperationCreate || llv.Spec.Thin == nil {
+			return &kwhvalidating.ValidatorResult{Valid: true}, nil
 		}
 
-		source := &cn.LVMLogicalVolume{}
-		if err := cl.Get(ctx, client.ObjectKey{Name: llv.Spec.Source.Name}, source); err != nil {
-			log.Warn("unable to read the source LVMLogicalVolume, allowing the request", "llv", llv.Name, "sourceLLV", llv.Spec.Source.Name, "error", err.Error())
-			return valid, nil
+		problem := cloneProblem(ctx, cl, log, llv)
+		if problem == "" {
+			problem = thinPoolProblem(ctx, cl, log, llv.Spec.LVMVolumeGroupName, llv.Spec.Thin.PoolName)
 		}
-
-		if source.Spec.Thin == nil {
-			return &kwhvalidating.ValidatorResult{
-				Message: fmt.Sprintf("the source LVMLogicalVolume %s is not thin and cannot be cloned", source.Name),
-			}, nil
+		if problem == "" {
+			problem = restoreProblem(ctx, cl, log, llv)
 		}
-		if source.Spec.Thin.PoolName != llv.Spec.Thin.PoolName {
-			return &kwhvalidating.ValidatorResult{
-				Message: fmt.Sprintf("spec.thin.poolName is %s, but the source LVMLogicalVolume %s is in the thin pool %s: LVM creates a clone in the thin pool of its source",
-					llv.Spec.Thin.PoolName, source.Name, source.Spec.Thin.PoolName),
-			}, nil
-		}
-
-		return valid, nil
+		return &kwhvalidating.ValidatorResult{Valid: problem == "", Message: problem}, nil
 	}
+}
+
+func cloneProblem(ctx context.Context, cl client.Reader, log logger.Logger, llv *cn.LVMLogicalVolume) string {
+	if llv.Spec.Source == nil || llv.Spec.Source.Kind != llvSourceKindLLV {
+		return ""
+	}
+
+	source := &cn.LVMLogicalVolume{}
+	if err := cl.Get(ctx, client.ObjectKey{Name: llv.Spec.Source.Name}, source); err != nil {
+		log.Warn("unable to read the source LVMLogicalVolume, the clone is not compared with it", "llv", llv.Name, "sourceLLV", llv.Spec.Source.Name, "error", err.Error())
+		return ""
+	}
+	if source.Spec.Thin == nil {
+		return fmt.Sprintf("the source LVMLogicalVolume %s is not thin and cannot be cloned", source.Name)
+	}
+	if source.Spec.Thin.PoolName != llv.Spec.Thin.PoolName {
+		return fmt.Sprintf("spec.thin.poolName is %s, but the source LVMLogicalVolume %s is in the thin pool %s: LVM creates a clone in the thin pool of its source",
+			llv.Spec.Thin.PoolName, source.Name, source.Spec.Thin.PoolName)
+	}
+	return ""
+}
+
+// restoreProblem checks the pool of the snapshot: LVM restores a volume there,
+// whatever spec.thin.poolName says. The snapshot itself does not record the pool,
+// so it is unknown once the volume it was taken from is deleted.
+func restoreProblem(ctx context.Context, cl client.Reader, log logger.Logger, llv *cn.LVMLogicalVolume) string {
+	if llv.Spec.Source == nil || llv.Spec.Source.Kind != llvSourceKindLLVS {
+		return ""
+	}
+
+	snapshot := &cn.LVMLogicalVolumeSnapshot{}
+	if err := cl.Get(ctx, client.ObjectKey{Name: llv.Spec.Source.Name}, snapshot); err != nil {
+		log.Warn("unable to read the source LVMLogicalVolumeSnapshot, its thin pool is not checked", "llv", llv.Name, "sourceLLVS", llv.Spec.Source.Name, "error", err.Error())
+		return ""
+	}
+	if problem := volumeThinPoolProblem(ctx, cl, log, snapshot.Spec.LVMLogicalVolumeName); problem != "" {
+		return fmt.Sprintf("the source LVMLogicalVolumeSnapshot %s: %s", snapshot.Name, problem)
+	}
+	return ""
 }

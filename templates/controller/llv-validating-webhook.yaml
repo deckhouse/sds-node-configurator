@@ -1,6 +1,8 @@
-{{- /* ValidatingWebhookConfiguration for LVMLogicalVolumes: rejects a clone that names another thin pool than
-       its source. Only clones are sent (matchConditions). The agent makes the same check before lvcreate, so
-       an unavailable webhook lets the request through instead of stopping the creation of volumes. */ -}}
+{{- /* ValidatingWebhookConfiguration for LVMLogicalVolumes: rejects a new thin volume in a thin pool outside
+       spec.thinPools of its LVMVolumeGroup, and a clone that names another thin pool than its source. Thick
+       volumes are not sent (matchConditions). An unavailable webhook lets the request through instead of
+       stopping the creation of volumes: the agent checks a clone itself, and an alert reports the volumes in
+       a pool outside the spec. */ -}}
 {{- $llvValidateCA := .Values.sdsNodeConfigurator.internal.customWebhookCert.ca }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
@@ -19,8 +21,8 @@ webhooks:
         resources: ["lvmlogicalvolumes"]
         scope: Cluster
     matchConditions:
-      - name: clone
-        expression: "has(object.spec.source) && object.spec.source.kind == 'LVMLogicalVolume'"
+      - name: thin
+        expression: "has(object.spec.thin)"
     clientConfig:
       service:
         namespace: "d8-{{ .Chart.Name }}"

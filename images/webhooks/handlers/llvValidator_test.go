@@ -18,18 +18,21 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/slok/kubewebhook/v2/pkg/model"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/deckhouse/sds-common-lib/logger"
 	cn "github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 )
 
 func testLLV(name, pool, sourceKind, source string) *cn.LVMLogicalVolume {
-	llv := &cn.LVMLogicalVolume{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	llv := &cn.LVMLogicalVolume{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: cn.LVMLogicalVolumeSpec{LVMVolumeGroupName: "vg"}}
 	if pool != "" {
 		llv.Spec.Thin = &cn.LVMLogicalVolumeThinSpec{PoolName: pool}
 	}
@@ -39,27 +42,72 @@ func testLLV(name, pool, sourceKind, source string) *cn.LVMLogicalVolume {
 	return llv
 }
 
+// thinPoolObjects are an LVMVolumeGroup with pool-a and pool-b in its spec and
+// "manual" only on the node, and a volume with a snapshot in pool-a and in manual.
+func thinPoolObjects() []client.Object {
+	lvg := testLVG("vg", "worker-1", "vg-data")
+	lvg.Spec.ThinPools = []cn.LVMVolumeGroupThinPoolSpec{{Name: "pool-a"}, {Name: "pool-b"}}
+	lvg.Status.ThinPools = []cn.LVMVolumeGroupThinPoolStatus{{Name: "pool-a"}, {Name: "pool-b"}, {Name: "manual"}}
+	return []client.Object{
+		lvg,
+		testLLV("thin", "pool-a", "", ""), testLLV("thick", "", "", ""), testLLV("outside", "manual", "", ""),
+		testLLVS("thin-snap", "thin"), testLLVS("outside-snap", "outside"), testLLVS("sourceless-snap", "absent"),
+	}
+}
+
+func testLLVS(name, source string) *cn.LVMLogicalVolumeSnapshot {
+	return &cn.LVMLogicalVolumeSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec:       cn.LVMLogicalVolumeSnapshotSpec{LVMLogicalVolumeName: source},
+	}
+}
+
+func failingGets() *interceptor.Funcs {
+	return &interceptor.Funcs{Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+		return errors.New("the API server does not answer")
+	}}
+}
+
 func TestLLVValidate(t *testing.T) {
-	const llvKind, llvsKind = "LVMLogicalVolume", "LVMLogicalVolumeSnapshot"
+	const (
+		llvKind, llvsKind = "LVMLogicalVolume", "LVMLogicalVolumeSnapshot"
+		outsideSpec       = "the thin pool manual is not in spec.thinPools of the LVMVolumeGroup vg"
+	)
+	otherGroup := testLLV("plain", "manual", "", "")
+	otherGroup.Spec.LVMVolumeGroupName = "absent"
 
 	tests := []struct {
 		name        string
 		op          model.AdmissionReviewOp
 		llv         *cn.LVMLogicalVolume
+		getFails    bool
 		wantMessage string
 	}{
 		{name: "a clone in the pool of its source", op: model.OperationCreate, llv: testLLV("clone", "pool-a", llvKind, "thin")},
 		{name: "a clone in another pool", op: model.OperationCreate, llv: testLLV("clone", "pool-b", llvKind, "thin"), wantMessage: "the source LVMLogicalVolume thin is in the thin pool pool-a"},
 		{name: "a clone of a thick volume", op: model.OperationCreate, llv: testLLV("clone", "pool-a", llvKind, "thick"), wantMessage: "is not thin"},
+		{name: "a clone of a volume outside the spec", op: model.OperationCreate, llv: testLLV("clone", "manual", llvKind, "outside"), wantMessage: outsideSpec},
 		{name: "a source that does not exist", op: model.OperationCreate, llv: testLLV("clone", "pool-b", llvKind, "absent")},
-		{name: "a restored volume", op: model.OperationCreate, llv: testLLV("restored", "pool-b", llvsKind, "thin")},
-		{name: "a volume without a source", op: model.OperationCreate, llv: testLLV("plain", "pool-b", "", "")},
+		{name: "a volume restored from a snapshot", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "thin-snap")},
+		{name: "a volume restored from a snapshot outside the spec", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "outside-snap"), wantMessage: "the source LVMLogicalVolumeSnapshot outside-snap: the source LVMLogicalVolume outside: " + outsideSpec},
+		{name: "a volume restored from a snapshot without its volume", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "sourceless-snap")},
+		{name: "a snapshot that does not exist", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "absent")},
+		{name: "a volume in a pool of the spec", op: model.OperationCreate, llv: testLLV("plain", "pool-b", "", "")},
+		{name: "a volume in a pool outside the spec", op: model.OperationCreate, llv: testLLV("plain", "manual", "", ""), wantMessage: outsideSpec},
+		{name: "a thick volume", op: model.OperationCreate, llv: testLLV("plain", "", "", "")},
+		{name: "an LVMVolumeGroup that does not exist", op: model.OperationCreate, llv: otherGroup},
+		{name: "an API server that does not answer", op: model.OperationCreate, llv: testLLV("plain", "manual", "", ""), getFails: true},
 		{name: "an update of an existing clone", op: model.OperationUpdate, llv: testLLV("clone", "pool-b", llvKind, "thin")},
+		{name: "an update of an existing volume outside the spec", op: model.OperationUpdate, llv: testLLV("outside", "manual", "", "")},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cl := newLVGFakeClient(t, nil, testLLV("thin", "pool-a", "", ""), testLLV("thick", "", "", ""))
+			var funcs *interceptor.Funcs
+			if tt.getFails {
+				funcs = failingGets()
+			}
+			cl := newLVGFakeClient(t, funcs, thinPoolObjects()...)
 
 			got, err := LLVValidate(cl, logger.NewNop())(context.Background(), &model.AdmissionReview{Operation: tt.op}, tt.llv)
 			if err != nil {

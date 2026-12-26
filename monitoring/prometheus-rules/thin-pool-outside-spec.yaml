@@ -16,6 +16,8 @@
         description: |
           Thin pool `{{ $labels.thin_pool }}` on node `{{ $labels.node }}` is not listed in `spec.thinPools` of the LVMVolumeGroup `{{ $labels.lvm_volume_group }}`, and it holds {{ $value }} volumes and snapshots of the module. The module does not manage such a pool: it does not extend it, so the pool can run out of data or metadata space, and writes to its volumes then fail.
 
+          New volumes in the pool, clones and volumes restored from a snapshot included, are rejected. **The next version of the module will also reject new snapshots of the volumes in it**: their VolumeSnapshots, and the backups that rely on them, will stop being created. To avoid this, add the pool to `spec.thinPools` before updating the module.
+
           The volumes, 20 at most:
           {{ range printf "topk(20, max by (resource, volume) (sds_node_configurator_thin_pool_outside_spec_volume{lvm_volume_group=%q,thin_pool=%q}))" $labels.lvm_volume_group $labels.thin_pool | query | sortByLabel "volume" }}
           - `{{ .Labels.resource }}/{{ .Labels.volume }}`
