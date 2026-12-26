@@ -102,7 +102,7 @@ func RunSdsInfraWatcher(
 				log.Warn(fmt.Sprintf("some LVMVolumeGroups use missing nodes: %v. Turn those LVMVolumeGroups condition NodeReady to False", missedNodes))
 				lvgsWithMissedNodes := findLVMVolumeGroupsByNodeNames(lvgs, missedNodes)
 				for _, lvg := range lvgsWithMissedNodes {
-					err = updateLVGConditionIfNeeded(ctx, cl, apiReader, log, &lvg, metav1.ConditionFalse, nodeReadyType, "MissingNode", "unable to find the used nodes")
+					err = updateLVGConditionIfNeeded(ctx, cl, apiReader, log, &lvg, metav1.ConditionFalse, nodeReadyType, reasonMissingNode, "unable to find the used nodes")
 					if err != nil {
 						log.Error(fmt.Sprintf("unable to add a condition to the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
 						continue

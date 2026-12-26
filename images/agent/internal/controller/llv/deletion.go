@@ -81,7 +81,7 @@ func (r *Reconciler) waitForForeignFinalizers(ctx context.Context, llv *v1alpha1
 	}
 
 	names := strings.Join(foreign, ", ")
-	changed, err := r.llvCl.SetDeletingIfNeeded(ctx, llv, fmt.Sprintf("waiting for the finalizers %s to be removed by their owners before deleting the Logical Volume", names))
+	changed, err := r.llvCl.SetDeletingIfNeeded(ctx, llv, fmt.Sprintf("%s %s to be removed by their owners before deleting the Logical Volume", v1alpha1.WaitingForFinalizersMessage, names))
 	if err != nil {
 		// Not returned: Reconcile would turn it into the Failed phase, and
 		// nothing has failed on the Logical Volume, which is in place.

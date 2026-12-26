@@ -33,6 +33,12 @@ const (
 	// restored from a backup has the same name and another UID.
 	LLVNameTag = "storage.deckhouse.io/lvmLogicalVolumeName"
 
+	// WaitingForFinalizersMessage begins the message of the Ready condition of an
+	// LVMLogicalVolume being deleted while the finalizers of other controllers are
+	// on it. The condition stays until the agent gets to the volume again, so
+	// without such a finalizer it tells nothing about the volume.
+	WaitingForFinalizersMessage = "waiting for the finalizers"
+
 	// NodeMissingSinceAnnotation is set by the controller on an LVMVolumeGroup
 	// whose node is not in the cluster, to the time (RFC 3339) it first found the
 	// node gone, and removed once the node is back. The release of the agent's

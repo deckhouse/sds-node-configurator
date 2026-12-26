@@ -164,6 +164,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	err = controller.RunLLVDeletionHeldMetric(mgr, baseLog)
+	if err != nil {
+		log.Error("unable to register the metric of LVMLogicalVolumes whose deletion is held", logger.Err(err))
+		os.Exit(1)
+	}
+
 	err = controller.RunLVGStatusWatcher(mgr, baseLog)
 	if err != nil {
 		log.Error("unable to run LVGConfigurationWatcher controller", logger.Err(err))

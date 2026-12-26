@@ -1,0 +1,35 @@
+- name: kubernetes.sds_node_configurator.lvm_logical_volume_deletion
+  rules:
+    - alert: D8SdsNodeConfiguratorLVMLogicalVolumeDeletionHeld
+      expr: count by (lvm_volume_group, node, reason) (time() - max by (lvm_logical_volume, lvm_volume_group, node, reason) (sds_node_configurator_lvm_logical_volume_deletion_held_since_timestamp_seconds) > 30 * 60)
+      for: 5m
+      keep_firing_for: 5m
+      labels:
+        severity_level: "5"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_deletion_held: "D8SdsNodeConfiguratorDeletionHeld,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_deletion_held: "D8SdsNodeConfiguratorDeletionHeld,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: The deletion of {{ $value }} volumes of LVMVolumeGroup {{ $labels.lvm_volume_group }} on node {{ $labels.node }} is held for more than 30 minutes
+        description: |
+          {{ $value }} LVMLogicalVolume resources of the LVMVolumeGroup `{{ $labels.lvm_volume_group }}` on node `{{ $labels.node }}` have been in `Terminating` for more than 30 minutes. Reason: `{{ $labels.reason }}`. The PersistentVolumes behind them, a disk replacement or a node drain may be waiting for it.
+
+          The volumes, 20 at most:
+          {{ range printf "bottomk(20, max by (lvm_logical_volume) (sds_node_configurator_lvm_logical_volume_deletion_held_since_timestamp_seconds{lvm_volume_group=%q,node=%q,reason=%q}) < time() - 30 * 60)" $labels.lvm_volume_group $labels.node $labels.reason | query | sortByLabel "lvm_logical_volume" }}
+          - `{{ .Labels.lvm_logical_volume }}`
+          {{- end }}
+
+          The `Ready` condition of a volume says exactly what holds it:
+
+          ```shell
+          d8 k get lvmlogicalvolume <name> -o jsonpath='{.status.conditions[?(@.type=="Ready")].message}'
+          ```
+
+          What to do depends on the reason:
+
+          - `Unconfirmed`: nothing confirms that the Logical Volume is gone. Most often its Volume Group is not found on the node because the disk is disconnected or has failed. Connect the disk again, and the deletion goes on by itself. **Only if the disk is lost for good**, delete its LVMVolumeGroup (`d8 k delete lvmvolumegroup {{ $labels.lvm_volume_group }}`) and the BlockDevices the condition names after that. For any other message, follow what it says.
+          - `ForeignFinalizers`: another controller, usually a CSI driver, still holds the volume. Find out why on its side. Do not remove its finalizer by hand: the agent would then delete a Logical Volume that may be in use.
+          - `Failed`: the agent cannot remove the Logical Volume. The condition has the error; the agent may have stopped retrying.
+          - `NotReported`: the agent has not handled the deletion. Check that its Pod on the node is running: `d8 k -n d8-sds-node-configurator get pods -o wide`.

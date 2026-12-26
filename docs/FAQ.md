@@ -250,6 +250,19 @@ A Logical Volume that is tagged for another resource, or was not created by the 
 
 If the original Volume Group is lost for good, or its Logical Volume has been removed on the node by hand, follow [Removing the agent's finalizer by hand](#removing-the-agents-finalizer-by-hand).
 
+## What does the D8SdsNodeConfiguratorLVMLogicalVolumeDeletionHeld alert mean?
+
+An [LVMLogicalVolume](./cr.html#lvmlogicalvolume) has been in `Terminating` for more than 30 minutes. A PersistentVolume, a disk replacement or a node drain may be waiting for it. One alert covers all such volumes of an LVMVolumeGroup with the same reason:
+
+- `Unconfirmed`: nothing confirms that the Logical Volume is gone. Most often its Volume Group is not found on the node because the disk is disconnected. Connect it again, and the deletion goes on by itself. If the disk is lost for good, delete its LVMVolumeGroup and then the BlockDevices named in the `Ready` condition of the volume.
+- `ForeignFinalizers`: the finalizer of another controller holds the volume.
+- `Failed`: the agent cannot remove the Logical Volume.
+- `NotReported`: the agent has not handled the deletion; check its Pod on the node.
+
+The message of the `Ready` condition says exactly what holds a volume, see [Why is an LVMLogicalVolume not deleted?](#why-is-an-lvmlogicalvolume-not-deleted).
+
+The alert does not fire while the data of a volume is being erased (`volumeCleanup`), which can take hours, or while other volumes wait for the agent of the same node to erase it. It does not fire for the volumes of a node that is not in the cluster either: `D8SdsNodeConfiguratorResourcesOfMissingNodeStuck` covers those.
+
 ## A disk came back with a Volume Group whose resources were deleted. What do I do with it?
 
 The LVMVolumeGroup and its LVMLogicalVolumes were deleted while the disk was disconnected, so their Logical Volumes and the data on them are still on the disk. The signs of it:
