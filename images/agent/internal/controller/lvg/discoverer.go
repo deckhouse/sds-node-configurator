@@ -712,6 +712,7 @@ func (d *Discoverer) ReconcileUnhealthyLVMVolumeGroups(
 		candidateMap[candidate.ActualVGNameOnTheNode] = candidate
 	}
 	vgNamesToSkip := make(map[string]struct{}, len(candidates))
+	pvs, _ := d.sdsCache.GetPVs()
 
 	var err error
 	for _, lvg := range lvgs {
@@ -722,6 +723,11 @@ func (d *Discoverer) ReconcileUnhealthyLVMVolumeGroups(
 			if !exist {
 				log.Warn(fmt.Sprintf("the LVMVolumeGroup %s misses its VG %s", lvg.Name, lvg.Spec.ActualVGNameOnTheNode))
 				fmt.Fprintf(&messageBldr, "Unable to find VG %s (it should be created with special tag %s). ", lvg.Spec.ActualVGNameOnTheNode, internal.LVMTags[0])
+			} else if lost := pvsGoneFromVG(lvg, candidate, pvs); len(lost) > 0 {
+				// The thin pools of the status can be gone or smaller together with
+				// these Physical Volumes, and the reconciler creates them again only
+				// from a status that no longer names the devices.
+				log.Warn(fmt.Sprintf("the Physical Volumes of the BlockDevices %s are no longer in VG %s, the status of the LVMVolumeGroup %s is updated from the node", strings.Join(lost, ", "), candidate.ActualVGNameOnTheNode, lvg.Name))
 			} else {
 				// candidate exists, check thin pools
 				candidateTPs := make(map[string]internal.LVMVGStatusThinPool, len(candidate.StatusThinPools))
@@ -804,6 +810,36 @@ func (d *Discoverer) ReconcileUnhealthyLVMVolumeGroups(
 	})
 
 	return candidates, nil
+}
+
+// pvsGoneFromVG returns the BlockDevices of the status whose Physical Volumes were
+// removed from the Volume Group. A Physical Volume that is only missing is not one of
+// them: LVM keeps it in the group, reports it with its UUID, and the group is not
+// healthy.
+func pvsGoneFromVG(lvg v1alpha1.LVMVolumeGroup, candidate internal.LVMVolumeGroupCandidate, pvs []internal.PVData) []string {
+	if candidate.Health != internal.LVMVGHealthOperational || candidate.VGUUID != lvg.Status.VGUuid {
+		return nil
+	}
+	inVG := make(map[string]struct{})
+	for _, pv := range pvs {
+		if pv.VGUuid == candidate.VGUUID {
+			inVG[pv.PVUuid] = struct{}{}
+		}
+	}
+	// A Volume Group has a Physical Volume, so this listing is not of its time.
+	if len(inVG) == 0 {
+		return nil
+	}
+
+	var gone []string
+	for _, node := range lvg.Status.Nodes {
+		for _, device := range node.Devices {
+			if _, ok := inVG[device.PVUuid]; !ok && device.PVUuid != "" {
+				gone = append(gone, device.BlockDevice)
+			}
+		}
+	}
+	return gone
 }
 
 func (d *Discoverer) GetLVMVolumeGroupCandidates(ctx context.Context, bds map[string]v1alpha1.BlockDevice) ([]internal.LVMVolumeGroupCandidate, error) {
@@ -1634,16 +1670,9 @@ func (d *Discoverer) rememberState(refusedImports map[string]string, unnamedPVPa
 func (d *Discoverer) configureCandidateNodeDevices(ctx context.Context, pvs map[string][]internal.PVData, bds map[string][]v1alpha1.BlockDevice, vg internal.VGData, currentNode string) (devices map[string][]internal.LVMVGDevice, fileDevices map[string][]internal.LVMVGFileDevice, fileDevicesKnown bool, unnamedPVs []string) {
 	filteredPV := pvs[vg.VGName+vg.VGUUID]
 	filteredBds := bds[vg.VGName+vg.VGUUID]
-	// Sized by the devices of this Volume Group, which is what goes in — bds is
-	// keyed by Volume Group, so its length was the number of groups on the node.
-	bdPathStatus := make(map[string]v1alpha1.BlockDevice, len(filteredBds))
 	result := make(map[string][]internal.LVMVGDevice, len(filteredPV))
 	fileResult := make(map[string][]internal.LVMVGFileDevice)
 	fileDevicesKnown = true
-
-	for _, blockDevice := range filteredBds {
-		bdPathStatus[blockDevice.Status.Path] = blockDevice
-	}
 
 	// The agent stamps the owning LVMVolumeGroup name onto its VGs via
 	// the storage.deckhouse.io/lvmVolumeGroupName tag — use it as the
@@ -1666,7 +1695,7 @@ func (d *Discoverer) configureCandidateNodeDevices(ctx context.Context, pvs map[
 			continue
 		}
 
-		bd, exist := bdPathStatus[pv.PVName]
+		bd, exist := blockDeviceOfPV(pv, filteredBds)
 		if !exist {
 			// When udev integration is unavailable LVM may report a managed
 			// loop PV under a /dev/block/MAJ:MIN or /dev/disk/by-id alias
@@ -1713,6 +1742,37 @@ func (d *Discoverer) configureCandidateNodeDevices(ctx context.Context, pvs map[
 	sort.Strings(unnamedPVs)
 
 	return result, fileResult, fileDevicesKnown, unnamedPVs
+}
+
+// blockDeviceOfPV finds the BlockDevice of pv: the one with its UUID, or the one with
+// its path. A new disk can get the path of a lost one, whose BlockDevice stays for a
+// while, so a Missing BlockDevice never matches by the path.
+func blockDeviceOfPV(pv internal.PVData, bds []v1alpha1.BlockDevice) (v1alpha1.BlockDevice, bool) {
+	best, bestRank := -1, 0
+	for i := range bds {
+		missing := conditions.Get(bds[i].Status.Conditions, v1alpha1.BlockDeviceConditionMissing) != nil
+		sameUUID := pv.PVUuid != "" && bds[i].Status.PVUuid == pv.PVUuid
+		samePath := bds[i].Status.Path == pv.PVName
+
+		rank := 0
+		switch {
+		case sameUUID && !missing && samePath:
+			rank = 4
+		case sameUUID && !missing:
+			rank = 3
+		case samePath && !missing:
+			rank = 2
+		case sameUUID:
+			rank = 1
+		}
+		if rank > bestRank || (rank > 0 && rank == bestRank && bds[i].Name < bds[best].Name) {
+			best, bestRank = i, rank
+		}
+	}
+	if best < 0 {
+		return v1alpha1.BlockDevice{}, false
+	}
+	return bds[best], true
 }
 
 // buildFileDeviceFromLoopPV resolves the backing file for a loop PV and
