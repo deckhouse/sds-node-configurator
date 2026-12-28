@@ -375,7 +375,25 @@ Set `spec.releaseEmptyBlockDevices` to `true` on the [LVMVolumeGroup](./cr.html#
 
 A Physical Volume that still holds data is never touched, whatever the value of the field. `vgreduce` is run without `--removemissing` and `--force`, so LVM itself also refuses a Physical Volume that is in use. After `pvmove` ends, the agent notices the empty Physical Volume on its next retry and removes it.
 
-A Physical Volume that is in no Volume Group is not removed automatically, even if its device was in this resource before: the condition names it, and `pvremove` is run by hand. This is also the state left behind when `vgreduce` went through and `pvremove` failed.
+A Physical Volume that is in no Volume Group is not removed automatically, even if its device was in this resource before: the condition names it, and `pvremove` is run by hand. The only exception is a Physical Volume the agent has just taken out of the Volume Group itself.
+
+If `vgreduce` went through and `pvremove` failed, for example because something held the disk open, the agent retries `pvremove` at least once a minute, also after a restart. While it does, `status.releasingPhysicalVolumes` names the Physical Volume, the BlockDevice and the last error:
+
+```shell
+d8 k get lvg %lvg-name% -o jsonpath='{.status.releasingPhysicalVolumes}'
+```
+
+The agent wipes only a Physical Volume that its own `vgreduce` took out of the Volume Group: `removedFromVG` is `true` for it. Before each attempt the agent reads LVM again. It wipes the label only if the Physical Volume has the same UUID, is in no Volume Group and is still on the same BlockDevice. It gives up for good, leaves the disk as it is and records the `PhysicalVolumeReleaseGivenUp` event with the reason if:
+
+- the Physical Volume is in another Volume Group, or the disk has another Physical Volume or another signature;
+- the disk or its BlockDevice is gone, or another BlockDevice has the same Physical Volume. A disk that comes back later is not wiped;
+- the BlockDevice matches `blockDeviceSelector` again, or `spec.releaseEmptyBlockDevices` was turned off;
+- the Volume Group is not on the node or no longer has the tag of this resource;
+- `vgreduce` of the agent is not known to have succeeded, for example because the agent was restarted while it ran.
+
+If LVM no longer sees the Physical Volume, there is nothing to wipe, and the entry is removed without an event.
+
+If the disk is not used by anything else, run `pvremove <device>` on the node after that. An earlier version of the module ignores the field and does not retry, so after a rollback `pvremove` is also run by hand.
 
 {{< alert level="warning" >}}
 Enable the field only with a `blockDeviceSelector` on labels that stay with the device, such as labels you set on the BlockDevice resources yourself. Do not select by the `status.blockdevice.storage.deckhouse.io/*` labels: the agent changes them itself when the state of the device changes, and the device then leaves the selector without anyone asking for it. A device that changes its identity gets a new BlockDevice, which neither the labels set on the old one nor its name select: while the old BlockDevice exists, the agent refuses to act, and after it is deleted, an empty Physical Volume of such a device is released.

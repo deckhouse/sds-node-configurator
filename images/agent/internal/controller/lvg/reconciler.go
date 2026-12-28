@@ -130,6 +130,12 @@ type Reconciler struct {
 	// running at its deadline takes out of the VG or wipes: see wipeFreedPVs.
 	freedPVs sync.Map
 
+	// reducedPVs and closedReleases are what this agent knows about the entries of
+	// status.releasingPhysicalVolumes and could not write there, by releaseMemoryKey:
+	// whether the vgreduce it ran itself has succeeded (func() bool, as a command left
+	// running ends later), and the reason (string) an entry is of no use any more.
+	reducedPVs, closedReleases sync.Map
+
 	// aliasResolveFailures counts, per LVG name, how many consecutive
 	// extendFileDevicesIfNeeded rounds made no progress purely because
 	// alias-form PV names could not be resolved. It escalates the condition
@@ -274,7 +280,7 @@ func (r *Reconciler) ShouldReconcileCreate(obj *v1alpha1.LVMVolumeGroup) bool {
 }
 
 // Reconcile implements controller.Reconciler.
-func (r *Reconciler) Reconcile(ctx context.Context, request controller.ReconcileRequest[*v1alpha1.LVMVolumeGroup]) (controller.Result, error) {
+func (r *Reconciler) Reconcile(ctx context.Context, request controller.ReconcileRequest[*v1alpha1.LVMVolumeGroup]) (result controller.Result, err error) {
 	log := r.log.Named("reconcile")
 
 	log.Info(fmt.Sprintf("reconciler starts to reconcile the request %s", request.Object.Name))
@@ -328,6 +334,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, request controller.Reconcile
 		return controller.Result{}, err
 	} else if waiting {
 		return controller.Result{RequeueAfter: r.requeueInterval()}, nil
+	}
+
+	// Also on deletion: what is left undone there is not finished later.
+	if r.finishReleases(ctx, lvg) && lvg.DeletionTimestamp == nil {
+		defer func() {
+			if err == nil && (result.RequeueAfter == 0 || result.RequeueAfter > releaseConfirmWindow) {
+				result.RequeueAfter = releaseConfirmWindow
+			}
+		}()
 	}
 
 	// this case handles the situation when a user decides to remove LVMVolumeGroup resource without created VG

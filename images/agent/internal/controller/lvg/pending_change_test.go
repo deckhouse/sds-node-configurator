@@ -188,22 +188,6 @@ func TestARepeatedWipeKeepsTrackOfEveryDisk(t *testing.T) {
 	require.NoError(t, r.wipeFreedPVs(ctx, vgName), "once is enough")
 }
 
-func TestARefusedReduceKeepsTheDisksOfTheUnfinishedOne(t *testing.T) {
-	ctx := context.Background()
-	const vgName = "reduced-vg"
-	mc := mock_utils.NewMockCommands(gomock.NewController(t))
-	r := reconcilerWithMockedCommands(t, mc)
-	mc.EXPECT().ReduceVG(gomock.Any(), vgName, gomock.Any()).Return("vgreduce", utils.ErrLVMChangePending).Times(2)
-	for _, id := range []string{"a", "b"} {
-		require.ErrorIs(t, r.reducePV(ctx, vgName, internal.PVData{PVName: "/dev/" + id, PVUuid: id}), utils.ErrLVMChangePending)
-	}
-
-	r.sdsCache.StorePVs([]internal.PVData{{PVName: "/dev/a", PVUuid: "a"}, {PVName: "/dev/b", PVUuid: "b", VGName: vgName}}, bytes.Buffer{})
-	mc.EXPECT().RemovePV(vgName, []string{"/dev/a"}).Return("pvremove", nil)
-	mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/a"}).Return("udevadm", nil)
-	require.NoError(t, r.wipeFreedPVs(ctx, vgName))
-}
-
 func TestTheOwnerTagIsReplacedInOneCommand(t *testing.T) {
 	ctx := context.Background()
 	mc := mock_utils.NewMockCommands(gomock.NewController(t))

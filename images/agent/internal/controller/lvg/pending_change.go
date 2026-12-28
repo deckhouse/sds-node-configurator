@@ -57,7 +57,7 @@ func (r *Reconciler) freed(vgName string) []internal.PVData {
 	return slices.Clone(pvs)
 }
 
-// wipeFreedPVs finishes what deleteVGIfExist and reducePV could not: a disk with a
+// wipeFreedPVs finishes what deleteVGIfExist could not: a disk with a
 // label left on it, or one that udev still takes for LVM2_member, is not offered as a
 // BlockDevice.
 func (r *Reconciler) wipeFreedPVs(ctx context.Context, vgName string) error {

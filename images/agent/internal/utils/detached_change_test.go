@@ -127,3 +127,23 @@ func TestRunChange_IsNotStartedIfCancelledWhileItWaited(t *testing.T) {
 	require.ErrorIs(t, <-got, context.Canceled)
 	require.Nil(t, cmd.Process)
 }
+
+func TestAnAbandonedChangeTellsHowItEnded(t *testing.T) {
+	for script, succeeded := range map[string]bool{"sleep 0.3": true, "sleep 0.3; exit 5": false} {
+		t.Run(script, func(t *testing.T) {
+			c := commands{changeDeadline: 50 * time.Millisecond}
+			_, _, err := c.runChange(context.Background(), exec.Command("/usr/bin/env", "sh", "-c", script), t.Name())
+			var pending, refused *PendingChangeError
+			require.ErrorAs(t, err, &pending)
+			assert.False(t, pending.Succeeded(), "it is still running")
+
+			_, _, err = c.runChange(context.Background(), exec.Command("/usr/bin/env", "true"), t.Name())
+			require.ErrorAs(t, err, &refused)
+
+			<-pending.done
+			assert.Equal(t, succeeded, pending.Succeeded())
+			assert.False(t, refused.Succeeded(), "a command that was not started")
+			ConfirmLVMRead(time.Now())
+		})
+	}
+}

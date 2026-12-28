@@ -382,6 +382,28 @@ type LVMVolumeGroupStatus struct {
 	// Physical extent size of the Volume Group.
 	// +optional
 	ExtentSize resource.Quantity `json:"extentSize"`
+	// Physical Volumes the agent takes out of the Volume Group because of
+	// `spec.releaseEmptyBlockDevices`. An entry is written before `vgreduce` and removed
+	// once `pvremove` has wiped the label of the Physical Volume or the agent gives it up.
+	// +optional
+	// +listType=map
+	// +listMapKey=pvUUID
+	ReleasingPhysicalVolumes []LVMVolumeGroupReleasingPhysicalVolume `json:"releasingPhysicalVolumes,omitempty"`
+}
+
+// +k8s:deepcopy-gen=true
+type LVMVolumeGroupReleasingPhysicalVolume struct {
+	// LVM Physical Volume UUID.
+	PVUuid string `json:"pvUUID"`
+	// Name of the BlockDevice resource the Physical Volume is on.
+	BlockDevice string `json:"blockDevice"`
+	// Whether `vgreduce` of the agent has taken the Physical Volume out of the Volume
+	// Group. The label is wiped only after that.
+	// +optional
+	RemovedFromVG bool `json:"removedFromVG,omitempty"`
+	// Why the label of the Physical Volume has not been wiped yet. The agent retries.
+	// +optional
+	Message string `json:"message,omitempty"`
 }
 
 // +k8s:deepcopy-gen=true

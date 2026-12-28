@@ -143,6 +143,25 @@ func (lvgCl *LVGClient) UpdateLVGConditionIfNeeded(
 	return nil
 }
 
+// UpdateReleasingPVsIfNeeded replaces status.releasingPhysicalVolumes with what
+// change makes of the list the API server has.
+func (lvgCl *LVGClient) UpdateReleasingPVsIfNeeded(
+	ctx context.Context,
+	lvg *v1alpha1.LVMVolumeGroup,
+	change func([]v1alpha1.LVMVolumeGroupReleasingPhysicalVolume) []v1alpha1.LVMVolumeGroupReleasingPhysicalVolume,
+) error {
+	var written *v1alpha1.LVMVolumeGroup
+	if err := updateStatus(ctx, lvgCl.apiReader, lvgCl.cl, lvg, func(fresh *v1alpha1.LVMVolumeGroup) {
+		written = fresh
+		fresh.Status.ReleasingPhysicalVolumes = change(fresh.Status.ReleasingPhysicalVolumes)
+	}); err != nil {
+		return err
+	}
+	lvg.Status = written.Status
+	lvg.ResourceVersion = written.ResourceVersion
+	return nil
+}
+
 func (lvgCl *LVGClient) DeleteLVMVolumeGroup(
 	ctx context.Context,
 	lvg *v1alpha1.LVMVolumeGroup,

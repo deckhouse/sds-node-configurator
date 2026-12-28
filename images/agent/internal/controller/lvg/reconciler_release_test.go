@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -64,6 +65,8 @@ type releaseFixture struct {
 	lvsErr  error
 	undated []string
 	now     time.Time
+	// beforePVs runs before every read of the Physical Volumes.
+	beforePVs func()
 }
 
 func newReleaseFixture(t *testing.T, enabled bool) *releaseFixture {
@@ -114,8 +117,9 @@ func newReleaseFixture(t *testing.T, enabled bool) *releaseFixture {
 	}
 	f.addBD(v1alpha1.BlockDevice{
 		ObjectMeta: v1.ObjectMeta{Name: "bd-2", Labels: map[string]string{"pool": "b"}},
-		Status:     v1alpha1.BlockDeviceStatus{NodeName: "test_node", Path: "/dev/sdb", PVUuid: "pv-2"},
+		Status:     v1alpha1.BlockDeviceStatus{NodeName: "test_node", Path: "/dev/sdb", PVUuid: "pv-2", FsType: internal.LVMFSType},
 	})
+	f.store(t)
 
 	if enabled {
 		dated := func(ctx context.Context, name string) {
@@ -125,7 +129,11 @@ func newReleaseFixture(t *testing.T, enabled bool) *releaseFixture {
 		}
 		mc.EXPECT().GetAllPVs(gomock.Any()).DoAndReturn(func(ctx context.Context) ([]internal.PVData, string, bytes.Buffer, error) {
 			dated(ctx, "pvs")
-			return f.pvs, "pvs", bytes.Buffer{}, f.pvsErr
+			if f.beforePVs != nil {
+				f.beforePVs()
+			}
+			// A copy: LVM does not change an answer it has given.
+			return slices.Clone(f.pvs), "pvs", bytes.Buffer{}, f.pvsErr
 		}).AnyTimes()
 		mc.EXPECT().GetAllVGs(gomock.Any()).DoAndReturn(func(ctx context.Context) ([]internal.VGData, string, bytes.Buffer, error) {
 			dated(ctx, "vgs")
@@ -140,6 +148,15 @@ func newReleaseFixture(t *testing.T, enabled bool) *releaseFixture {
 
 	f.r.now = func() time.Time { return f.now }
 	return f
+}
+
+// store puts the LVMVolumeGroup of the fixture into the API server, status included.
+func (f *releaseFixture) store(t *testing.T) {
+	t.Helper()
+	status := *f.lvg.Status.DeepCopy()
+	require.NoError(t, f.r.cl.Create(context.Background(), f.lvg))
+	f.lvg.Status = status
+	require.NoError(t, f.r.cl.Status().Update(context.Background(), f.lvg))
 }
 
 func (f *releaseFixture) addBD(bd v1alpha1.BlockDevice) {
@@ -177,6 +194,7 @@ func (f *releaseFixture) expectRelease() {
 			if _, ok := ctx.Deadline(); !ok {
 				f.undated = append(f.undated, "vgreduce")
 			}
+			f.takeOut()
 			return "vgreduce", nil
 		}),
 		f.mc.EXPECT().RemovePV(gomock.Any(), []string{"/dev/sdb"}).Return("pvremove", nil),
@@ -579,6 +597,7 @@ func TestReleaseLostBlockDevices_VGReduceFailureLeavesTheDeviceAlone(t *testing.
 func TestReleaseLostBlockDevices_OnlyTheEmptyDeviceOfTwoIsReleased(t *testing.T) {
 	f := newReleaseFixture(t, true)
 	f.lvg.Status.Nodes[0].Devices = append(f.lvg.Status.Nodes[0].Devices, v1alpha1.LVMVolumeGroupDevice{BlockDevice: "bd-3", PVUuid: "pv-3", Path: "/dev/sdc"})
+	require.NoError(t, f.r.cl.Status().Update(context.Background(), f.lvg))
 	f.addBD(v1alpha1.BlockDevice{
 		ObjectMeta: v1.ObjectMeta{Name: "bd-3", Labels: map[string]string{"pool": "b"}},
 		Status:     v1alpha1.BlockDeviceStatus{NodeName: "test_node", Path: "/dev/sdc", PVUuid: "pv-3"},
@@ -607,12 +626,9 @@ func reconcileWithLostDevice(t *testing.T, enabled bool, pvUsed string) (*v1alph
 	f := newReleaseFixture(t, enabled)
 	f.pvs[1].PVUsed = pvUsed
 
-	lvg := f.lvg.DeepCopy()
+	lvg := f.lvg
 	lvg.Finalizers = []string{internal.SdsNodeConfiguratorFinalizer}
-	status := lvg.Status
-	require.NoError(t, f.r.cl.Create(ctx, lvg))
-	lvg.Status = status
-	require.NoError(t, f.r.cl.Status().Update(ctx, lvg))
+	require.NoError(t, f.r.cl.Update(ctx, lvg))
 
 	bd1 := f.bds["bd-1"]
 	bd1.ResourceVersion = ""

@@ -611,6 +611,37 @@ spec:
                 - Terminating
                 - ""
                 type: string
+              releasingPhysicalVolumes:
+                description: |-
+                  Physical Volumes the agent takes out of the Volume Group because of
+                  `spec.releaseEmptyBlockDevices`. An entry is written before `vgreduce` and removed
+                  once `pvremove` has wiped the label of the Physical Volume or the agent gives it up.
+                items:
+                  properties:
+                    blockDevice:
+                      description: Name of the BlockDevice resource the Physical Volume
+                        is on.
+                      type: string
+                    message:
+                      description: Why the label of the Physical Volume has not been
+                        wiped yet. The agent retries.
+                      type: string
+                    pvUUID:
+                      description: LVM Physical Volume UUID.
+                      type: string
+                    removedFromVG:
+                      description: |-
+                        Whether `vgreduce` of the agent has taken the Physical Volume out of the Volume
+                        Group. The label is wiped only after that.
+                      type: boolean
+                  required:
+                  - blockDevice
+                  - pvUUID
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - pvUUID
+                x-kubernetes-list-type: map
               thinPoolReady:
                 description: Shows the number of healthy and total thin pools.
                 type: string

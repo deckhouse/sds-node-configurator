@@ -88,15 +88,16 @@ func runChangeDetached(ctx context.Context, cmd *exec.Cmd, command string, keys 
 	done := make(chan struct{})
 	go func() {
 		out.err = cmd.Wait()
-		lvmChanges.exit(change)
+		// First the outcome: once the keys are free, Succeeded is asked for it.
 		close(done)
+		lvmChanges.exit(change)
 	}()
 
 	select {
 	case <-done:
 	case <-ctx.Done():
 		if lvmChanges.abandon(change) {
-			return stdout, stderr, pendingError(command)
+			return stdout, stderr, &PendingChangeError{command: command, done: done, outcome: out}
 		}
 		<-done
 	}
@@ -181,6 +182,23 @@ func pendingError(command string) error {
 // PendingChangeError is an ErrLVMChangePending that names the command.
 type PendingChangeError struct {
 	command string
+	// Set for the command itself, not for the ones refused because of it.
+	done    <-chan struct{}
+	outcome *scanOutcome
+}
+
+// Succeeded says whether the command has done its work since. It is false while the
+// command runs and for a command that was not started.
+func (e *PendingChangeError) Succeeded() bool {
+	if e.done == nil {
+		return false
+	}
+	select {
+	case <-e.done:
+		return e.outcome.err == nil
+	default:
+		return false
+	}
 }
 
 func (e *PendingChangeError) Error() string {
