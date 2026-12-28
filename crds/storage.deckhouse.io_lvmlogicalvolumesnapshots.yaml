@@ -94,6 +94,12 @@ spec:
               actualLVNameOnTheNode:
                 description: Name of the volume the snapshot is created from.
                 type: string
+              actualThinPoolNameOnTheNode:
+                description: |-
+                  Name of the thin pool the snapshot is in, as LVM on the node reports it. A volume
+                  restored from the snapshot is created in this thin pool, whatever its
+                  `spec.thin.poolName` is. Empty until the agent has seen the snapshot in LVM.
+                type: string
               actualVGNameOnTheNode:
                 description: Name of the Volume Group, where the snapshot resides
                   in.

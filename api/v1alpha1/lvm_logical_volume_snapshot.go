@@ -95,6 +95,11 @@ type LVMLogicalVolumeSnapshotStatus struct {
 	// Name of the volume the snapshot is created from.
 	// +optional
 	ActualLVNameOnTheNode string `json:"actualLVNameOnTheNode"`
+	// Name of the thin pool the snapshot is in, as LVM on the node reports it. A volume
+	// restored from the snapshot is created in this thin pool, whatever its
+	// `spec.thin.poolName` is. Empty until the agent has seen the snapshot in LVM.
+	// +optional
+	ActualThinPoolNameOnTheNode string `json:"actualThinPoolNameOnTheNode,omitempty"`
 	// Current resource's phase.
 	//
 	// Possible values:

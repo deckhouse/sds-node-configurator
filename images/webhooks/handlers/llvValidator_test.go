@@ -52,6 +52,8 @@ func thinPoolObjects() []client.Object {
 		lvg,
 		testLLV("thin", "pool-a", "", ""), testLLV("thick", "", "", ""), testLLV("outside", "manual", "", ""),
 		testLLVS("thin-snap", "thin"), testLLVS("outside-snap", "outside"), testLLVS("sourceless-snap", "absent"),
+		placedLLVS("placed-snap", "absent", "pool-a"), placedLLVS("placed-outside-snap", "absent", "manual"),
+		placedLLVS("moved-snap", "outside", "pool-a"), placedLLVS("moved-outside-snap", "thin", "manual"),
 	}
 }
 
@@ -60,6 +62,13 @@ func testLLVS(name, source string) *cn.LVMLogicalVolumeSnapshot {
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec:       cn.LVMLogicalVolumeSnapshotSpec{LVMLogicalVolumeName: source},
 	}
+}
+
+// placedLLVS has the thin pool in the status.
+func placedLLVS(name, source, pool string) *cn.LVMLogicalVolumeSnapshot {
+	llvs := testLLVS(name, source)
+	llvs.Status = &cn.LVMLogicalVolumeSnapshotStatus{ActualThinPoolNameOnTheNode: pool}
+	return llvs
 }
 
 func failingGets() *interceptor.Funcs {
@@ -91,6 +100,11 @@ func TestLLVValidate(t *testing.T) {
 		{name: "a volume restored from a snapshot", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "thin-snap")},
 		{name: "a volume restored from a snapshot outside the spec", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "outside-snap"), wantMessage: "the source LVMLogicalVolumeSnapshot outside-snap: the source LVMLogicalVolume outside: " + outsideSpec},
 		{name: "a volume restored from a snapshot without its volume", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "sourceless-snap")},
+		{name: "a snapshot without its volume, in a recorded pool of the spec", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "placed-snap")},
+		{name: "a snapshot in another pool of the spec than the restored volume names", op: model.OperationCreate, llv: testLLV("restored", "pool-b", llvsKind, "placed-snap")},
+		{name: "a snapshot without its volume, in a recorded pool outside the spec", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "placed-outside-snap"), wantMessage: "the source LVMLogicalVolumeSnapshot placed-outside-snap: " + outsideSpec},
+		{name: "the recorded pool is believed over the spec of the source", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "moved-snap")},
+		{name: "the recorded pool outside the spec is believed over the spec of the source", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "moved-outside-snap"), wantMessage: outsideSpec},
 		{name: "a snapshot that does not exist", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "absent")},
 		{name: "a volume in a pool of the spec", op: model.OperationCreate, llv: testLLV("plain", "pool-b", "", "")},
 		{name: "a volume in a pool outside the spec", op: model.OperationCreate, llv: testLLV("plain", "manual", "", ""), wantMessage: outsideSpec},

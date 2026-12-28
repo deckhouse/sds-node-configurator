@@ -81,8 +81,13 @@ func cloneProblem(ctx context.Context, cl client.Reader, log logger.Logger, llv 
 }
 
 // restoreProblem checks the pool of the snapshot: LVM restores a volume there,
-// whatever spec.thin.poolName says. The snapshot itself does not record the pool,
-// so it is unknown once the volume it was taken from is deleted.
+// whatever spec.thin.poolName says. A different pool in the spec is let through:
+// sds-local-volume puts the pool of the class there, and such volumes are restored.
+//
+// Until the agent records the pool, it is the one of the volume the snapshot was
+// taken from. When that volume is deleted as well, the pool is unknown and the
+// request is let through: the node may be away for long, and refusing would break
+// restores from the pools that are in the spec. The alert reports the volume.
 func restoreProblem(ctx context.Context, cl client.Reader, log logger.Logger, llv *cn.LVMLogicalVolume) string {
 	if llv.Spec.Source == nil || llv.Spec.Source.Kind != llvSourceKindLLVS {
 		return ""
@@ -93,7 +98,14 @@ func restoreProblem(ctx context.Context, cl client.Reader, log logger.Logger, ll
 		log.Warn("unable to read the source LVMLogicalVolumeSnapshot, its thin pool is not checked", "llv", llv.Name, "sourceLLVS", llv.Spec.Source.Name, "error", err.Error())
 		return ""
 	}
-	if problem := volumeThinPoolProblem(ctx, cl, log, snapshot.Spec.LVMLogicalVolumeName); problem != "" {
+	var problem string
+	if snapshot.Status != nil && snapshot.Status.ActualThinPoolNameOnTheNode != "" {
+		// The agent restores only within the Volume Group of the snapshot.
+		problem = thinPoolProblem(ctx, cl, log, llv.Spec.LVMVolumeGroupName, snapshot.Status.ActualThinPoolNameOnTheNode)
+	} else {
+		problem = volumeThinPoolProblem(ctx, cl, log, snapshot.Spec.LVMLogicalVolumeName)
+	}
+	if problem != "" {
 		return fmt.Sprintf("the source LVMLogicalVolumeSnapshot %s: %s", snapshot.Name, problem)
 	}
 	return ""

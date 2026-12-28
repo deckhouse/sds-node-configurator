@@ -30,6 +30,11 @@ spec:
                 actualLVNameOnTheNode:
                   description: |
                     Фактическое имя тома на узле, с которого создан снимок.
+                actualThinPoolNameOnTheNode:
+                  description: |
+                    Имя thin pool, в котором находится снимок, по данным LVM на узле. Том, восстановленный
+                    из снимка, создаётся в этом thin pool независимо от своего `spec.thin.poolName`.
+                    Пусто, пока агент не увидел снимок в LVM.
                 phase:
                   description: |
                     Текущая фаза ресурса.

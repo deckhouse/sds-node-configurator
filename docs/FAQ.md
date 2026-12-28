@@ -462,7 +462,13 @@ Volumes and snapshots that are already in such a thin pool keep working and can 
 
 While the webhook is unavailable, requests are let through.
 
-A volume restored from a snapshot whose source volume has been deleted is checked only by its own `spec.thin.poolName`: the snapshot does not record its thin pool. LVM still restores the volume in the thin pool of the snapshot, even if that pool is not in `spec.thinPools`, and the alert below does not report such a volume. Before restoring, return the thin pool of the snapshot to `spec.thinPools`.
+LVM restores a volume in the thin pool of the snapshot, even if `spec.thin.poolName` of the volume names another one, so the pool of the snapshot is checked as well. The agent writes it to the status of the snapshot:
+
+```shell
+d8 k get llvs %llvs-name% -o jsonpath='{.status.actualThinPoolNameOnTheNode}'
+```
+
+For the snapshots created by an earlier version, the agent reads the thin pool from LVM when it starts after the update. The field stays empty while the node is unavailable or LVM does not show the snapshot. Until then the thin pool of the source volume is checked instead. If the source volume has been deleted too, the restore is let through with a check of its own `spec.thin.poolName` only; the alert below reports the volume once the thin pool of the snapshot is known. Before such a restore, make sure that the thin pool of the snapshot is in `spec.thinPools`.
 
 The [D8SdsNodeConfiguratorThinPoolOutsideSpecHasVolumes](#what-does-the-d8sdsnodeconfiguratorthinpooloutsidespechasvolumes-alert-mean) alert reports volumes that got into such a thin pool.
 
@@ -475,7 +481,7 @@ A thin pool that is on the node but not in `spec.thinPools` of its [LVMVolumeGro
 
 The module does not manage such a pool and does not extend it. If the pool runs out of data or metadata space, writes to its volumes fail.
 
-To list the volumes, use the `sds_node_configurator_thin_pool_outside_spec_volume` metric: it has one series for each volume. A snapshot whose source volume has been deleted is not in it, because nothing in the resource says which pool holds it.
+To list the volumes, use the `sds_node_configurator_thin_pool_outside_spec_volume` metric: it has one series for each volume. A snapshot is counted in the thin pool from its `status.actualThinPoolNameOnTheNode`. A snapshot whose source volume has been deleted is not in the metric while this field is empty. A volume restored from a snapshot is counted in the pool of the snapshot, and after the snapshot is deleted in the pool from its own `spec.thin.poolName`.
 
 New volumes in the pool, clones and restored volumes included, are [rejected](#what-is-rejected-in-a-thin-pool-that-is-not-in-the-lvmvolumegroup-spec). The next version of the module will also reject new snapshots of the volumes in it: their VolumeSnapshots, and the backups that rely on them, will stop being created.
 
