@@ -1,0 +1,13 @@
+date: "2026-12-26"
+
+summary: "A disk freed by the deletion of an `LVMVolumeGroup` becomes available again even when udev misses the removal of its Physical Volume."
+
+highlights:
+  - "Deleting an `LVMVolumeGroup` no longer leaves its disk with `consumable: false` because of an `LVM2_member` signature that is no longer there."
+
+fixes:
+  - "After an `LVMVolumeGroup` was deleted, the `BlockDevice` of its disk could stay `consumable: false` with the message `the device carries a LVM2_member filesystem`, although the disk was already empty: udev had missed the removal of the Physical Volume. The agent now asks udev to read the disk again right after the removal."
+
+upgrade_notes:
+  - "The pods of the agent are recreated on every node when the module is updated. Volumes stay available."
+  - "A disk that was already stuck this way before the update stays stuck. On its node, run `blkid -p /dev/sdX` as root: if it prints nothing, there is no signature on the disk. Then run `udevadm trigger --action=change /dev/sdX`; it only makes udev read the disk again and does not change the data. For a multipath device, use the path of the multipath device."

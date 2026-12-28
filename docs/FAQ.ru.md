@@ -141,18 +141,24 @@ lvs --noheadings -o vg_name,lv_name,lv_tags -S 'segtype!="thin-pool"' | grep -v 
 
 ### Откат на версию без тега
 
-Прежние версии не учитывают тег и снова принимают любой логический том по имени: отклонённый LVMLogicalVolume после отката перейдёт в `Created`, а его удаление удалит чужой логический том. До отката, пока работает новая версия, прекратите создавать и удалять тома и найдите ресурсы, которые отклонены или удаляются:
+Прежние версии не учитывают тег и снова принимают любой логический том по имени: отклонённый LVMLogicalVolume после отката перейдёт в `Created`, а его удаление удалит чужой логический том. До отката, пока работает новая версия, прекратите создавать и удалять тома и найдите ресурсы, которые отклонены, удаляются, остались без логического тома или без группы томов:
 
 ```shell
-d8 k get lvmlogicalvolume -o json | jq -r '.items[]
-  | ([.status.reason] + [.status.conditions[]?.message] | map(. // "")) as $texts
+d8 k get lvg,llv,llvs -o json | jq -r '(.items | map(select(.kind == "LVMVolumeGroup") | {(.metadata.name): (.status.vgUUID // "")}) | add) as $vg
+  | .items[]
+  | ([.status.conditions[]? | select(.status != "True") | .message // ""] | join("; ")) as $why
   | select(.metadata.deletionTimestamp != null
-      or ($texts | any(contains("storage.deckhouse.io/lvmLogicalVolumeName") or contains("is tagged as belonging to"))))
-  | [.metadata.name, (if .metadata.deletionTimestamp then "Terminating" else .status.phase end), ($texts | map(select(. != "")) | first // "")] | @tsv'
+      or (.status.phase | IN("Created", "Ready") | not)
+      or (.kind == "LVMVolumeGroup" and $why != "")
+      or (.kind == "LVMLogicalVolume" and (.status.vgUUID // "") != $vg[.spec.lvmVolumeGroupName]))
+  | [.kind, .metadata.name, (if .metadata.deletionTimestamp then "Terminating" else .status.phase end), (if $why != "" then $why else .status.reason // "" end)] | @tsv'
 ```
 
 Разберите каждый из них:
 
+- **LVMVolumeGroup с ошибкой.** Сначала устраните причину из сообщения: группа томов и данные могут быть целы. Если не хватает диска, сравните LVMLogicalVolume этой группы с выводом `lvs`: том, которого на узле уже нет, может оставаться в `Created`.
+- **Логического тома нет на узле.** Верните его или, если данные не нужны, удалите том: прежняя версия создаст его заново, пустым.
+- **Фаза `Resizing`.** Дождитесь `Created`.
 - **Ресурс удаляется.** Дождитесь его исчезновения. Если он не исчезает, причина указана в условии `Ready`. Если удаление ждёт финализатора другого модуля, тег ещё не проверялся, поэтому такое удаление тоже должно завершиться.
 - **Логический том принадлежит ресурсу.** Добавьте тег, как описано выше. Удаляемый ресурс после этого исчезнет вместе с логическим томом.
 - **Логический том не принадлежит ресурсу.** Удалите LVMLogicalVolume, если он ещё не удаляется, и дождитесь его исчезновения: новая версия оставит логический том на месте. Если удаление удерживается, потому что на логическом томе нет тега, пометьте его именем, которого нет ни у одного LVMLogicalVolume: так агент узнает, что том чужой. Когда ресурс исчезнет, снимите тег:
@@ -164,7 +170,7 @@ d8 k get lvmlogicalvolume -o json | jq -r '.items[]
 
 Удалите также LVMLogicalVolumeSnapshot, у которых в `status.reason` сказано, что логический том не помечен для них.
 
-Откатывайтесь, только когда список пуст. Теги на обслуживаемых томах можно оставить.
+Откатывайтесь, только когда каждый ресурс из списка разобран. Том с пустым `status.vgUUID` может остаться в списке: проверьте командой `lvs`, что его логический том есть на узле. Теги на обслуживаемых томах можно оставить.
 
 ### Миграция с LINSTOR
 

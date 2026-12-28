@@ -141,18 +141,24 @@ lvs --noheadings -o vg_name,lv_name,lv_tags -S 'segtype!="thin-pool"' | grep -v 
 
 ### Rolling back to a version without the tag
 
-The previous versions ignore the tag and take over any Logical Volume by its name again: an LVMLogicalVolume that was refused becomes `Created` after the rollback, and deleting it removes a Logical Volume that is not its own. Before the rollback, while the new version is still running, stop creating and deleting volumes and find the resources that were refused or are being deleted:
+The previous versions ignore the tag and take over any Logical Volume by its name again: an LVMLogicalVolume that was refused becomes `Created` after the rollback, and deleting it removes a Logical Volume that is not its own. Before the rollback, while the new version is still running, stop creating and deleting volumes and find the resources that were refused, are being deleted, or are left without their Logical Volume or Volume Group:
 
 ```shell
-d8 k get lvmlogicalvolume -o json | jq -r '.items[]
-  | ([.status.reason] + [.status.conditions[]?.message] | map(. // "")) as $texts
+d8 k get lvg,llv,llvs -o json | jq -r '(.items | map(select(.kind == "LVMVolumeGroup") | {(.metadata.name): (.status.vgUUID // "")}) | add) as $vg
+  | .items[]
+  | ([.status.conditions[]? | select(.status != "True") | .message // ""] | join("; ")) as $why
   | select(.metadata.deletionTimestamp != null
-      or ($texts | any(contains("storage.deckhouse.io/lvmLogicalVolumeName") or contains("is tagged as belonging to"))))
-  | [.metadata.name, (if .metadata.deletionTimestamp then "Terminating" else .status.phase end), ($texts | map(select(. != "")) | first // "")] | @tsv'
+      or (.status.phase | IN("Created", "Ready") | not)
+      or (.kind == "LVMVolumeGroup" and $why != "")
+      or (.kind == "LVMLogicalVolume" and (.status.vgUUID // "") != $vg[.spec.lvmVolumeGroupName]))
+  | [.kind, .metadata.name, (if .metadata.deletionTimestamp then "Terminating" else .status.phase end), (if $why != "" then $why else .status.reason // "" end)] | @tsv'
 ```
 
 Resolve every one of them:
 
+- **An LVMVolumeGroup with an error.** First remove the cause named in the message: the Volume Group and its data may be intact. If a disk is missing, compare the LVMLogicalVolumes of the group with the output of `lvs`: a volume that is no longer on the node can stay in `Created`.
+- **The Logical Volume is not on the node.** Bring it back or, if the data is not needed, delete the volume: an earlier version creates it again, empty.
+- **The `Resizing` phase.** Wait for `Created`.
 - **Being deleted.** Wait until the resource is gone. If it is not, the `Ready` condition says what holds it. A deletion that waits for a finalizer of another module has not been checked against the tag yet, so it has to finish as well.
 - **The Logical Volume belongs to the resource.** Add the tag as described above. A resource being deleted is then removed together with the Logical Volume.
 - **The Logical Volume does not belong to the resource.** Delete the LVMLogicalVolume, if it is not being deleted yet, and wait until it is gone: the new version leaves the Logical Volume in place. If the deletion is held because the Logical Volume has no tag, tag it with a name that no LVMLogicalVolume has, which tells the agent that it is somebody else's. Remove the tag once the resource is gone:
@@ -164,7 +170,7 @@ Resolve every one of them:
 
 Delete the LVMLogicalVolumeSnapshots whose `status.reason` says that the Logical Volume is not tagged for them, too.
 
-Roll back only when the list is empty. The tags of the volumes that are served may stay.
+Roll back only when every resource in the list has been resolved. A volume with an empty `status.vgUUID` can stay in the list: check with `lvs` that its Logical Volume is on the node. The tags of the volumes that are served may stay.
 
 ### Migration from LINSTOR
 
