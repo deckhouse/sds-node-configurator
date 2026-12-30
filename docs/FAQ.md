@@ -269,6 +269,31 @@ The message of the `Ready` condition says exactly what holds a volume, see [Why 
 
 The alert does not fire while the data of a volume is being erased (`volumeCleanup`), which can take hours, or while other volumes wait for the agent of the same node to erase it. It does not fire for the volumes of a node that is not in the cluster either: `D8SdsNodeConfiguratorResourcesOfMissingNodeStuck` covers those.
 
+## What does the D8SdsNodeConfiguratorUnreferencedLogicalVolumes alert mean?
+
+**Check with the data owner before cleaning anything up.** A logical volume can still contain the only copy of the data. For example, a node may have returned after the controller released the finalizer of a deleted volume or snapshot while the node was away. The agent reports the finding and leaves the volume and its tags intact.
+
+1. Find the `UnreferencedLogicalVolumes` Warning on the LVMVolumeGroup. It names newly detected volumes and can truncate a long list. Events expire, and the agent does not repeat the warning on every scan.
+
+   ```shell
+   d8 k -n default get events --field-selector reason=UnreferencedLogicalVolumes
+   d8 k get lvg,llv,llvs -o wide
+   ```
+
+2. On the node in the alert, list the volumes and check the VG UUID against `status.vgUUID` of the LVMVolumeGroup:
+
+   ```shell
+   lvs -o vg_name,vg_uuid,lv_name,lv_uuid,lv_size,pool_lv,lv_tags <vg>
+   ```
+
+3. Compare `storage.deckhouse.io/lvmLogicalVolumeName` with the LVMLogicalVolume name. For a snapshot, check both `storage.deckhouse.io/enabled=true` and `storage.deckhouse.io/lvmLogicalVolumeSnapshotName`. Check the actual volume name, node, pool, PersistentVolumes and snapshots as well. If the owner is unclear, keep the volume. Recover any required data and verify the backup before considering manual cleanup.
+
+The agent checks managed VGs on this node. It skips a VG if its LVMVolumeGroup is missing, is being deleted or has a different VG UUID. The agent must see the same LV UUID and confirm the absence of the named resource directly with the API server on two scans. A deleting resource still counts. The tags contain names only: even a resource in another VG with the same name suppresses the warning. Pools and volumes without an owner tag, including older untagged volumes, are outside this check. The event can recur after an agent restart.
+
+The agent checks its local resource cache on each processed scan and rechecks reported findings with the API server every 10 minutes. An LVM warning specific to one VG suspends detection only for that VG. If the agent cannot identify the affected VG, it suspends detection for the node. In either case it clears a finding when the owner reappears in the cache. After an hour without a successful check it logs one warning until checks resume.
+
+`sds_node_configurator_lvm_unreferenced_logical_volumes` counts the volumes by node, VG and thin pool (empty for thick volumes). `sds_node_configurator_lvm_unreferenced_logical_volume_size_bytes` sums their logical sizes. Thin volumes and snapshots may share blocks, so this sum cannot predict how much space cleanup would free. A failed scan or API read leaves the last confirmed figures in place. The alert fires after 10 minutes.
+
 ## A disk came back with a Volume Group whose resources were deleted. What do I do with it?
 
 The LVMVolumeGroup and its LVMLogicalVolumes were deleted while the disk was disconnected, so their Logical Volumes and the data on them are still on the disk. The signs of it:

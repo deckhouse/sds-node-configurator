@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/pilebones/go-udev/crawler"
@@ -66,13 +67,14 @@ type scanner struct {
 	// from: utils.ProcHostMountInfo, a fake one in tests.
 	hostMountInfo string
 	owners        utils.VGOwnershipSource
+	volumes       *VolumeReporter
 	// onForeignLoopEvent is called for every udev event dropped as a foreign
 	// loop's; Run points it at the metric. Nil in tests that do not count.
 	onForeignLoopEvent func()
 }
 
-func NewScanner(commands utils.Commands, owners utils.VGOwnershipSource) Scanner {
-	return &scanner{commands: commands, hostMountInfo: utils.ProcHostMountInfo, owners: owners}
+func NewScanner(commands utils.Commands, owners utils.VGOwnershipSource, volumes *VolumeReporter) Scanner {
+	return &scanner{commands: commands, hostMountInfo: utils.ProcHostMountInfo, owners: owners, volumes: volumes}
 }
 
 func (s *scanner) Run(
@@ -167,6 +169,15 @@ func (s *scanner) listen(
 	fill func() error,
 	discover func(context.Context) (controller.Result, error),
 ) error {
+	if s.volumes != nil {
+		reportCtx, cancel := context.WithCancel(ctx)
+		var worker sync.WaitGroup
+		worker.Go(func() { s.volumes.run(reportCtx, log, cfg.CmdDeadlineDuration) })
+		defer func() {
+			cancel()
+			worker.Wait()
+		}()
+	}
 	// duration debounces a burst of udev events: every event pushes the fill back
 	// by a second so the cache is built once the burst settles.
 	duration := s.debounce
@@ -517,6 +528,13 @@ func (s *scanner) fillTheCache(ctx context.Context, log logger.Logger, cache *ca
 		for _, err := range errs {
 			log.Warn(fmt.Sprintf("metrics update error: %v", err))
 		}
+	}
+
+	if s.volumes != nil {
+		scan := s.volumes.newScan(vgs, lvs)
+		scan.pvs = pvs
+		scan.diagnostics = []bytes.Buffer{lvsErr, vgsErr, pvsErr}
+		s.volumes.submit(scan)
 	}
 
 	return nil

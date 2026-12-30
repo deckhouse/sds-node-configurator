@@ -357,8 +357,9 @@ func run() int {
 		return 1
 	}
 
+	volumes := scanner.NewVolumeReporter(mgr.GetClient(), mgr.GetAPIReader(), internal.NewEventRecorder(mgr, "volume-reporter"), metrics, cfgParams.NodeName, clusterTag)
 	go func() {
-		if err = scanner.NewScanner(commands, vgOwners).Run(
+		if err := scanner.NewScanner(commands, vgOwners, volumes).Run(
 			ctx,
 			log,
 			*cfgParams,

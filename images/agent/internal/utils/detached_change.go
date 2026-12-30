@@ -44,11 +44,57 @@ var ErrLVMChangePending = errors.New("a previous LVM command did not finish in t
 // in the same Volume Group or on the same device until it exits and a scan that began
 // after that has filled the cache: decisions are taken from the cache, and the one
 // filled earlier does not have the outcome.
-var lvmChanges = changeRegistry{pending: make(map[string]*pendingChange)}
+var lvmChanges = changeRegistry{pending: make(map[string]*pendingChange), activity: make(map[string]changeActivity), current: &LVMChangeSnapshot{}}
 
 type changeRegistry struct {
-	mu      sync.Mutex
-	pending map[string]*pendingChange
+	mu       sync.Mutex
+	pending  map[string]*pendingChange
+	activity map[string]changeActivity
+	current  *LVMChangeSnapshot
+}
+
+// Unlike pending, activity also covers commands within their deadline. It only
+// tells observers whether the latest scan can be trusted, never blocks a command.
+type changeActivity struct {
+	running  int
+	lastExit time.Time
+}
+
+// A later scan can clear busy keys while an older scan waits for the API.
+// Only readers of older snapshots keep the intervening batches alive: the
+// registry points at the tail and has no reference back to old keys.
+type LVMChangeSnapshot struct {
+	cleared []string
+	next    *LVMChangeSnapshot
+}
+
+func SnapshotLVMChanges() (*LVMChangeSnapshot, map[string]bool) {
+	lvmChanges.mu.Lock()
+	defer lvmChanges.mu.Unlock()
+	return lvmChanges.current, lvmChanges.busyKeys()
+}
+
+func (s *LVMChangeSnapshot) ChangedKeys() map[string]bool {
+	lvmChanges.mu.Lock()
+	defer lvmChanges.mu.Unlock()
+	keys := lvmChanges.busyKeys()
+	for ; s != nil; s = s.next {
+		for _, key := range s.cleared {
+			keys[key] = true
+		}
+	}
+	return keys
+}
+
+func (r *changeRegistry) busyKeys() map[string]bool {
+	keys := make(map[string]bool, len(r.activity))
+	for key := range r.activity {
+		keys[key] = true
+	}
+	for key := range r.pending {
+		keys[key] = true
+	}
+	return keys
 }
 
 type pendingChange struct {
@@ -117,7 +163,15 @@ func (r *changeRegistry) start(ctx context.Context, cmd *exec.Cmd, keys []string
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	for _, key := range keys {
+		a := r.activity[key]
+		a.running++
+		r.activity[key] = a
+	}
+	return nil
 }
 
 // check is called with mu held.
@@ -156,6 +210,13 @@ func (r *changeRegistry) exit(change *lvmChange) {
 	defer r.mu.Unlock()
 
 	change.exited = true
+	for _, key := range change.keys {
+		if a, ok := r.activity[key]; ok {
+			a.running--
+			a.lastExit = time.Now()
+			r.activity[key] = a
+		}
+	}
 	if !change.abandoned {
 		return
 	}
@@ -213,10 +274,22 @@ func ConfirmLVMRead(started time.Time) {
 	lvmChanges.mu.Lock()
 	defer lvmChanges.mu.Unlock()
 
+	current := lvmChanges.current
+	for key, a := range lvmChanges.activity {
+		if a.running == 0 && a.lastExit.Before(started) {
+			current.cleared = append(current.cleared, key)
+			delete(lvmChanges.activity, key)
+		}
+	}
 	for key, p := range lvmChanges.pending {
 		if len(p.running) == 0 && p.finished.Before(started) {
+			current.cleared = append(current.cleared, key)
 			delete(lvmChanges.pending, key)
 		}
+	}
+	if len(current.cleared) != 0 {
+		current.next = &LVMChangeSnapshot{}
+		lvmChanges.current = current.next
 	}
 }
 

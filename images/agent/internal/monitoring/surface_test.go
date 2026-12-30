@@ -78,6 +78,8 @@ var wantSurface = []string{
 	"sds_node_configurator_lvm_thin_pool_size_bytes                         GAUGE   node,thin_pool,volume_group",
 	"sds_node_configurator_lvm_thin_pool_used_bytes                         GAUGE   node,thin_pool,volume_group",
 	"sds_node_configurator_lvm_thin_pool_used_percent                       GAUGE   node,thin_pool,volume_group",
+	"sds_node_configurator_lvm_unreferenced_logical_volume_size_bytes       GAUGE   node,thin_pool,volume_group",
+	"sds_node_configurator_lvm_unreferenced_logical_volumes                 GAUGE   node,thin_pool,volume_group",
 	"sds_node_configurator_lvm_volume_group_free_bytes                      GAUGE   node,volume_group",
 	"sds_node_configurator_lvm_volume_group_import_refused_total            COUNTER lvg_name,node,volume_group",
 	"sds_node_configurator_lvm_volume_group_size_bytes                      GAUGE   node,volume_group",
@@ -126,6 +128,7 @@ func touchEverySeries(m *Metrics) {
 	m.LVMActivationTotal("vg", "success").Inc()
 	m.LVMVolumeGroupImportRefusedTotal("vg", "lvg").Inc()
 	m.SetBlockDevicesMissing(map[string]int{v1alpha1.ReasonDeviceNotFound: 1})
+	m.SetUnreferencedVolumes(map[VolumeLocation]VolumeTotals{{VG: "vg", ThinPool: "tp"}: {Count: 1, Bytes: 1}})
 	m.FileDeviceGrowth("lvg", "ok")
 	m.SetFileDeviceSizeLimits(map[[2]string]int64{{"lvg", "fd"}: 1})
 	m.SetUnreadableMultipathMaps(1)

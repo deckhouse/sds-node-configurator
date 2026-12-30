@@ -40,6 +40,32 @@ func TestRunChangeReturnsWhatTheProcessWrote(t *testing.T) {
 	assert.NoError(t, LVMChangePending(t.Name()), "a command that ended in time holds nothing")
 }
 
+func TestChangeWithinDeadlineNeedsAFreshScanForReporting(t *testing.T) {
+	key := t.Name()
+	before, _ := SnapshotLVMChanges()
+	cmd := exec.Command("/usr/bin/env", "true")
+	require.NoError(t, lvmChanges.start(t.Context(), cmd, []string{key}))
+	started := time.Now()
+	ConfirmLVMRead(started)
+	assert.True(t, before.ChangedKeys()[key])
+	assert.NoError(t, LVMChangePending(key))
+	require.NoError(t, cmd.Wait())
+	lvmChanges.exit(&lvmChange{keys: []string{key}})
+	ConfirmLVMRead(started)
+	assert.True(t, before.ChangedKeys()[key])
+	ConfirmLVMRead(time.Now())
+	after, busy := SnapshotLVMChanges()
+	assert.False(t, busy[key])
+	assert.False(t, after.ChangedKeys()[key])
+	assert.True(t, before.ChangedKeys()[key], "older readers must still see the change")
+	finish, confirm := AbandonLVMChangeForTest("lvcreate", "other")
+	finish()
+	confirm()
+	assert.True(t, before.ChangedKeys()["other"])
+	assert.True(t, after.ChangedKeys()["other"])
+	assert.False(t, after.ChangedKeys()[key])
+}
+
 func TestAbandonedChangeHoldsItsKeysUntilLVMIsReadAgain(t *testing.T) {
 	c := commands{changeDeadline: 100 * time.Millisecond}
 	vg, pv := t.Name()+"-vg", t.Name()+"-pv"

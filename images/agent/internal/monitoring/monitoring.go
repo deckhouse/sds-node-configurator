@@ -36,6 +36,17 @@ const (
 )
 
 var (
+	unreferencedVolumes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "lvm_unreferenced_logical_volumes",
+		Help:      "Number of tagged logical volumes whose volume or snapshot resource is missing. An empty thin_pool denotes thick volumes.",
+	}, []string{"node", "volume_group", "thin_pool"})
+	unreferencedVolumeSize = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "lvm_unreferenced_logical_volume_size_bytes",
+		Help:      "Sum of logical sizes of tagged volumes without a resource, including virtual sizes of thin volumes and snapshots.",
+	}, []string{"node", "volume_group", "thin_pool"})
+
 	reconcilesCountTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "reconciles_count_total",
@@ -370,6 +381,7 @@ var (
 )
 
 func init() {
+	metrics.Registry.MustRegister(unreferencedVolumes, unreferencedVolumeSize)
 	metrics.Registry.MustRegister(reconcilesCountTotal)
 	metrics.Registry.MustRegister(reconcileDuration)
 	metrics.Registry.MustRegister(utilsCommandsDuration)
@@ -424,12 +436,13 @@ type Metrics struct {
 	c    clock.Clock
 
 	// State for tracking previous metrics to cleanup stale ones
-	mu                sync.Mutex
-	previousVGs       map[string]bool
-	previousThinPools map[string]bool
-	previousLVs       map[string]bool
-	previousLVGVGs    map[string]bool
-	previousLVGTPs    map[string]bool
+	mu                   sync.Mutex
+	previousUnreferenced map[VolumeLocation]VolumeTotals
+	previousVGs          map[string]bool
+	previousThinPools    map[string]bool
+	previousLVs          map[string]bool
+	previousLVGVGs       map[string]bool
+	previousLVGTPs       map[string]bool
 	// previousSizeLimits are the OnDemand file devices whose sizeLimit was
 	// published last time.
 	previousSizeLimits map[[2]string]bool
@@ -457,6 +470,25 @@ func GetMetrics(nodeName string) *Metrics {
 		previousFileDirs:  make(map[string]bool),
 		missingReasons:    make(map[string]struct{}),
 	}
+}
+
+type VolumeLocation struct{ VG, ThinPool string }
+type VolumeTotals struct{ Count, Bytes float64 }
+
+func (m *Metrics) SetUnreferencedVolumes(totals map[VolumeLocation]VolumeTotals) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for loc := range m.previousUnreferenced {
+		if _, ok := totals[loc]; !ok {
+			unreferencedVolumes.DeleteLabelValues(m.node, loc.VG, loc.ThinPool)
+			unreferencedVolumeSize.DeleteLabelValues(m.node, loc.VG, loc.ThinPool)
+		}
+	}
+	for loc, total := range totals {
+		unreferencedVolumes.WithLabelValues(m.node, loc.VG, loc.ThinPool).Set(total.Count)
+		unreferencedVolumeSize.WithLabelValues(m.node, loc.VG, loc.ThinPool).Set(total.Bytes)
+	}
+	m.previousUnreferenced = totals
 }
 
 func (m *Metrics) GetEstimatedTimeInSeconds(since time.Time) float64 {
