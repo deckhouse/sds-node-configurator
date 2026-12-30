@@ -52,10 +52,10 @@ func TestStableBlockDeviceValidationMessages(t *testing.T) {
 		"bd-a": {ObjectMeta: v1.ObjectMeta{Name: "bd-a"}},
 	}
 	for range 100 {
-		_, create := r.validateLVGForCreateFunc(t.Context(), lvg, bds)
-		_, update, _ := r.validateLVGForUpdateFunc(t.Context(), lvg, bds)
-		require.Equal(t, "BlockDevice bd-a is not consumable. BlockDevice bd-b is not consumable. ", create)
-		require.Equal(t, "BlockDevice bd-a is not consumable. ", update)
+		create := r.validateLVGForCreateFunc(t.Context(), lvg, bds)
+		update, _ := r.validateLVGForUpdateFunc(t.Context(), lvg, bds)
+		require.Equal(t, "BlockDevice bd-a is not consumable. BlockDevice bd-b is not consumable. ", create.message)
+		require.Equal(t, "BlockDevice bd-a is not consumable. ", update.message)
 	}
 }
 
@@ -116,10 +116,8 @@ func TestLVMVolumeGroupWatcherCtrl(t *testing.T) {
 
 			r.sdsCache.StorePVs(pvs, bytes.Buffer{})
 
-			valid, reason, _ := r.validateLVGForUpdateFunc(ctx, lvg, bds)
-			if assert.True(t, valid) {
-				assert.Equal(t, "", reason)
-			}
+			failure, _ := r.validateLVGForUpdateFunc(ctx, lvg, bds)
+			assert.Empty(t, failure.message)
 		})
 
 		t.Run("without_thin_pools_returns_false", func(t *testing.T) {
@@ -176,8 +174,9 @@ func TestLVMVolumeGroupWatcherCtrl(t *testing.T) {
 			r.sdsCache.StorePVs(pvs, bytes.Buffer{})
 
 			// new block device is not consumable
-			valid, _, _ := r.validateLVGForUpdateFunc(ctx, lvg, bds)
-			assert.False(t, valid)
+			failure, _ := r.validateLVGForUpdateFunc(ctx, lvg, bds)
+			assert.NotEmpty(t, failure.message)
+			assert.Empty(t, failure.backoffCause)
 		})
 
 		t.Run("with_thin_pools_returns_true", func(t *testing.T) {
@@ -246,10 +245,8 @@ func TestLVMVolumeGroupWatcherCtrl(t *testing.T) {
 			r.sdsCache.StorePVs(pvs, bytes.Buffer{})
 			r.sdsCache.StoreVGs(vgs, bytes.Buffer{})
 
-			valid, reason, _ := r.validateLVGForUpdateFunc(ctx, lvg, bds)
-			if assert.True(t, valid) {
-				assert.Equal(t, "", reason)
-			}
+			failure, _ := r.validateLVGForUpdateFunc(ctx, lvg, bds)
+			assert.Empty(t, failure.message)
 		})
 
 		t.Run("with_thin_pools_returns_false", func(t *testing.T) {
@@ -323,8 +320,8 @@ func TestLVMVolumeGroupWatcherCtrl(t *testing.T) {
 			r.sdsCache.StorePVs(pvs, bytes.Buffer{})
 			r.sdsCache.StoreVGs(vgs, bytes.Buffer{})
 
-			valid, _, _ := r.validateLVGForUpdateFunc(ctx, lvg, bds)
-			assert.False(t, valid)
+			failure, _ := r.validateLVGForUpdateFunc(ctx, lvg, bds)
+			assert.NotEmpty(t, failure.message)
 		})
 
 		t.Run("with_thin_pool_actual_one_extent_larger_returns_true", func(t *testing.T) {
@@ -382,10 +379,8 @@ func TestLVMVolumeGroupWatcherCtrl(t *testing.T) {
 			r.sdsCache.StoreVGs(vgs, bytes.Buffer{})
 			r.sdsCache.StoreLVs(lvs, bytes.Buffer{})
 
-			valid, reason, _ := r.validateLVGForUpdateFunc(ctx, lvg, bds)
-			if assert.True(t, valid) {
-				assert.Equal(t, "", reason)
-			}
+			failure, _ := r.validateLVGForUpdateFunc(ctx, lvg, bds)
+			assert.Empty(t, failure.message)
 		})
 	})
 
@@ -422,10 +417,7 @@ func TestLVMVolumeGroupWatcherCtrl(t *testing.T) {
 				Spec: v1alpha1.LVMVolumeGroupSpec{},
 			}
 
-			valid, reason := r.validateLVGForCreateFunc(ctx, lvg, bds)
-			if assert.True(t, valid) {
-				assert.Equal(t, "", reason)
-			}
+			assert.Empty(t, r.validateLVGForCreateFunc(ctx, lvg, bds).message)
 		})
 
 		t.Run("without_thin_pools_returns_false", func(t *testing.T) {
@@ -449,8 +441,9 @@ func TestLVMVolumeGroupWatcherCtrl(t *testing.T) {
 				Spec: v1alpha1.LVMVolumeGroupSpec{},
 			}
 
-			valid, _ := r.validateLVGForCreateFunc(ctx, lvg, bds)
-			assert.False(t, valid)
+			failure := r.validateLVGForCreateFunc(ctx, lvg, bds)
+			assert.NotEmpty(t, failure.message)
+			assert.Empty(t, failure.backoffCause)
 		})
 
 		t.Run("with_thin_pools_returns_true", func(t *testing.T) {
@@ -489,10 +482,7 @@ func TestLVMVolumeGroupWatcherCtrl(t *testing.T) {
 				},
 			}
 
-			valid, reason := r.validateLVGForCreateFunc(ctx, lvg, bds)
-			if assert.True(t, valid) {
-				assert.Equal(t, "", reason)
-			}
+			assert.Empty(t, r.validateLVGForCreateFunc(ctx, lvg, bds).message)
 		})
 
 		t.Run("with_thin_pools_returns_false", func(t *testing.T) {
@@ -531,8 +521,7 @@ func TestLVMVolumeGroupWatcherCtrl(t *testing.T) {
 				},
 			}
 
-			valid, _ := r.validateLVGForCreateFunc(ctx, lvg, bds)
-			assert.False(t, valid)
+			assert.NotEmpty(t, r.validateLVGForCreateFunc(ctx, lvg, bds).message)
 		})
 
 		t.Run("with_full_vg_percent_thin_pool_returns_true", func(t *testing.T) {
@@ -559,10 +548,7 @@ func TestLVMVolumeGroupWatcherCtrl(t *testing.T) {
 				},
 			}
 
-			valid, reason := r.validateLVGForCreateFunc(ctx, lvg, bds)
-			if assert.True(t, valid) {
-				assert.Equal(t, "", reason)
-			}
+			assert.Empty(t, r.validateLVGForCreateFunc(ctx, lvg, bds).message)
 		})
 
 		t.Run("with_full_vg_percent_thin_pool_and_another_returns_false", func(t *testing.T) {
@@ -586,8 +572,7 @@ func TestLVMVolumeGroupWatcherCtrl(t *testing.T) {
 				},
 			}
 
-			valid, _ := r.validateLVGForCreateFunc(ctx, lvg, bds)
-			assert.False(t, valid)
+			assert.NotEmpty(t, r.validateLVGForCreateFunc(ctx, lvg, bds).message)
 		})
 	})
 
@@ -2752,10 +2737,8 @@ func TestValidateLVGForUpdateFunc_CountsNewFileDeviceSpaceForThinPools(t *testin
 		r.sdsCache.StoreVGs(vgs, bytes.Buffer{})
 		r.sdsCache.StorePVs(nil, bytes.Buffer{})
 
-		valid, reason, _ := r.validateLVGForUpdateFunc(context.Background(), makeLVG(v1alpha1.LVMVolumeGroupStatus{}), map[string]v1alpha1.BlockDevice{})
-		if assert.True(t, valid) {
-			assert.Equal(t, "", reason)
-		}
+		failure, _ := r.validateLVGForUpdateFunc(context.Background(), makeLVG(v1alpha1.LVMVolumeGroupStatus{}), map[string]v1alpha1.BlockDevice{})
+		assert.Empty(t, failure.message)
 	})
 
 	t.Run("existing_file_device_is_not_double_counted", func(t *testing.T) {
@@ -2774,8 +2757,8 @@ func TestValidateLVGForUpdateFunc_CountsNewFileDeviceSpaceForThinPools(t *testin
 		r.sdsCache.StoreVGs(vgs, bytes.Buffer{})
 		r.sdsCache.StorePVs(nil, bytes.Buffer{})
 
-		valid, _, _ := r.validateLVGForUpdateFunc(context.Background(), makeLVG(status), map[string]v1alpha1.BlockDevice{})
-		assert.False(t, valid)
+		failure, _ := r.validateLVGForUpdateFunc(context.Background(), makeLVG(status), map[string]v1alpha1.BlockDevice{})
+		assert.NotEmpty(t, failure.message)
 	})
 
 	t.Run("symlink_canonicalized_status_path_still_matches", func(t *testing.T) {
@@ -2799,8 +2782,8 @@ func TestValidateLVGForUpdateFunc_CountsNewFileDeviceSpaceForThinPools(t *testin
 		r.sdsCache.StoreVGs(vgs, bytes.Buffer{})
 		r.sdsCache.StorePVs(nil, bytes.Buffer{})
 
-		valid, _, _ := r.validateLVGForUpdateFunc(context.Background(), makeLVG(status), map[string]v1alpha1.BlockDevice{})
-		assert.False(t, valid)
+		failure, _ := r.validateLVGForUpdateFunc(context.Background(), makeLVG(status), map[string]v1alpha1.BlockDevice{})
+		assert.NotEmpty(t, failure.message)
 	})
 }
 

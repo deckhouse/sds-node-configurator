@@ -31,6 +31,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -69,10 +70,7 @@ const udevadmTriggerCmdLabel = "udevadm-trigger"
 // still construct.
 const defaultRequeueInterval = 5 * time.Second
 
-// The backoff for retrying an LVMVolumeGroup whose reconcile made no progress and
-// may never make any: a spec.fileDevices entry the node could not bring up, or a
-// node whose Volume Groups cannot be read at all. See
-// Reconciler.noProgressRequeueAfter for why the retry has to slow down.
+// The backoff for retrying an LVMVolumeGroup whose reconcile made no progress.
 const (
 	// noProgressRetryMaxShift bounds the doubling. With the default 5s base the
 	// intervals run 5s, 10s, 20s, 40s, 80s, 160s and then hit the ceiling below,
@@ -145,26 +143,10 @@ type Reconciler struct {
 	aliasResolveFailuresMu sync.Mutex
 	aliasResolveFailures   map[string]int
 
-	// noProgressRetries counts, per LVG name, how many consecutive reconciles ended
-	// without making progress. It exists to slow the retry down, because every such
-	// state has two very different causes with the same shape:
-	//
-	//   - a spec.fileDevices entry the node could not bring up — a filesystem that
-	//     will have room in a minute, or an entry that will never fit on this node;
-	//   - a node whose Volume Groups cannot be read (ReasonVGCheckFailed) — a
-	//     transient nsenter hiccup, or an lvm.static that is simply gone.
-	//
-	// Only the transient half is worth polling at VolumeGroupScanInterval. The
-	// permanent half is a fleet of nodes each running a `stat -f`, a `losetup -j`
-	// per entry and a live `lvm pvs`/`vgs` every few seconds, forever, over a
-	// question whose answer cannot change until somebody intervenes. Nothing tells
-	// the two apart from the inside, so the interval backs off instead.
-	//
-	// Reset whenever a round leaves nothing unapplied or the answer becomes
-	// knowable, so a transient shortage does not leave the LVMVolumeGroup on a long
-	// interval afterwards. Same locking rationale as aliasResolveFailures.
+	// At most one streak per name, even if a resource is replaced while a
+	// retry is queued. A new UID, generation or failure starts at the base.
 	noProgressRetriesMu sync.Mutex
-	noProgressRetries   map[string]int
+	noProgressRetries   map[string]noProgressRetry
 
 	// adoptionTriggered holds the names of the LVMVolumeGroups whose Volume Group
 	// this process has already re-probed for the discoverer (triggerUdevForAdoption)
@@ -251,7 +233,7 @@ func NewReconciler(
 		commands:             commands,
 		resolver:             utils.HostNsenterCanonicalResolver,
 		aliasResolveFailures: make(map[string]int),
-		noProgressRetries:    make(map[string]int),
+		noProgressRetries:    make(map[string]noProgressRetry),
 		adoptionTriggered:    make(map[string]struct{}),
 		recorder:             recorder,
 		thinPools:            thinPools,
@@ -285,6 +267,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, request controller.Reconcile
 	lvg := request.Object
 
 	belongs := checkIfLVGBelongsToNode(lvg, r.cfg.NodeName)
+	if !belongs || lvg.DeletionTimestamp != nil {
+		r.resetNoProgressRetries(lvg.Name)
+	}
 	if !belongs {
 		log.Info(fmt.Sprintf("the LVMVolumeGroup %s does not belong to the node %s", lvg.Name, r.cfg.NodeName))
 		return controller.Result{}, nil
@@ -341,6 +326,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request controller.Reconcile
 	if waiting, err := r.waitForPendingChange(ctx, lvg); err != nil {
 		return controller.Result{}, err
 	} else if waiting {
+		r.resetNoProgressRetries(lvg.Name)
 		return controller.Result{RequeueAfter: r.requeueInterval()}, nil
 	}
 
@@ -437,22 +423,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, request controller.Reconcile
 	if serving != "" {
 		message := fmt.Sprintf("VG %s on the node %s is already described by the LVMVolumeGroup %s; this resource is not served, delete it",
 			lvg.Spec.ActualVGNameOnTheNode, lvg.Spec.Local.NodeName, serving)
-		log.Warn(fmt.Sprintf("the LVMVolumeGroup %s duplicates the LVMVolumeGroup %s", lvg.Name, serving))
-		if err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonValidationFailed, message); err != nil {
-			log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
-			return controller.Result{}, err
-		}
-		return controller.Result{RequeueAfter: r.requeueInterval()}, nil
+		after, err := r.retryValidation(ctx, lvg, validationFailure{message: message})
+		return controller.Result{RequeueAfter: after}, err
 	}
 
 	if vgs, _ := r.sdsCache.GetVGs(); utils.VGTakenBack(lvg, vgs) {
-		message := utils.VGTakenBackMessage(lvg)
-		log.Warn(fmt.Sprintf("the LVMVolumeGroup %s is not served: %s", lvg.Name, message))
-		if err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonValidationFailed, message); err != nil {
-			log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
-			return controller.Result{}, err
-		}
-		return controller.Result{RequeueAfter: r.requeueInterval()}, nil
+		after, err := r.retryValidation(ctx, lvg, validationFailure{message: utils.VGTakenBackMessage(lvg)})
+		return controller.Result{RequeueAfter: after}, err
 	}
 
 	// blockDeviceSelector is optional: a file-only LVMVolumeGroup (only
@@ -467,6 +444,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request controller.Reconcile
 		log.Debug(fmt.Sprintf("tries to get block device resources for the LVMVolumeGroup %s by the selector %v", lvg.Name, lvg.Spec.BlockDeviceSelector))
 		blockDevices, err = r.bdCl.GetAPIBlockDevices(ctx, ReconcilerName, lvg.Spec.BlockDeviceSelector)
 		if err != nil {
+			r.resetNoProgressRetries(lvg.Name)
 			log.Error(fmt.Sprintf("unable to get BlockDevices. Retry in %s", r.cfg.BlockDeviceScanInterval.String()), logger.Err(err))
 			err = r.lvgCl.UpdateLVGConditionIfNeeded(
 				ctx,
@@ -488,8 +466,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request controller.Reconcile
 
 		if len(blockDevices) > 0 {
 			if message, requeueAfter := r.releaseLostBlockDevices(ctx, lvg, blockDevices); message != "" {
-				r.log.Warn(fmt.Sprintf("the LVMVolumeGroup %s holds BlockDevices outside the blockDeviceSelector: %s", lvg.Name, message))
-				err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonValidationFailed, message)
+				err = r.reportValidationFailure(ctx, lvg, message)
 				if err != nil {
 					log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
 					return controller.Result{}, err
@@ -500,15 +477,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, request controller.Reconcile
 
 		valid, reason := validateSpecBlockDevices(lvg, blockDevices)
 		if !valid {
-			r.log.Warn(fmt.Sprintf("validation failed for the LVMVolumeGroup %s, reason: %s", lvg.Name, reason))
-			err = r.lvgCl.UpdateLVGConditionIfNeeded(
-				ctx,
-				lvg,
-				v1.ConditionFalse,
-				internal.TypeVGConfigurationApplied,
-				internal.ReasonValidationFailed,
-				reason,
-			)
+			r.resetNoProgressRetries(lvg.Name)
+			err = r.reportValidationFailure(ctx, lvg, reason)
 			if err != nil {
 				log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s. Retry in %s", internal.TypeVGConfigurationApplied, lvg.Name, r.cfg.VolumeGroupScanInterval.String()), logger.Err(err))
 				return controller.Result{}, err
@@ -537,6 +507,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request controller.Reconcile
 	// We do this after BlockDevices validation and node belonging check to prevent multiple updates by all agents pods
 	bds, _ := r.sdsCache.GetDevices()
 	if len(bds) == 0 {
+		r.resetNoProgressRetries(lvg.Name)
 		log.Warn(fmt.Sprintf("no block devices in the cache, add the LVMVolumeGroup %s to requeue", lvg.Name))
 		err = r.lvgCl.UpdateLVGConditionIfNeeded(
 			ctx,
@@ -568,7 +539,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request controller.Reconcile
 	}
 
 	if requeueAfter > 0 {
-		log.Warn(fmt.Sprintf("the LVMVolumeGroup %s event will be requeued in %s", lvg.Name, requeueAfter.String()))
+		log.Debug(fmt.Sprintf("the LVMVolumeGroup %s event will be requeued in %s", lvg.Name, requeueAfter.String()))
 		return controller.Result{
 			RequeueAfter: requeueAfter,
 		}, nil
@@ -587,8 +558,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request controller.Reconcile
 // interval. VolumeGroupScanInterval (5s by default) is the right cadence for
 // "something is in flight" and the wrong one for "an entry does not fit on this
 // node", which is a state that can persist indefinitely — see
-// noProgressRequeueAfter. The create path has no such distinction to make and
-// still answers yes/no.
+// noProgressRequeueAfter.
 func (r *Reconciler) runEventReconcile(
 	ctx context.Context,
 	lvg *v1alpha1.LVMVolumeGroup,
@@ -601,8 +571,7 @@ func (r *Reconciler) runEventReconcile(
 	switch recType {
 	case internal.CreateReconcile:
 		log.Info(fmt.Sprintf("CreateReconcile starts the reconciliation for the LVMVolumeGroup %s", lvg.Name))
-		shouldRequeue, err := r.reconcileLVGCreateFunc(ctx, lvg, blockDevices)
-		return r.requeueIntervalIf(shouldRequeue), err
+		return r.reconcileLVGCreateFunc(ctx, lvg, blockDevices)
 	case internal.UpdateReconcile:
 		log.Info(fmt.Sprintf("UpdateReconcile starts the reconciliation for the LVMVolumeGroup %s", lvg.Name))
 		return r.reconcileLVGUpdateFunc(ctx, lvg, blockDevices)
@@ -641,7 +610,7 @@ func (r *Reconciler) runEventReconcile(
 		requeueAfter := r.requeueInterval()
 		if !vgStateKnown {
 			reason, msg = internal.ReasonVGCheckFailed, fmt.Sprintf("unable to read the Volume Groups of the node to decide whether VG %s has to be created; nothing is created while this is unknown", lvg.Spec.ActualVGNameOnTheNode)
-			requeueAfter = r.noProgressRequeueAfter(lvg.Name)
+			requeueAfter = r.noProgressRequeueAfter(lvg, reason)
 		} else {
 			// The cache caught up enough to answer; do not carry a stale backoff
 			// into the next round of a different problem.
@@ -663,10 +632,8 @@ func (r *Reconciler) requeueInterval() time.Duration {
 	return defaultRequeueInterval
 }
 
-// requeueIntervalIf translates the create/delete paths' yes/no answer into the
-// interval the reconciler has always used for them. Those two have no reason to
-// distinguish a transient retry from a permanent one — see noProgressRequeueAfter
-// for the case that does.
+// requeueIntervalIf translates the delete path's yes/no answer into the
+// ordinary retry cadence.
 func (r *Reconciler) requeueIntervalIf(requeue bool) time.Duration {
 	if !requeue {
 		return 0
@@ -863,15 +830,9 @@ func (r *Reconciler) reconcileLVGUpdateFunc(
 
 	log.Debug(fmt.Sprintf("tries to validate the LVMVolumeGroup %s", lvg.Name))
 	pvs, _ := r.sdsCache.GetPVs()
-	valid, reason, fdIssues := r.validateLVGForUpdateFunc(ctx, lvg, blockDevices)
-	if !valid {
-		log.Warn(fmt.Sprintf("the LVMVolumeGroup %s is not valid", lvg.Name))
-		err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonValidationFailed, reason)
-		if err != nil {
-			log.Error(fmt.Sprintf("unable to add a condition %s reason %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, internal.ReasonValidationFailed, lvg.Name), logger.Err(err))
-		}
-
-		return r.requeueInterval(), err
+	failure, fdIssues := r.validateLVGForUpdateFunc(ctx, lvg, blockDevices)
+	if failure.message != "" {
+		return r.retryValidation(ctx, lvg, failure)
 	}
 	log.Debug(fmt.Sprintf("successfully validated the LVMVolumeGroup %s", lvg.Name))
 
@@ -1047,7 +1008,8 @@ func (r *Reconciler) reconcileLVGUpdateFunc(
 	// LVMVolumeGroup stays manageable and in service while the admin fixes it.
 	if pending := joinFileDeviceIssues(fdIssues.reason, fdUnapplied.String(), r.fileDeviceDriftReason(lvg)); pending != "" {
 		log.Warn(fmt.Sprintf("the LVMVolumeGroup %s has unapplied file devices: %s", lvg.Name, pending))
-		err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, fileDeviceConditionReason(fdIssues.reason, fdUnapplied.String(), fdUnappliedReason), pending)
+		reason := fileDeviceConditionReason(fdIssues.reason, fdUnapplied.String(), fdUnappliedReason)
+		err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, reason, pending)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
 			return r.requeueInterval(), err
@@ -1059,7 +1021,7 @@ func (r *Reconciler) reconcileLVGUpdateFunc(
 		// interval has to back off, because the same state also covers an entry that
 		// will never fit here. See noProgressRequeueAfter.
 		if fdUnapplied.Len() > 0 {
-			return r.noProgressRequeueAfter(lvg.Name), nil
+			return r.noProgressRequeueAfter(lvg, reason), nil
 		}
 		r.resetNoProgressRetries(lvg.Name)
 		return 0, nil
@@ -1102,11 +1064,78 @@ func (r *Reconciler) reconcileLVGUpdateFunc(
 	return 0, nil
 }
 
+type validationFailure struct {
+	message      string
+	backoffCause string
+}
+
+const (
+	invalidPoolSize = "InvalidPoolSize"
+	zeroPoolSize    = "ZeroPoolSize"
+	fullPoolSize    = "FullPoolWithOtherPools"
+	poolsExceedVG   = "PoolsExceedVGSize"
+	poolsExceedFree = "PoolsExceedVGFree"
+	poolShrink      = "PoolShrink"
+)
+
+// Only failures with a known wake-up event opt into backoff. Keep the
+// first such cause, unless any part of the validation needs a quick retry.
+type validationMessages struct {
+	text            strings.Builder
+	backoffCause    string
+	dependsOnVGSize bool
+}
+
+func (m *validationMessages) add(cause, format string, args ...any) {
+	if m.text.Len() == 0 || cause == "" {
+		m.backoffCause = cause
+	}
+	fmt.Fprintf(&m.text, format, args...)
+}
+
+func (m *validationMessages) failure(lvg *v1alpha1.LVMVolumeGroup) validationFailure {
+	// A filesystem can grow without a Kubernetes event. This can change
+	// the projected VG size, but cannot make an absolute shrink valid.
+	if m.dependsOnVGSize {
+		for _, fd := range lvg.Spec.FileDevices {
+			if utils.IsPercentSize(fd.SizeLimit) {
+				return validationFailure{message: m.text.String()}
+			}
+		}
+	}
+	return validationFailure{message: m.text.String(), backoffCause: m.backoffCause}
+}
+
+func (r *Reconciler) reportValidationFailure(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, message string) error {
+	current := conditions.Get(lvg.Status.Conditions, internal.TypeVGConfigurationApplied)
+	if current == nil || current.Status != v1.ConditionFalse || current.Reason != internal.ReasonValidationFailed ||
+		current.ObservedGeneration != lvg.Generation || current.Message != conditions.TruncateMessage(message) {
+		r.log.Warn(fmt.Sprintf("validation failed for the LVMVolumeGroup %s: %s", lvg.Name, message))
+	}
+	return r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonValidationFailed, message)
+}
+
+func (r *Reconciler) retryValidation(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, failure validationFailure) (time.Duration, error) {
+	err := r.reportValidationFailure(ctx, lvg, failure.message)
+	if err != nil || failure.backoffCause == "" {
+		r.resetNoProgressRetries(lvg.Name)
+		return r.requeueInterval(), err
+	}
+	return r.noProgressRequeueAfter(lvg, failure.backoffCause), nil
+}
+
+type noProgressRetry struct {
+	uid        types.UID
+	generation int64
+	cause      string
+	streak     int
+}
+
 // noProgressRequeueAfter returns how long to wait before retrying an
 // LVMVolumeGroup whose reconcile made no progress, and records that this round
 // did not either.
 //
-// Two callers, one shape. A spec.fileDevices entry the node could not bring up: a
+// A spec.fileDevices entry the node could not bring up: a
 // filesystem briefly short of room clears in seconds and deserves the scan
 // interval, while an entry asking for more than the node will ever have — a
 // fat-fingered `size`, or a template rolled out by an LVMVolumeGroupSet to a fleet
@@ -1125,12 +1154,16 @@ func (r *Reconciler) reconcileLVGUpdateFunc(
 // controller-runtime's resync so the LVMVolumeGroup is still retried on its own,
 // and short enough that an operator who frees space or fixes the node does not
 // conclude nothing is happening.
-func (r *Reconciler) noProgressRequeueAfter(lvgName string) time.Duration {
+func (r *Reconciler) noProgressRequeueAfter(lvg *v1alpha1.LVMVolumeGroup, cause string) time.Duration {
 	base := r.requeueInterval()
 
 	r.noProgressRetriesMu.Lock()
-	r.noProgressRetries[lvgName]++
-	streak := r.noProgressRetries[lvgName]
+	prev := r.noProgressRetries[lvg.Name]
+	streak := 1
+	if prev.uid == lvg.UID && prev.generation == lvg.Generation && prev.cause == cause {
+		streak += prev.streak
+	}
+	r.noProgressRetries[lvg.Name] = noProgressRetry{uid: lvg.UID, generation: lvg.Generation, cause: cause, streak: streak}
 	r.noProgressRetriesMu.Unlock()
 
 	// Shift rather than multiply, and cap the shift before it is applied: a streak
@@ -1147,7 +1180,7 @@ func (r *Reconciler) noProgressRequeueAfter(lvgName string) time.Duration {
 	if backoff < base {
 		backoff = base
 	}
-	r.log.Debug(fmt.Sprintf("the LVMVolumeGroup %s has made no progress for %d consecutive round(s); retrying in %s", lvgName, streak, backoff))
+	r.log.Debug(fmt.Sprintf("the LVMVolumeGroup %s has made no progress for %d consecutive round(s); retrying in %s", lvg.Name, streak, backoff))
 	return backoff
 }
 
@@ -1164,7 +1197,7 @@ func (r *Reconciler) reconcileLVGCreateFunc(
 	ctx context.Context,
 	lvg *v1alpha1.LVMVolumeGroup,
 	blockDevices map[string]v1alpha1.BlockDevice,
-) (bool, error) {
+) (time.Duration, error) {
 	log := r.log
 
 	log.Debug(fmt.Sprintf("starts to reconcile the LVMVolumeGroup %s", lvg.Name))
@@ -1183,21 +1216,15 @@ func (r *Reconciler) reconcileLVGCreateFunc(
 		err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonCreating, "trying to apply the configuration")
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to add the condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
-			return true, err
+			return r.requeueInterval(), err
 		}
 	}
 
 	log.Debug(fmt.Sprintf("tries to validate the LVMVolumeGroup %s", lvg.Name))
-	valid, reason := r.validateLVGForCreateFunc(ctx, lvg, blockDevices)
-	if !valid {
-		log.Warn(fmt.Sprintf("validation fails for the LVMVolumeGroup %s", lvg.Name))
-		err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonValidationFailed, reason)
-		if err != nil {
-			log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
-		}
-
-		return true, err
+	if failure := r.validateLVGForCreateFunc(ctx, lvg, blockDevices); failure.message != "" {
+		return r.retryValidation(ctx, lvg, failure)
 	}
+	r.resetNoProgressRetries(lvg.Name)
 	log.Debug(fmt.Sprintf("successfully validated the LVMVolumeGroup %s", lvg.Name))
 
 	log.Debug(fmt.Sprintf("tries to create VG for the LVMVolumeGroup %s", lvg.Name))
@@ -1209,7 +1236,7 @@ func (r *Reconciler) reconcileLVGCreateFunc(
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
 		}
-		return true, err
+		return r.requeueInterval(), err
 	}
 	log.Info(fmt.Sprintf("successfully created VG for the LVMVolumeGroup %s", lvg.Name))
 
@@ -1235,13 +1262,13 @@ func (r *Reconciler) reconcileLVGCreateFunc(
 		vgSize.Add(r.countVGSizeByFileDevices(ctx, lvg))
 		failed, err := r.createThinPools(ctx, lvg, vgSize, extentForThinPools)
 		if err != nil {
-			return false, err
+			return 0, err
 		}
 		if failed != "" {
 			if err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonThinPoolCreationFailed, failed); err != nil {
 				log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
 			}
-			return true, errors.New(failed)
+			return r.requeueInterval(), errors.New(failed)
 		}
 		log.Debug(fmt.Sprintf("successfully created thin-pools for the LVMVolumeGroup %s", lvg.Name))
 	}
@@ -1249,10 +1276,10 @@ func (r *Reconciler) reconcileLVGCreateFunc(
 	err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionTrue, internal.TypeVGConfigurationApplied, internal.ReasonApplied, "all configuration has been applied")
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
-		return true, err
+		return r.requeueInterval(), err
 	}
 
-	return false, nil
+	return 0, nil
 }
 
 // createThinPools creates the thin pools of spec.thinPools in a Volume Group
@@ -1353,6 +1380,9 @@ func (r *Reconciler) shouldLVGWatcherReconcileUpdateEvent(oldLVG, newLVG *v1alph
 
 	for _, c := range newLVG.Status.Conditions {
 		if c.Type == internal.TypeVGConfigurationApplied {
+			if c.Status == v1.ConditionFalse && c.Reason == internal.ReasonValidationFailed && validationInputsChanged(oldLVG, newLVG) {
+				return true
+			}
 			if c.Reason == internal.ReasonUpdating || c.Reason == internal.ReasonCreating {
 				log.Debug(fmt.Sprintf("update event should not be reconciled as the LVMVolumeGroup %s reconciliation still in progress", newLVG.Name))
 				return false
@@ -1371,6 +1401,35 @@ func (r *Reconciler) shouldLVGWatcherReconcileUpdateEvent(oldLVG, newLVG *v1alph
 	}
 
 	return false
+}
+
+func validationInputsChanged(oldLVG, newLVG *v1alpha1.LVMVolumeGroup) bool {
+	old, current := &oldLVG.Status, &newLVG.Status
+	if current.VGFree.Cmp(old.VGFree) > 0 || current.VGSize.Cmp(old.VGSize) > 0 ||
+		len(current.ThinPools) != len(old.ThinPools) {
+		return true
+	}
+	// A missing declared pool can stop the discoverer from publishing
+	// sizes altogether. It publishes the failed scan instead.
+	if !vgScanFailed(oldLVG) && vgScanFailed(newLVG) {
+		return true
+	}
+	// Usage and allocation change with normal I/O and do not enter validation.
+	sizes := make(map[string]int64, len(old.ThinPools))
+	for _, pool := range old.ThinPools {
+		sizes[pool.Name] = pool.ActualSize.Value()
+	}
+	for _, pool := range current.ThinPools {
+		if size, ok := sizes[pool.Name]; !ok || size != pool.ActualSize.Value() {
+			return true
+		}
+	}
+	return false
+}
+
+func vgScanFailed(lvg *v1alpha1.LVMVolumeGroup) bool {
+	ready := conditions.Get(lvg.Status.Conditions, internal.TypeVGReady)
+	return ready != nil && ready.Status != v1.ConditionTrue
 }
 
 func (r *Reconciler) addLVGFinalizerIfNotExist(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup) (bool, error) {
@@ -1579,28 +1638,32 @@ func (r *Reconciler) validateLVGForCreateFunc(
 	ctx context.Context,
 	lvg *v1alpha1.LVMVolumeGroup,
 	blockDevices map[string]v1alpha1.BlockDevice,
-) (bool, string) {
+) validationFailure {
 	log := r.log
 
-	reason := strings.Builder{}
+	var reason validationMessages
 
 	log.Debug(fmt.Sprintf("check if every selected BlockDevice of the LVMVolumeGroup %s is consumable", lvg.Name))
 	// totalVGSize needs to count if there is enough space for requested thin-pools
 	totalVGSize := countVGSizeByBlockDevices(blockDevices)
+	missingSize := false
 	for _, name := range slices.Sorted(maps.Keys(blockDevices)) {
 		bd := blockDevices[name]
+		if bd.Status.Size.IsZero() {
+			missingSize = true
+		}
 		if !bd.Status.Consumable {
-			log.Warn(fmt.Sprintf("BlockDevice %s is not consumable", bd.Name))
+			// A change to consumable alone does not wake the agent.
 			log.Trace(fmt.Sprintf("BlockDevice name: %s, status: %+v", bd.Name, bd.Status))
-			fmt.Fprintf(&reason, "BlockDevice %s is not consumable. ", bd.Name)
+			reason.add("", "BlockDevice %s is not consumable. ", bd.Name)
 		}
 	}
 
-	if reason.Len() == 0 {
+	if reason.text.Len() == 0 {
 		log.Debug(fmt.Sprintf("all BlockDevices of the LVMVolumeGroup %s are consumable", lvg.Name))
 	}
 
-	r.validateFileDevices(ctx, lvg, &reason, &totalVGSize)
+	r.validateFileDevices(ctx, lvg, &reason.text, &totalVGSize)
 
 	if lvg.Spec.ThinPools != nil {
 		log.Debug(fmt.Sprintf("the LVMVolumeGroup %s has thin-pools. Validate if VG size has enough space for the thin-pools", lvg.Name))
@@ -1611,23 +1674,25 @@ func (r *Reconciler) validateLVGForCreateFunc(
 		for _, tp := range lvg.Spec.ThinPools {
 			tpRequestedSize, err := utils.GetRequestedSizeFromString(tp.Size, totalVGSize)
 			if err != nil {
-				reason.WriteString(err.Error())
+				reason.add(invalidPoolSize, "%s", err)
 				continue
 			}
 
 			if tpRequestedSize.Value() == 0 {
-				fmt.Fprintf(&reason, "Thin-pool %s has zero size. ", tp.Name)
+				reason.dependsOnVGSize = reason.dependsOnVGSize || utils.IsPercentSize(tp.Size)
+				reason.add(zeroPoolSize, "Thin-pool %s has zero size. ", tp.Name)
 				continue
 			}
 
 			alignedTpSize, alignErr := alignThinPoolSizeForValidation(tp.Size, tpRequestedSize, extentSizeForThinPoolAlign(lvg, nil))
 			if alignErr != nil {
-				fmt.Fprintf(&reason, "Unable to align thin-pool %s size: %s. ", tp.Name, alignErr.Error())
+				reason.add("", "Unable to align thin-pool %s size: %s. ", tp.Name, alignErr.Error())
 				continue
 			}
 			if alignedTpSize.Value() >= totalVGSize.Value() {
 				if len(lvg.Spec.ThinPools) > 1 {
-					fmt.Fprintf(&reason, "Thin-pool %s requested size of full VG space, but there is any other thin-pool. ", tp.Name)
+					reason.dependsOnVGSize = reason.dependsOnVGSize || tp.Size != "100%"
+					reason.add(fullPoolSize, "Thin-pool %s requested size of full VG space, but there is any other thin-pool. ", tp.Name)
 				}
 			}
 
@@ -1636,27 +1701,26 @@ func (r *Reconciler) validateLVGForCreateFunc(
 		log.Trace(fmt.Sprintf("LVMVolumeGroup %s thin-pools requested space: %d", lvg.Name, totalThinPoolSize))
 
 		if totalThinPoolSize > totalVGSize.Value() {
+			reason.dependsOnVGSize = true
 			log.Trace(fmt.Sprintf("total thin pool size: %s, total vg size: %s", resource.NewQuantity(totalThinPoolSize, resource.BinarySI).String(), totalVGSize.String()))
-			log.Warn(fmt.Sprintf("requested thin pool size is more than VG total size for the LVMVolumeGroup %s", lvg.Name))
-			fmt.Fprintf(&reason, "Required space for thin-pools %d is more than VG size %d.", totalThinPoolSize, totalVGSize.Value())
+			reason.add(poolsExceedVG, "Required space for thin-pools %d is more than VG size %d.", totalThinPoolSize, totalVGSize.Value())
 		}
 	}
 
-	if reason.Len() != 0 {
-		return false, reason.String()
+	if missingSize {
+		return validationFailure{message: reason.text.String()}
 	}
-
-	return true, ""
+	return reason.failure(lvg)
 }
 
 func (r *Reconciler) validateLVGForUpdateFunc(
 	ctx context.Context,
 	lvg *v1alpha1.LVMVolumeGroup,
 	blockDevices map[string]v1alpha1.BlockDevice,
-) (bool, string, fileDeviceIssues) {
+) (validationFailure, fileDeviceIssues) {
 	log := r.log
 
-	reason := strings.Builder{}
+	var reason validationMessages
 	var issues fileDeviceIssues
 
 	// Bail out before any name-keyed cache lookups when the underlying VG name
@@ -1667,7 +1731,7 @@ func (r *Reconciler) validateLVGForUpdateFunc(
 	allVGs, _ := r.sdsCache.GetVGs()
 	if duplicateVGs := findDuplicateVGNames(allVGs); len(duplicateVGs) > 0 {
 		if uuids, dup := duplicateVGs[lvg.Spec.ActualVGNameOnTheNode]; dup {
-			return false, duplicateVGMessage(lvg.Spec.ActualVGNameOnTheNode, uuids), issues
+			return validationFailure{message: duplicateVGMessage(lvg.Spec.ActualVGNameOnTheNode, uuids)}, issues
 		}
 	}
 
@@ -1690,24 +1754,23 @@ func (r *Reconciler) validateLVGForUpdateFunc(
 			for _, n := range lvg.Status.Nodes {
 				for _, d := range n.Devices {
 					if d.BlockDevice == bd.Name {
-						log.Warn(fmt.Sprintf("BlockDevice %s misses the PV %s. That might be because the corresponding device was removed from the node. Unable to validate BlockDevices", bd.Name, bd.Status.Path))
-						fmt.Fprintf(&reason, "BlockDevice %s misses the PV %s (that might be because the device was removed from the node). ", bd.Name, bd.Status.Path)
+						reason.add("", "BlockDevice %s misses the PV %s (that might be because the device was removed from the node). ", bd.Name, bd.Status.Path)
 					}
 
-					if reason.Len() == 0 {
+					if reason.text.Len() == 0 {
 						log.Debug(fmt.Sprintf("BlockDevice %s does not miss a PV", d.BlockDevice))
 					}
 				}
 			}
 
 			log.Debug(fmt.Sprintf("PV %s for BlockDevice %s of the LVMVolumeGroup %s is not created yet, check if the BlockDevice is consumable", bd.Status.Path, bd.Name, lvg.Name))
-			if reason.Len() > 0 {
+			if reason.text.Len() > 0 {
 				log.Debug("some BlockDevices misses its PVs, unable to check if they are consumable")
 				continue
 			}
 
 			if !bd.Status.Consumable {
-				fmt.Fprintf(&reason, "BlockDevice %s is not consumable. ", bd.Name)
+				reason.add("", "BlockDevice %s is not consumable. ", bd.Name)
 				continue
 			}
 
@@ -1792,7 +1855,7 @@ func (r *Reconciler) validateLVGForUpdateFunc(
 			lv := r.sdsCache.FindLV(lvg.Spec.ActualVGNameOnTheNode, tp.Name)
 			if lv != nil {
 				if !isThinPool(lv.Data) {
-					fmt.Fprintf(&reason, "LV %s is already created on the node and it is not a thin-pool", lv.Data.LVName)
+					reason.add("", "LV %s is already created on the node and it is not a thin-pool", lv.Data.LVName)
 					continue
 				}
 
@@ -1808,8 +1871,8 @@ func (r *Reconciler) validateLVGForUpdateFunc(
 
 		vg := r.sdsCache.FindVG(lvg.Spec.ActualVGNameOnTheNode)
 		if vg == nil {
-			fmt.Fprintf(&reason, "Missed VG %s in the cache", lvg.Spec.ActualVGNameOnTheNode)
-			return false, reason.String(), issues
+			reason.add("", "Missed VG %s in the cache", lvg.Spec.ActualVGNameOnTheNode)
+			return reason.failure(lvg), issues
 		}
 
 		newTotalVGSize := resource.NewQuantity(vg.VGSize.Value()+additionBlockDeviceSpace+additionFileDeviceSpace, resource.BinarySI)
@@ -1817,25 +1880,27 @@ func (r *Reconciler) validateLVGForUpdateFunc(
 			// might be a case when Thin-pool is already created, but is not shown in status
 			tpRequestedSize, err := utils.GetRequestedSizeFromString(specTp.Size, *newTotalVGSize)
 			if err != nil {
-				reason.WriteString(err.Error())
+				reason.add(invalidPoolSize, "%s", err)
 				continue
 			}
 
 			if tpRequestedSize.Value() == 0 {
-				fmt.Fprintf(&reason, "Thin-pool %s has zero size. ", specTp.Name)
+				reason.dependsOnVGSize = reason.dependsOnVGSize || utils.IsPercentSize(specTp.Size)
+				reason.add(zeroPoolSize, "Thin-pool %s has zero size. ", specTp.Name)
 				continue
 			}
 
 			log.Debug(fmt.Sprintf("the LVMVolumeGroup %s thin-pool %s requested size %s, Status VG size %s", lvg.Name, specTp.Name, tpRequestedSize.String(), lvg.Status.VGSize.String()))
 			alignedTpSize, alignErr := utils.AlignSizeToExtent(tpRequestedSize, extentSizeForThinPoolAlign(lvg, vg))
 			if alignErr != nil {
-				fmt.Fprintf(&reason, "Unable to align thin-pool %s size: %s. ", specTp.Name, alignErr.Error())
+				reason.add("", "Unable to align thin-pool %s size: %s. ", specTp.Name, alignErr.Error())
 				continue
 			}
 			if alignedTpSize.Value() >= newTotalVGSize.Value() {
 				hasFullThinPool = true
 				if len(lvg.Spec.ThinPools) > 1 {
-					fmt.Fprintf(&reason, "Thin-pool %s requests size of full VG space, but there are any other thin-pools. ", specTp.Name)
+					reason.dependsOnVGSize = reason.dependsOnVGSize || specTp.Size != "100%"
+					reason.add(fullPoolSize, "Thin-pool %s requests size of full VG space, but there are any other thin-pools. ", specTp.Name)
 				}
 			} else {
 				if actualThinPool, created := actualThinPools[specTp.Name]; !created {
@@ -1848,8 +1913,9 @@ func (r *Reconciler) validateLVGForUpdateFunc(
 					// than one extent — otherwise the LVG loops "is not valid" forever.
 					extentSize := extentSizeForThinPoolAlign(lvg, vg)
 					if actualThinPool.LVSize.Value()-alignedTpSize.Value() > extentSize.Value() {
+						reason.dependsOnVGSize = reason.dependsOnVGSize || utils.IsPercentSize(specTp.Size)
 						log.Debug(fmt.Sprintf("the LVMVolumeGroup %s Spec.ThinPool %s size %s is less than Status one: %s", lvg.Name, specTp.Name, tpRequestedSize.String(), actualThinPool.LVSize.String()))
-						fmt.Fprintf(&reason, "Requested Spec.ThinPool %s size %s is less than actual one %s. ", specTp.Name, tpRequestedSize.String(), actualThinPool.LVSize.String())
+						reason.add(poolShrink, "Requested Spec.ThinPool %s size %s is less than actual one %s. ", specTp.Name, tpRequestedSize.String(), actualThinPool.LVSize.String())
 						continue
 					}
 
@@ -1867,16 +1933,16 @@ func (r *Reconciler) validateLVGForUpdateFunc(
 			totalFreeSpace := newTotalVGSize.Value() - allocatedSize.Value()
 			log.Trace(fmt.Sprintf("new LVMVolumeGroup %s thin-pools requested %d size, additional BlockDevices space %d, total: %d", lvg.Name, addingThinPoolSize, additionBlockDeviceSpace, totalFreeSpace))
 			if addingThinPoolSize != 0 && addingThinPoolSize > totalFreeSpace {
-				reason.WriteString("Added thin-pools requested sizes are more than allowed free space in VG.")
+				reason.dependsOnVGSize = true
+				reason.add(poolsExceedFree, "Added thin-pools requested sizes are more than allowed free space in VG.")
 			}
 		}
 	}
 
-	if reason.Len() != 0 {
-		return false, reason.String(), issues
+	if vgScanFailed(lvg) || len(invalidFileDevices) > 0 {
+		return validationFailure{message: reason.text.String()}, issues
 	}
-
-	return true, "", issues
+	return reason.failure(lvg), issues
 }
 
 // identifyLVGReconcileFunc picks the reconcile path. vgStateKnown is carried out

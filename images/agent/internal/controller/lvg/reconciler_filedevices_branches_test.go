@@ -790,6 +790,7 @@ func TestRunEventReconcile_ReportsWhyItHasNothingToDo(t *testing.T) {
 // satisfied. Nothing distinguishes the two from the inside, so the interval backs
 // off to a ceiling instead.
 func TestFileDeviceRequeueAfter(t *testing.T) {
+	lvg := thinPoolLVG()
 	newReconciler := func(t *testing.T, scanInterval time.Duration) *Reconciler {
 		t.Helper()
 		ctrl := gomock.NewController(t)
@@ -802,10 +803,10 @@ func TestFileDeviceRequeueAfter(t *testing.T) {
 	t.Run("the interval grows, stays bounded and settles", func(t *testing.T) {
 		r := newReconciler(t, time.Second)
 
-		first := r.noProgressRequeueAfter("vg-a")
+		first := r.noProgressRequeueAfter(lvg, internal.ReasonUpdating)
 		assert.Equal(t, time.Second, first, "the first retry keeps the ordinary cadence")
 
-		second := r.noProgressRequeueAfter("vg-a")
+		second := r.noProgressRequeueAfter(lvg, internal.ReasonUpdating)
 		assert.Greater(t, second, first, "a repeated failure must be retried less eagerly")
 
 		// Far more rounds than the shift cap, to prove the growth is bounded rather
@@ -814,7 +815,7 @@ func TestFileDeviceRequeueAfter(t *testing.T) {
 		// when it had been failing longest.
 		prev, last := second, time.Duration(0)
 		for range 100 {
-			last = r.noProgressRequeueAfter("vg-a")
+			last = r.noProgressRequeueAfter(lvg, internal.ReasonUpdating)
 			assert.Positive(t, last, "a retry interval must never collapse to zero")
 			assert.LessOrEqual(t, last, noProgressRetryMaxInterval, "the backoff must stay under the ceiling")
 			assert.GreaterOrEqual(t, last, prev, "the backoff must never shrink while the entry keeps failing")
@@ -834,7 +835,7 @@ func TestFileDeviceRequeueAfter(t *testing.T) {
 
 		var last time.Duration
 		for range 50 {
-			last = r.noProgressRequeueAfter("vg-a")
+			last = r.noProgressRequeueAfter(lvg, internal.ReasonUpdating)
 		}
 		assert.Equal(t, noProgressRetryMaxInterval, last)
 	})
@@ -843,23 +844,25 @@ func TestFileDeviceRequeueAfter(t *testing.T) {
 		r := newReconciler(t, time.Second)
 
 		for range 5 {
-			r.noProgressRequeueAfter("vg-a")
+			r.noProgressRequeueAfter(lvg, internal.ReasonUpdating)
 		}
-		assert.Greater(t, r.noProgressRequeueAfter("vg-a"), time.Second)
+		assert.Greater(t, r.noProgressRequeueAfter(lvg, internal.ReasonUpdating), time.Second)
 
 		// A filesystem that was briefly short of room must not leave the
 		// LVMVolumeGroup on a long interval once the entry is applied.
-		r.resetNoProgressRetries("vg-a")
-		assert.Equal(t, time.Second, r.noProgressRequeueAfter("vg-a"))
+		r.resetNoProgressRetries(lvg.Name)
+		assert.Equal(t, time.Second, r.noProgressRequeueAfter(lvg, internal.ReasonUpdating))
 	})
 
 	t.Run("the backoff is per LVMVolumeGroup", func(t *testing.T) {
 		r := newReconciler(t, time.Second)
 
 		for range 5 {
-			r.noProgressRequeueAfter("vg-a")
+			r.noProgressRequeueAfter(lvg, internal.ReasonUpdating)
 		}
-		assert.Equal(t, time.Second, r.noProgressRequeueAfter("vg-b"),
+		other := lvg.DeepCopy()
+		other.Name = "vg-b"
+		assert.Equal(t, time.Second, r.noProgressRequeueAfter(other, internal.ReasonUpdating),
 			"one wedged LVMVolumeGroup must not slow down another's first retry")
 	})
 
@@ -868,7 +871,7 @@ func TestFileDeviceRequeueAfter(t *testing.T) {
 		// Config without VolumeGroupScanInterval must not turn a deliberate retry
 		// into a silent drop.
 		r := newReconciler(t, 0)
-		assert.Equal(t, defaultRequeueInterval, r.noProgressRequeueAfter("vg-a"))
+		assert.Equal(t, defaultRequeueInterval, r.noProgressRequeueAfter(lvg, internal.ReasonUpdating))
 	})
 
 	// The backoff is shared with the other state that does not clear itself:
@@ -878,19 +881,20 @@ func TestFileDeviceRequeueAfter(t *testing.T) {
 	// affected node re-running `vgs` — plus a `pvs` and a `losetup` per loop PV via
 	// vgExistsOnNode — forever. Its sibling, ReasonCacheStale, DOES clear itself on
 	// the next scan and deliberately keeps the flat interval.
-	t.Run("the streak is shared with an unreadable node and cleared by progress", func(t *testing.T) {
+	t.Run("an unreadable node has its own streak cleared by progress", func(t *testing.T) {
 		r := newReconciler(t, time.Second)
 
 		// Four rounds of "cannot read the node's VGs".
 		for i := 0; i < 4; i++ {
-			r.noProgressRequeueAfter("vg-a")
+			r.noProgressRequeueAfter(lvg, internal.ReasonVGCheckFailed)
 		}
-		assert.Greater(t, r.noProgressRequeueAfter("vg-a"), time.Second,
+		assert.Greater(t, r.noProgressRequeueAfter(lvg, internal.ReasonVGCheckFailed), time.Second,
 			"a node that cannot be read must not keep being polled at the scan interval")
 
 		// The moment the answer becomes knowable — the cache merely lagging, say —
 		// the streak has to go, or the next genuine problem starts mid-escalation.
-		r.resetNoProgressRetries("vg-a")
-		assert.Equal(t, time.Second, r.noProgressRequeueAfter("vg-a"))
+		assert.Equal(t, time.Second, r.noProgressRequeueAfter(lvg, internal.ReasonUpdating))
+		r.resetNoProgressRetries(lvg.Name)
+		assert.Equal(t, time.Second, r.noProgressRequeueAfter(lvg, internal.ReasonUpdating))
 	})
 }

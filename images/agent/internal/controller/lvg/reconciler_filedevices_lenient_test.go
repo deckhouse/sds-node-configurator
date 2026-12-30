@@ -61,10 +61,9 @@ func TestValidateLVGForUpdateFunc_BadFileDeviceDoesNotInvalidateTheLVG(t *testin
 		},
 	}
 
-	valid, reason, issues := r.validateLVGForUpdateFunc(context.Background(), lvg, map[string]v1alpha1.BlockDevice{})
+	failure, issues := r.validateLVGForUpdateFunc(context.Background(), lvg, map[string]v1alpha1.BlockDevice{})
 
-	assert.True(t, valid, "one bad entry must not invalidate the LVMVolumeGroup")
-	assert.Empty(t, reason)
+	assert.Empty(t, failure.message, "one bad entry must not invalidate the LVMVolumeGroup")
 	assert.NotEmpty(t, issues.reason, "the bad entry must still be reported")
 	assert.Contains(t, issues.reason, "fileDevices[1].size")
 	assert.True(t, issues.shouldSkip("typo"), "the bad entry must be skipped when provisioning")

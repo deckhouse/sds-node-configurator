@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
+	"github.com/deckhouse/sds-common-lib/conditions"
 	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 	"github.com/deckhouse/sds-node-configurator/images/controller/config"
@@ -106,8 +107,7 @@ func RunBlockDeviceLabelsWatcher(
 
 			log.Debug(fmt.Sprintf("got an Update event for the BlockDevice %s", e.ObjectNew.Name))
 
-			if reflect.DeepEqual(e.ObjectOld.Labels, e.ObjectNew.Labels) {
-				log.Debug(fmt.Sprintf("no need to reconcile the BlockDevice %s as its labels are the same", e.ObjectNew.Name))
+			if !blockDeviceSelectionChanged(e.ObjectOld, e.ObjectNew) {
 				return
 			}
 
@@ -123,6 +123,13 @@ func RunBlockDeviceLabelsWatcher(
 	return nil
 }
 
+// A group waiting for enough space has no status.nodes yet. Device growth
+// must wake it even if no label changed.
+func blockDeviceSelectionChanged(oldBD, newBD *v1alpha1.BlockDevice) bool {
+	return !reflect.DeepEqual(oldBD.Labels, newBD.Labels) ||
+		oldBD.Status.NodeName != newBD.Status.NodeName || !oldBD.Status.Size.Equal(newBD.Status.Size)
+}
+
 func reconcileBlockDeviceLabels(ctx context.Context, cl client.Client, log logger.Logger, blockDevice *v1alpha1.BlockDevice) (bool, error) {
 	log.Info(fmt.Sprintf("starts the reconciliation for the BlockDevice %s", blockDevice.Name))
 	shouldRetry := false
@@ -136,13 +143,17 @@ func reconcileBlockDeviceLabels(ctx context.Context, cl client.Client, log logge
 	log.Debug("successfully listed LVMVolumeGroups")
 
 	for _, lvg := range lvgList.Items {
-		if len(lvg.Status.Nodes) == 0 {
+		// A rejected create may never populate status.nodes. Let a matching
+		// device wake the agent now instead of polling every device for it.
+		applied := conditions.Get(lvg.Status.Conditions, internal.TypeVGConfigurationApplied)
+		validationFailed := applied != nil && applied.Status == metav1.ConditionFalse && applied.Reason == internal.ReasonValidationFailed
+		if len(lvg.Status.Nodes) == 0 && !validationFailed {
 			log.Info(fmt.Sprintf("LVMVolumeGroup %s nodes are not configured yet, retry later...", lvg.Name))
 			shouldRetry = true
 			continue
 		}
 
-		if checkIfLVGInProgress(&lvg) {
+		if applied != nil && (applied.Reason == internal.ReasonUpdating || applied.Reason == internal.ReasonCreating) {
 			log.Warn(fmt.Sprintf("the LVMVolumeGroup %s is in a progress, retry later...", lvg.Name))
 			shouldRetry = true
 			continue
@@ -155,7 +166,7 @@ func reconcileBlockDeviceLabels(ctx context.Context, cl client.Client, log logge
 		}
 		log.Debug(fmt.Sprintf("successfully configured a selector from blockDeviceSelector of the LVMVolumeGroup %s", lvg.Name))
 
-		usedBdNames := make(map[string]struct{}, len(lvg.Status.Nodes[0].Devices))
+		usedBdNames := make(map[string]struct{})
 		for _, n := range lvg.Status.Nodes {
 			for _, d := range n.Devices {
 				usedBdNames[d.BlockDevice] = struct{}{}
@@ -186,18 +197,6 @@ func reconcileBlockDeviceLabels(ctx context.Context, cl client.Client, log logge
 	return shouldRetry, nil
 }
 
-func checkIfLVGInProgress(newLVG *v1alpha1.LVMVolumeGroup) bool {
-	for _, c := range newLVG.Status.Conditions {
-		if c.Type == internal.TypeVGConfigurationApplied {
-			if c.Reason == internal.ReasonUpdating || c.Reason == internal.ReasonCreating {
-				return true
-			}
-		}
-	}
-
-	return false
-}
-
 func shouldTriggerLVGUpdateIfMatches(log logger.Logger, lvg *v1alpha1.LVMVolumeGroup, blockDevice *v1alpha1.BlockDevice, usedBdNames map[string]struct{}) bool {
 	log.Debug(fmt.Sprintf("BlockDevice %s matches a blockDeviceSelector of the LVMVolumeGroup %s", blockDevice.Name, lvg.Name))
 	if _, used := usedBdNames[blockDevice.Name]; !used {
@@ -208,7 +207,7 @@ func shouldTriggerLVGUpdateIfMatches(log logger.Logger, lvg *v1alpha1.LVMVolumeG
 	// for the case when BlockDevice stopped match the LVG blockDeviceSelector and then start again
 	for _, c := range lvg.Status.Conditions {
 		if c.Type == internal.TypeVGConfigurationApplied && c.Status == metav1.ConditionFalse {
-			log.Warn(fmt.Sprintf("the BlockDevice %s matches the LVMVolumeGroup %s blockDeviceSelector, but the LVMVolumeGroup has condition %s in status False", blockDevice.Name, lvg.Name, c.Type))
+			log.Debug(fmt.Sprintf("the BlockDevice %s matches the LVMVolumeGroup %s blockDeviceSelector, but the LVMVolumeGroup has condition %s in status False", blockDevice.Name, lvg.Name, c.Type))
 			return true
 		}
 	}

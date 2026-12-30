@@ -49,6 +49,8 @@ type releaseAssessment struct {
 	pvName     string
 	pvUUID     string
 	note       string
+	cause      string
+	retrySoon  bool
 }
 
 type lvmView struct {
@@ -168,7 +170,10 @@ func (r *Reconciler) releaseLostBlockDevices(ctx context.Context, lvg *v1alpha1.
 	}
 
 	notes := make([]string, 0, len(lost))
-	pending, released := false, false
+	// lostBlockDeviceNames sorts the names. Pair each with its own cause
+	// so a change in the reported byte count or device order keeps the delay.
+	causes := make([]string, 0, len(lost))
+	pending, released, retrySoon := false, false, false
 	vgName := lvg.Spec.ActualVGNameOnTheNode
 	for _, name := range lost {
 		key := releaseKey(lvg.Name, name)
@@ -176,6 +181,8 @@ func (r *Reconciler) releaseLostBlockDevices(ctx context.Context, lvg *v1alpha1.
 		if !a.releasable {
 			r.forgetReleaseSighting(key)
 			notes = append(notes, a.note)
+			causes = append(causes, name+":"+a.cause)
+			retrySoon = retrySoon || a.retrySoon
 			continue
 		}
 		if !r.confirmRelease(key, a.pvUUID) {
@@ -196,6 +203,7 @@ func (r *Reconciler) releaseLostBlockDevices(ctx context.Context, lvg *v1alpha1.
 				}
 				notes = append(notes, fmt.Sprintf("%s: its empty Physical Volume %s was removed from VG %s, but its label is still on the disk; %s: %s", name, a.pvName, vgName, next, err.Error()))
 			} else {
+				causes = append(causes, name+":ReduceFailed")
 				notes = append(notes, fmt.Sprintf("%s: unable to remove its Physical Volume %s from VG %s: %s", name, a.pvName, vgName, err.Error()))
 			}
 			if errors.Is(err, utils.ErrLVMChangePending) {
@@ -210,14 +218,14 @@ func (r *Reconciler) releaseLostBlockDevices(ctx context.Context, lvg *v1alpha1.
 
 	message := fmt.Sprintf("these BlockDevices no longer match the blockDeviceSelector: %s. %s", strings.Join(lost, ","), strings.Join(notes, "; "))
 	switch {
-	case released:
+	case released || retrySoon:
 		r.resetNoProgressRetries(lvg.Name)
 		return message, r.requeueInterval()
 	case pending:
 		r.resetNoProgressRetries(lvg.Name)
 		return message, r.confirmWindow()
 	default:
-		return message, r.noProgressRequeueAfter(lvg.Name)
+		return message, r.noProgressRequeueAfter(lvg, strings.Join(causes, ","))
 	}
 }
 
@@ -338,8 +346,12 @@ func (r *Reconciler) wipeReleasedPV(ctx context.Context, vgName string, want int
 	return nil
 }
 
-func blockedRelease(format string, args ...any) releaseAssessment {
-	return releaseAssessment{note: fmt.Sprintf(format, args...)}
+func blockedRelease(cause, format string, args ...any) releaseAssessment {
+	return releaseAssessment{cause: cause, note: fmt.Sprintf(format, args...)}
+}
+
+func retryRelease(cause, format string, args ...any) releaseAssessment {
+	return releaseAssessment{cause: cause, note: fmt.Sprintf(format, args...), retrySoon: true}
 }
 
 func (r *Reconciler) otherBlockDevicesWithPV(ctx context.Context, bdName, nodeName, pvUUID string) ([]string, error) {
@@ -363,27 +375,27 @@ func (r *Reconciler) assessLostBlockDevice(ctx context.Context, lvg *v1alpha1.LV
 
 	bd, err := r.bdAPICl.GetAPIBlockDevice(ctx, ReconcilerName, bdName)
 	if apierrors.IsNotFound(err) {
-		return blockedRelease("%s: the BlockDevice resource does not exist, so a device taken out of the selector cannot be told from a device that is gone; nothing is removed", bdName)
+		return blockedRelease("BlockDeviceNotFound", "%s: the BlockDevice resource does not exist, so a device taken out of the selector cannot be told from a device that is gone; nothing is removed", bdName)
 	}
 	if err != nil {
-		return blockedRelease("%s: unable to read the BlockDevice, nothing is removed: %s", bdName, err.Error())
+		return retryRelease("BlockDeviceReadFailed", "%s: unable to read the BlockDevice, nothing is removed: %s", bdName, err.Error())
 	}
 
 	selector, err := v1.LabelSelectorAsSelector(lvg.Spec.BlockDeviceSelector)
 	if err != nil {
-		return blockedRelease("%s: unable to parse the blockDeviceSelector, nothing is removed: %s", bdName, err.Error())
+		return blockedRelease("InvalidSelector", "%s: unable to parse the blockDeviceSelector, nothing is removed: %s", bdName, err.Error())
 	}
 	if selector.Matches(labels.Set(bd.Labels)) {
-		return blockedRelease("%s: the labels of the BlockDevice match the blockDeviceSelector, so it is not taken out of the selector and nothing is removed", bdName)
+		return blockedRelease("SelectorMatches", "%s: the labels of the BlockDevice match the blockDeviceSelector, so it is not taken out of the selector and nothing is removed", bdName)
 	}
 	if bd.Status.NodeName != lvg.Spec.Local.NodeName {
-		return blockedRelease("%s: the BlockDevice is on the node %s, not on %s; nothing is removed", bdName, bd.Status.NodeName, lvg.Spec.Local.NodeName)
+		return blockedRelease("DifferentNode", "%s: the BlockDevice is on the node %s, not on %s; nothing is removed", bdName, bd.Status.NodeName, lvg.Spec.Local.NodeName)
 	}
 	if bd.Status.Type == internal.LoopDeviceType {
-		return blockedRelease("%s: the BlockDevice is a loop device; only block devices are released, a file device is changed in spec.fileDevices", bdName)
+		return blockedRelease("LoopDevice", "%s: the BlockDevice is a loop device; only block devices are released, a file device is changed in spec.fileDevices", bdName)
 	}
 	if conditions.Get(bd.Status.Conditions, v1alpha1.BlockDeviceConditionMissing) != nil {
-		return blockedRelease("%s: the BlockDevice is marked Missing, so the device is gone from the node rather than taken out of the selector; nothing is removed", bdName)
+		return blockedRelease("BlockDeviceMissing", "%s: the BlockDevice is marked Missing, so the device is gone from the node rather than taken out of the selector; nothing is removed", bdName)
 	}
 
 	pvUUID := ""
@@ -395,20 +407,20 @@ func (r *Reconciler) assessLostBlockDevice(ctx context.Context, lvg *v1alpha1.LV
 		}
 	}
 	if pvUUID == "" {
-		return blockedRelease("%s: the status of the LVMVolumeGroup has no Physical Volume UUID for it, and a Physical Volume is never picked by its path alone; nothing is removed", bdName)
+		return blockedRelease("MissingPVUUID", "%s: the status of the LVMVolumeGroup has no Physical Volume UUID for it, and a Physical Volume is never picked by its path alone; nothing is removed", bdName)
 	}
 
 	twins, err := r.otherBlockDevicesWithPV(ctx, bdName, bd.Status.NodeName, pvUUID)
 	if err != nil {
-		return blockedRelease("%s: unable to list the BlockDevices to look for another one with the same Physical Volume, nothing is removed: %s", bdName, err.Error())
+		return retryRelease("BlockDeviceListFailed", "%s: unable to list the BlockDevices to look for another one with the same Physical Volume, nothing is removed: %s", bdName, err.Error())
 	}
 	if len(twins) > 0 {
-		return blockedRelease("%s: the BlockDevice %s on the same node carries the same Physical Volume %s, so the device has changed its identity or is seen through another path rather than taken out of the selector; nothing is removed", bdName, strings.Join(twins, ","), pvUUID)
+		return blockedRelease("DuplicatePV", "%s: the BlockDevice %s on the same node carries the same Physical Volume %s, so the device has changed its identity or is seen through another path rather than taken out of the selector; nothing is removed", bdName, strings.Join(twins, ","), pvUUID)
 	}
 
 	view, err := readLVM()
 	if err != nil {
-		return blockedRelease("%s: %s, nothing is removed", bdName, err.Error())
+		return retryRelease("LVMReadFailed", "%s: %s, nothing is removed", bdName, err.Error())
 	}
 
 	var pv *internal.PVData
@@ -419,19 +431,19 @@ func (r *Reconciler) assessLostBlockDevice(ctx context.Context, lvg *v1alpha1.LV
 		}
 	}
 	if pv == nil {
-		return blockedRelease("%s: LVM reports no Physical Volume with the UUID %s: it was removed from the VG already and the status is to be refreshed, or LVM does not see the device; nothing is removed", bdName, pvUUID)
+		return blockedRelease("PVNotFound", "%s: LVM reports no Physical Volume with the UUID %s: it was removed from the VG already and the status is to be refreshed, or LVM does not see the device; nothing is removed", bdName, pvUUID)
 	}
 	if pv.VGName == "" && slices.ContainsFunc(lvg.Status.ReleasingPhysicalVolumes, func(p v1alpha1.LVMVolumeGroupReleasingPhysicalVolume) bool { return p.PVUuid == pvUUID }) {
-		return blockedRelease("%s: its Physical Volume %s was removed from VG %s, but its label is still on the disk; the agent retries, see status.releasingPhysicalVolumes", bdName, pv.PVName, vgName)
+		return blockedRelease("PVLabelPending", "%s: its Physical Volume %s was removed from VG %s, but its label is still on the disk; the agent retries, see status.releasingPhysicalVolumes", bdName, pv.PVName, vgName)
 	}
 	if pv.VGName == "" {
-		return blockedRelease("%s: its Physical Volume %s (UUID %s) is in no Volume Group; the agent removes a Physical Volume only from the Volume Group of this LVMVolumeGroup, so nothing is removed; run `pvremove %s` on the node if it is not needed", bdName, pv.PVName, pvUUID, pv.PVName)
+		return blockedRelease("PVWithoutVG", "%s: its Physical Volume %s (UUID %s) is in no Volume Group; the agent removes a Physical Volume only from the Volume Group of this LVMVolumeGroup, so nothing is removed; run `pvremove %s` on the node if it is not needed", bdName, pv.PVName, pvUUID, pv.PVName)
 	}
 	if lvg.Status.VGUuid == "" || pv.VGUuid != lvg.Status.VGUuid || pv.VGName != vgName {
-		return blockedRelease("%s: its Physical Volume %s belongs to VG %s (UUID %s), not to VG %s of this LVMVolumeGroup (UUID %s); nothing is removed", bdName, pv.PVName, pv.VGName, pv.VGUuid, vgName, lvg.Status.VGUuid)
+		return blockedRelease("DifferentVG", "%s: its Physical Volume %s belongs to VG %s (UUID %s), not to VG %s of this LVMVolumeGroup (UUID %s); nothing is removed", bdName, pv.PVName, pv.VGName, pv.VGUuid, vgName, lvg.Status.VGUuid)
 	}
 	if _, owner := utils.ReadValueFromTags(pv.VGTags, internal.LVMVolumeGroupTag); owner != lvg.Name {
-		return blockedRelease("%s: VG %s does not carry the tag %s=%s, so it is not known to belong to this LVMVolumeGroup; nothing is removed", bdName, vgName, internal.LVMVolumeGroupTag, lvg.Name)
+		return blockedRelease("VGOwnerMismatch", "%s: VG %s does not carry the tag %s=%s, so it is not known to belong to this LVMVolumeGroup; nothing is removed", bdName, vgName, internal.LVMVolumeGroupTag, lvg.Name)
 	}
 
 	var vg *internal.VGData
@@ -446,15 +458,15 @@ func (r *Reconciler) assessLostBlockDevice(ctx context.Context, lvg *v1alpha1.LV
 		if pv.VGSystemID != "" {
 			systemID = fmt.Sprintf(" (system ID %s)", pv.VGSystemID)
 		}
-		return blockedRelease("%s: VG %s%s is not listed by vgs on this node, as happens to a Volume Group owned by another host; nothing is removed", bdName, vgName, systemID)
+		return blockedRelease("VGNotListed", "%s: VG %s%s is not listed by vgs on this node, as happens to a Volume Group owned by another host; nothing is removed", bdName, vgName, systemID)
 	}
 	if vg.VGShared != "" {
-		return blockedRelease("%s: VG %s is a shared Volume Group, which the agent does not shrink; nothing is removed", bdName, vgName)
+		return blockedRelease("SharedVG", "%s: VG %s is a shared Volume Group, which the agent does not shrink; nothing is removed", bdName, vgName)
 	}
 
 	used, err := utils.ParsePVUsedBytes(pv.PVUsed)
 	if err != nil {
-		return blockedRelease("%s: unable to tell whether its Physical Volume %s is empty, nothing is removed: %s", bdName, pv.PVName, err.Error())
+		return retryRelease("PVUsageUnknown", "%s: unable to tell whether its Physical Volume %s is empty, nothing is removed: %s", bdName, pv.PVName, err.Error())
 	}
 	if used > 0 {
 		extents := ""
@@ -467,7 +479,7 @@ func (r *Reconciler) assessLostBlockDevice(ctx context.Context, lvg *v1alpha1.LV
 		} else {
 			next += ", then set spec.releaseEmptyBlockDevices to true to let the agent remove it, or run `vgreduce` and `pvremove` by hand"
 		}
-		return blockedRelease("%s: its Physical Volume %s holds %s of data%s and is not removed; %s", bdName, pv.PVName, resource.NewQuantity(used, resource.BinarySI).String(), extents, next)
+		return blockedRelease("PVInUse", "%s: its Physical Volume %s holds %s of data%s and is not removed; %s", bdName, pv.PVName, resource.NewQuantity(used, resource.BinarySI).String(), extents, next)
 	}
 
 	others := 0
@@ -477,7 +489,7 @@ func (r *Reconciler) assessLostBlockDevice(ctx context.Context, lvg *v1alpha1.LV
 		}
 	}
 	if others == 0 {
-		return blockedRelease("%s: its Physical Volume %s is the only one in VG %s; removing it would remove the Volume Group, so it stays", bdName, pv.PVName, vgName)
+		return blockedRelease("LastPV", "%s: its Physical Volume %s is the only one in VG %s; removing it would remove the Volume Group, so it stays", bdName, pv.PVName, vgName)
 	}
 
 	for _, lv := range view.lvs {
@@ -485,16 +497,16 @@ func (r *Reconciler) assessLostBlockDevice(ctx context.Context, lvg *v1alpha1.LV
 			continue
 		}
 		if strings.HasPrefix(lv.LVName, "[pvmove") || strings.HasPrefix(lv.LVName, "pvmove") || lv.MovePv != "" {
-			return blockedRelease("%s: a pvmove is running in VG %s (%s); nothing is removed until it ends", bdName, vgName, lv.LVName)
+			return blockedRelease("PVMoveInProgress", "%s: a pvmove is running in VG %s (%s); nothing is removed until it ends", bdName, vgName, lv.LVName)
 		}
 	}
 
 	if note := thinPoolOutgrowsShrunkVG(lvg, *vg, *pv, view.lvs); note != "" {
-		return blockedRelease("%s: %s; nothing is removed", bdName, note)
+		return blockedRelease("ThinPoolOutgrowsVG", "%s: %s; nothing is removed", bdName, note)
 	}
 
 	if !enabled {
-		return blockedRelease("%s: its Physical Volume %s is empty; set spec.releaseEmptyBlockDevices to true to let the agent remove it from VG %s, or run `vgreduce %s %s` and `pvremove %s` on the node", bdName, pv.PVName, vgName, vgName, pv.PVName, pv.PVName)
+		return blockedRelease("ReleaseDisabled", "%s: its Physical Volume %s is empty; set spec.releaseEmptyBlockDevices to true to let the agent remove it from VG %s, or run `vgreduce %s %s` and `pvremove %s` on the node", bdName, pv.PVName, vgName, vgName, pv.PVName, pv.PVName)
 	}
 
 	return releaseAssessment{releasable: true, pvName: pv.PVName, pvUUID: pv.PVUuid}
