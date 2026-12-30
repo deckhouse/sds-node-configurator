@@ -366,19 +366,12 @@ func run() int {
 	}
 
 	volumes := scanner.NewVolumeReporter(mgr.GetClient(), mgr.GetAPIReader(), internal.NewEventRecorder(mgr, "volume-reporter"), metrics, cfgParams.NodeName, clusterTag)
-	go func() {
-		if err := scanner.NewScanner(commands, vgOwners, volumes).Run(
-			ctx,
-			log,
-			*cfgParams,
-			sdsCache,
-			metrics,
-			onScan,
-		); err != nil {
-			log.Error("unable to run scanner", logger.Err(err))
-			os.Exit(1)
-		}
-	}()
+	if err := addScanner(mgr, func(ctx context.Context) error {
+		return scanner.NewScanner(commands, vgOwners, volumes).Run(ctx, log, *cfgParams, sdsCache, metrics, onScan)
+	}); err != nil {
+		log.Error("unable to register scanner", logger.Err(err))
+		return 1
+	}
 
 	err = controller.AddReconciler(
 		mgr,
@@ -441,6 +434,20 @@ func run() int {
 
 	log.Info("successfully starts the manager")
 	return 0
+}
+
+func addScanner(mgr manager.Manager, scan manager.RunnableFunc) error {
+	return mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		// Once the cache is running, GetInformer waits for sync only here.
+		_, err := mgr.GetCache().GetInformer(ctx, &v1alpha1.BlockDevice{})
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("get BlockDevice informer: %w", err)
+		}
+		return scan(ctx)
+	}))
 }
 
 type discoveryPass func(context.Context) (controller.Result, error)

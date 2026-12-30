@@ -942,6 +942,10 @@ func (d *Discoverer) createCandidateName(candidate internal.BlockDeviceCandidate
 	if candidate.Type == internal.MultiPathType {
 		return ""
 	}
+	if candidate.Type == internal.PartType && candidate.PartUUID != "" {
+		// Match lsblk even when udev supplies the parent disk's model and serial.
+		candidate.Model, candidate.Serial = "", ""
+	}
 	log := d.log
 
 	if len(candidate.Serial) == 0 {

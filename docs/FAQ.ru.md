@@ -969,6 +969,10 @@ d8 k -n d8-sds-node-configurator logs <имя пода агента> -c sds-node
 
 Исключение — разделы (partition): для раздела достаточно PartUUID, серийный номер родительского диска не требуется.
 
+Перед обновлением в режиме netlink дождитесь завершения создания LVMVolumeGroup на разделах и появления PV и VG в статусе BlockDevice.
+При обновлении в режиме netlink имя BlockDevice может однократно измениться только у свободных разделов с PARTUUID вне multipath; занятые разделы и режим по умолчанию (`lsblk`) это изменение не затрагивает.
+В выводе `d8 k get blockdevices -o yaml` найдите новое `metadata.name` по `status.nodeName` и `status.partUUID`, сверьте `status.path` и замените старое имя в `spec.blockDeviceSelector` у LVMVolumeGroup.
+
 Серийный номер попадает также в лейбл `status.blockdevice.storage.deckhouse.io/serial`, по которому устройство можно выбрать в `blockDeviceSelector` ресурсов [LVMVolumeGroup](./cr.html#lvmvolumegroup) и [BlockDeviceFilter](./cr.html#blockdevicefilter).
 
 ### Как проверить, видит ли гостевая ОС серийный номер

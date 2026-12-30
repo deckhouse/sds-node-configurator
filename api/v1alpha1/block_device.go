@@ -103,7 +103,9 @@ type BlockDeviceStatus struct {
 	// > **Optional**: might not exist if WWN is not supported for this type of disk by the manufacturer.
 	// +optional
 	Wwn string `json:"wwn"`
-	// The device unique serial number.
+	// The serial number reported for the disk. Partitions share the serial number of their parent disk.
+	// A multipath device reports its own serial number or inherits it from one of its paths.
+	// The value can be empty or shared by multiple devices.
 	// +optional
 	Serial string `json:"serial"`
 	// The device path on the node (/dev/sda).

@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -26,8 +27,12 @@ import (
 	"go.uber.org/mock/gomock"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
+	crcache "sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/cache/informertest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
@@ -37,6 +42,125 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
+
+type scannerCache struct {
+	informertest.FakeInformers
+	started bool
+	waiting chan struct{}
+	synced  chan error
+}
+
+// Informers registered before startup join the manager's cache barrier.
+// Later GetInformer calls wait only in the calling runnable.
+func (c *scannerCache) WaitForCacheSync(ctx context.Context) bool {
+	c.started = true
+	return len(c.InformersByGVK) == 0 || c.wait(ctx) == nil
+}
+
+func (c *scannerCache) GetInformer(ctx context.Context, obj client.Object, opts ...crcache.InformerGetOption) (crcache.Informer, error) {
+	if _, ok := obj.(*v1alpha1.BlockDevice); !ok {
+		return nil, errors.New("expected BlockDevice informer")
+	}
+	informer, err := c.FakeInformers.GetInformer(ctx, obj, opts...)
+	if err != nil || !c.started {
+		return informer, err
+	}
+	return informer, c.wait(ctx)
+}
+
+func (c *scannerCache) wait(ctx context.Context) error {
+	close(c.waiting)
+	select {
+	case <-ctx.Done():
+		return errors.New("informer sync timed out")
+	case err := <-c.synced:
+		return err
+	}
+}
+
+func TestScannerWaitsForBlockDeviceCache(t *testing.T) {
+	for _, scenario := range []string{"scan after sync", "other runnable starts", "cancel during sync", "sync error"} {
+		t.Run(scenario, func(t *testing.T) {
+			testScannerStartup(t, scenario)
+		})
+	}
+}
+
+func testScannerStartup(t *testing.T, scenario string) {
+	ctx, cancel := context.WithCancel(t.Context())
+	c := &scannerCache{
+		FakeInformers: informertest.FakeInformers{Scheme: test_utils.NewFakeClient().Scheme()},
+		waiting:       make(chan struct{}),
+		synced:        make(chan error, 1),
+	}
+	defer cancel()
+	defer close(c.synced)
+	mgr, err := manager.New(&rest.Config{Host: "https://unused.invalid"}, manager.Options{
+		Scheme:   c.Scheme,
+		NewCache: func(*rest.Config, crcache.Options) (crcache.Cache, error) { return c, nil },
+		Metrics:  server.Options{BindAddress: "0"},
+	})
+	require.NoError(t, err)
+	started := make(chan struct{})
+	require.NoError(t, addScanner(mgr, func(context.Context) error {
+		close(started)
+		return nil
+	}))
+	other := make(chan struct{})
+	require.NoError(t, mgr.Add(manager.RunnableFunc(func(context.Context) error {
+		close(other)
+		return nil
+	})))
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	const timeout = 3 * time.Second
+	select {
+	case <-c.waiting:
+	case <-time.After(timeout):
+		t.Fatal("no wait for BlockDevice informer")
+	}
+	select {
+	case <-started:
+		t.Fatal("scanner started before cache sync")
+	default:
+	}
+	var wantErr error
+	switch scenario {
+	case "scan after sync":
+		c.synced <- nil
+		select {
+		case <-started:
+		case <-time.After(timeout):
+			t.Fatal("scanner did not start after sync")
+		}
+		cancel()
+	case "other runnable starts":
+		select {
+		case <-other:
+		case <-time.After(timeout):
+			t.Fatal("BlockDevice sync blocked another runnable")
+		}
+		cancel()
+	case "cancel during sync":
+		cancel()
+	case "sync error":
+		wantErr = errors.New("informer failed")
+		c.synced <- wantErr
+	}
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, wantErr)
+	case <-time.After(timeout):
+		t.Fatal("mgr.Start did not return")
+	}
+	if scenario != "scan after sync" {
+		select {
+		case <-started:
+			t.Fatal("scanner started without a synchronized informer")
+		default:
+		}
+	}
+}
 
 func TestFilterDiscoveryWaitsForScannerCache(t *testing.T) {
 	calls := 0

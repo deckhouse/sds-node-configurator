@@ -190,7 +190,10 @@ spec:
                   - `false`: For SSD.
                 type: boolean
               serial:
-                description: The device unique serial number.
+                description: |-
+                  The serial number reported for the disk. Partitions share the serial number of their parent disk.
+                  A multipath device reports its own serial number or inherits it from one of its paths.
+                  The value can be empty or shared by multiple devices.
                 type: string
               size:
                 anyOf:

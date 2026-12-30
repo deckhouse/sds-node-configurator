@@ -969,6 +969,10 @@ d8 k -n d8-sds-node-configurator logs <agent-pod-name> -c sds-node-configurator-
 
 Partitions are the exception: for a partition the PartUUID is enough, and the serial number of the parent disk is not required.
 
+Before upgrading in netlink mode, wait for LVMVolumeGroup creation on partitions to finish and for the PV and VG to appear in BlockDevice status.
+Only free non-multipath partitions with a PARTUUID may change names once on a netlink upgrade; occupied partitions and the default `lsblk` mode are unaffected.
+In `d8 k get blockdevices -o yaml`, find the new `metadata.name` by `status.nodeName` and `status.partUUID`, verify `status.path`, and replace the old name in the LVMVolumeGroup `spec.blockDeviceSelector`.
+
 The serial number also becomes the `status.blockdevice.storage.deckhouse.io/serial` label, which lets you select the device in the `blockDeviceSelector` of [LVMVolumeGroup](./cr.html#lvmvolumegroup) and [BlockDeviceFilter](./cr.html#blockdevicefilter) resources.
 
 ### How to check whether the guest OS sees the serial number
