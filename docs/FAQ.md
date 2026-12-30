@@ -113,6 +113,16 @@ This situation can occur in four cases:
 
    Only the agent of a node removes its finalizer `storage.deckhouse.io/sds-node-configurator`, and a deleted node has no agent. The controller removes the finalizer for it once the node has been gone for `missingNodeGracePeriodMinutes` of the module configuration (10 minutes by default) and no LVMLogicalVolume or LVMLogicalVolumeSnapshot is left on the resource. The Volume Group stays on the node's disks. See [A node was deleted from the cluster](#a-node-was-deleted-from-the-cluster-what-happens-to-its-resources-and-how-do-i-clean-them-up).
 
+## Why is the name of a volume, snapshot or thin pool too long?
+
+With the default LVM settings (full metadata validation), the combined names of the Volume Group and the Logical Volume, snapshot or pool on the node must fit in 124 bytes. The device-mapper name also has to fit in 127 bytes: join the names with one hyphen and count each hyphen inside either name twice. An underscore counts once. For a thin pool, include six extra bytes in both checks for `_tdata`, `_tmeta` or `-tpool`.
+
+The agent reports the excess in `status.reason` for a volume or snapshot and in the `VGConfigurationApplied` condition for a pool.
+
+- Volume: recreate the failed `LVMLogicalVolume` with a shorter `spec.actualLVNameOnTheNode`. This field is immutable.
+- Snapshot: recreate the failed `LVMLogicalVolumeSnapshot` with a shorter `spec.actualSnapshotNameOnTheNode`. Editing a snapshot in the `Failed` phase does not trigger another attempt.
+- Thin pool: replace the rejected entry in `LVMVolumeGroup.spec.thinPools` with a new entry that has a shorter name.
+
 ## Why does an LVMLogicalVolume not accept an existing Logical Volume?
 
 The agent tells its Logical Volumes by the LVM tag `storage.deckhouse.io/lvmLogicalVolumeName=<name of the LVMLogicalVolume>`, which it sets when it creates them. A Logical Volume that has the right name but not the tag may hold somebody else's data, so the agent does not serve, extend, erase or remove it. The LVMLogicalVolume gets the `Failed` phase, and the reason names the Logical Volume and the command that hands it over:

@@ -74,6 +74,74 @@ func (e *deletedVolumeEnv) read(lv internal.LVData) *gomock.Call {
 	return e.mockCmds.EXPECT().GetLV(deleteVGActual, ownedLV).Return(lv, "lvs", bytes.Buffer{}, nil).Times(1)
 }
 
+func TestReconcile_LongDeviceName(t *testing.T) {
+	ctx := t.Context()
+	name := strings.Repeat("x", 118)
+	for _, action := range []string{"create", "import", "extend", "delete"} {
+		t.Run(action, func(t *testing.T) {
+			env := newDeletedVolumeEnv(ctx, t)
+			env.lvg.Status.VGFree, env.lvg.Status.VGSize = resource.MustParse("10Gi"), resource.MustParse("20Gi")
+			env.reconcilable(ctx, t, "node-1", deleteVGActual)
+			llv := env.newLiveLLV(ctx, t, nil)
+			llv.Spec.ActualLVNameOnTheNode = name
+			require.NoError(t, env.cl.Update(ctx, llv))
+			lv := thickLV(utils.LLVTag(llv.Name))
+			lv.LVName = name
+			reconcile := func() {
+				t.Helper()
+				result, err := env.r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMLogicalVolume]{Object: llv})
+				require.NoError(t, err)
+				require.Zero(t, result.RequeueAfter)
+			}
+			if action == "create" {
+				env.mockCmds.EXPECT().GetVGLVs(deleteVGActual).Return(nil, "lvs", bytes.Buffer{}, nil)
+				reconcile()
+				require.NoError(t, env.cl.Get(ctx, client.ObjectKeyFromObject(llv), llv))
+				require.Equal(t, v1alpha1.PhaseFailed, llv.Status.Phase)
+				require.Contains(t, llv.Status.Reason, "125 bytes, exceeding the LVM limit of 124 by 1")
+				require.Contains(t, llv.Status.Reason, "Recreate the LVMLogicalVolume with a shorter spec.actualLVNameOnTheNode")
+				return
+			}
+
+			if action == "import" {
+				env.mockCmds.EXPECT().GetVGLVs(deleteVGActual).Return([]internal.LVData{lv}, "lvs", bytes.Buffer{}, nil)
+				retry, err := env.r.reconcileLLVCreateFunc(ctx, llv, env.lvg)
+				require.NoError(t, err)
+				require.True(t, retry)
+				require.Nil(t, llv.Status)
+			} else {
+				llv.Status = createdStatus()
+				require.NoError(t, env.cl.Status().Update(ctx, llv))
+			}
+			env.r.sdsCache.StoreLVs([]internal.LVData{lv}, bytes.Buffer{})
+			switch action {
+			case "extend":
+				llv.Spec.Size = "2Gi"
+				require.NoError(t, env.cl.Update(ctx, llv))
+				extended := lv
+				extended.LVSize = resource.MustParse("2Gi")
+				gomock.InOrder(
+					env.mockCmds.EXPECT().GetLV(deleteVGActual, name).Return(lv, "lvs", bytes.Buffer{}, nil),
+					env.mockCmds.EXPECT().ExtendLV(extended.LVSize.Value(), deleteVGActual, name).Return("lvextend", nil),
+					env.mockCmds.EXPECT().GetLV(deleteVGActual, name).Return(extended, "lvs", bytes.Buffer{}, nil),
+				)
+			case "delete":
+				require.NoError(t, env.cl.Delete(ctx, llv))
+				require.NoError(t, env.cl.Get(ctx, client.ObjectKeyFromObject(llv), llv))
+				env.mockCmds.EXPECT().GetLV(deleteVGActual, name).Return(lv, "lvs", bytes.Buffer{}, nil)
+				env.mockCmds.EXPECT().RemoveLV(deleteVGActual, name).Return("lvremove", nil)
+				reconcile()
+				require.Empty(t, llv.Finalizers)
+				return
+			}
+			reconcile()
+			require.NoError(t, env.cl.Get(ctx, client.ObjectKeyFromObject(llv), llv))
+			require.Equal(t, v1alpha1.PhaseCreated, llv.Status.Phase)
+			require.Equal(t, llv.Spec.Size, llv.Status.ActualSize.String())
+		})
+	}
+}
+
 func TestReconcile_ExistingLogicalVolume(t *testing.T) {
 	tag := func(e *deletedVolumeEnv, err error) {
 		e.mockCmds.EXPECT().LVChangeAddTagIfUnchanged(gomock.Any(), gomock.Any(), utils.LLVTag(ownedLLV)).Return("lvchange", err).Times(1)

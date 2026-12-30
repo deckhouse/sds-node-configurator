@@ -485,6 +485,17 @@ func (r *Reconciler) reconcileLLVCreateFunc(
 		return true, nil
 	}
 
+	problem, retry, err := utils.CheckNewLVName(r.commands, lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode)
+	if retry {
+		if err != nil {
+			log.Error("unable to confirm the absence of the Logical Volume", logger.Err(err))
+		}
+		return true, nil
+	}
+	if problem != "" {
+		return false, errors.New(problem + " Recreate the LVMLogicalVolume with a shorter spec.actualLVNameOnTheNode.")
+	}
+
 	// this check prevents infinite resource updating after retries
 	if llv.Status == nil {
 		err := r.llvCl.UpdatePhaseIfNeeded(ctx, llv, v1alpha1.PhasePending, "")

@@ -980,24 +980,34 @@ func (r *Reconciler) reconcileLVGUpdateFunc(
 		return r.requeueInterval(), err
 	}
 
+	var poolNameProblem thinPoolNameError
 	if lvg.Spec.ThinPools != nil {
 		log.Debug(fmt.Sprintf("starts to reconcile thin-pools of the LVMVolumeGroup %s", lvg.Name))
 		err = r.reconcileThinPoolsIfNeeded(ctx, lvg, vg, lvs)
-		if err != nil {
+		if problem, ok := errors.AsType[thinPoolNameError](err); ok {
+			// A rejected name must not prevent removing other pools or
+			// suppress a retry for an unapplied file device.
+			poolNameProblem = problem
+		} else if err != nil {
 			log.Error(fmt.Sprintf("unable to reconcile thin-pools of the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
 			err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonThinPoolReconcileFailed, fmt.Sprintf("unable to reconcile thin-pools, err: %s", err.Error()))
 			if err != nil {
 				log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
 			}
 			return r.requeueInterval(), err
+		} else {
+			log.Debug(fmt.Sprintf("successfully reconciled thin-pools operation of the LVMVolumeGroup %s", lvg.Name))
 		}
-		log.Debug(fmt.Sprintf("successfully reconciled thin-pools operation of the LVMVolumeGroup %s", lvg.Name))
 	}
 
 	// Outside the block above: dropping the last pool leaves spec.thinPools empty.
 	keptThinPools, err := r.removeThinPoolsDroppedFromSpec(ctx, lvg, vg.VGName, lvs)
-	if err != nil {
-		err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonThinPoolReconcileFailed, fmt.Sprintf("unable to reconcile thin-pools, err: %s", err.Error()))
+	if err != nil || poolNameProblem.otherFailures != "" {
+		message := poolNameProblem.Error()
+		if err != nil {
+			message += fmt.Sprintf("unable to reconcile thin-pools, err: %s", err)
+		}
+		err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonThinPoolReconcileFailed, message)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
 		}
@@ -1012,10 +1022,17 @@ func (r *Reconciler) reconcileLVGUpdateFunc(
 	if pending := joinFileDeviceIssues(fdIssues.reason, fdUnapplied.String(), r.fileDeviceDriftReason(lvg)); pending != "" {
 		log.Warn(fmt.Sprintf("the LVMVolumeGroup %s has unapplied file devices: %s", lvg.Name, pending))
 		reason := fileDeviceConditionReason(fdIssues.reason, fdUnapplied.String(), fdUnappliedReason)
-		err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, reason, pending)
+		message := poolNameProblem.Error() + pending
+		if keptThinPools != "" {
+			message += " " + keptThinPools
+		}
+		err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, reason, message)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
 			return r.requeueInterval(), err
+		}
+		if keptThinPools != "" {
+			return r.requeueInterval(), nil
 		}
 		// A malformed entry and drift both wait for a human, and an edit produces
 		// its own event — requeueing would only spin. An entry the node could not
@@ -1035,7 +1052,7 @@ func (r *Reconciler) reconcileLVGUpdateFunc(
 	// is retried on the interval until the pool is empty.
 	if keptThinPools != "" {
 		log.Warn(fmt.Sprintf("the LVMVolumeGroup %s keeps thin pools removed from its spec: %s", lvg.Name, keptThinPools))
-		err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonThinPoolHasVolumes, keptThinPools)
+		err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonThinPoolHasVolumes, poolNameProblem.Error()+keptThinPools)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
 		}
@@ -1046,13 +1063,17 @@ func (r *Reconciler) reconcileLVGUpdateFunc(
 	// reconcile only must not overwrite it with Applied.
 	if r.cfg.OnDemandGrowth != nil {
 		if issue, ok := r.cfg.OnDemandGrowth.GrowthIssue(lvg.Name); ok {
-			err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, issue.Reason, issue.Message)
+			err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, issue.Reason, poolNameProblem.Error()+issue.Message)
 			if err != nil {
 				log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
 				return r.requeueInterval(), err
 			}
 			return 0, nil
 		}
+	}
+
+	if poolNameProblem.names != "" {
+		return r.reportThinPoolNameError(ctx, lvg, internal.ReasonThinPoolReconcileFailed, poolNameProblem)
 	}
 
 	log.Debug(fmt.Sprintf("tries to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name))
@@ -1264,6 +1285,9 @@ func (r *Reconciler) reconcileLVGCreateFunc(
 		vgSize := countVGSizeByBlockDevices(blockDevices)
 		vgSize.Add(r.countVGSizeByFileDevices(ctx, lvg))
 		failed, err := r.createThinPools(ctx, lvg, vgSize, extentForThinPools)
+		if problem, ok := errors.AsType[thinPoolNameError](err); ok {
+			return r.reportThinPoolNameError(ctx, lvg, internal.ReasonThinPoolCreationFailed, problem)
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -1285,6 +1309,22 @@ func (r *Reconciler) reconcileLVGCreateFunc(
 	return 0, nil
 }
 
+// Only a change to the spec can fix a name. Keep the usual retry when
+// another pool also failed, or the condition could not be written.
+type thinPoolNameError struct {
+	names         string
+	otherFailures string
+}
+
+func (e thinPoolNameError) Error() string { return e.names + e.otherFailures }
+
+func (r *Reconciler) reportThinPoolNameError(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, reason string, problem thinPoolNameError) (time.Duration, error) {
+	if err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, reason, problem.Error()); err != nil {
+		return r.requeueInterval(), err
+	}
+	return 0, nil
+}
+
 // createThinPools creates the thin pools of spec.thinPools in a Volume Group
 // that has just been created, and returns what went wrong with the ones lvcreate
 // refused. A thin pool that fails does not stop the others: each is a separate
@@ -1293,8 +1333,12 @@ func (r *Reconciler) reconcileLVGCreateFunc(
 func (r *Reconciler) createThinPools(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, vgSize, extent resource.Quantity) (string, error) {
 	log := r.log
 
-	var failed strings.Builder
+	var failed, names strings.Builder
 	for _, tp := range lvg.Spec.ThinPools {
+		if problem := utils.NewLVNameProblem(lvg.Spec.ActualVGNameOnTheNode, tp.Name, true); problem != "" {
+			names.WriteString(problem + " ")
+			continue
+		}
 		if onDemandEntry(lvg) != nil {
 			if cmd, err := r.createOnDemandThinPool(ctx, lvg, tp.Name); err != nil {
 				log.Error(fmt.Sprintf("unable to create thin-pool %s of the LVMVolumeGroup %s, cmd: %s", tp.Name, lvg.Name, cmd), logger.Err(err))
@@ -1327,7 +1371,10 @@ func (r *Reconciler) createThinPools(ctx context.Context, lvg *v1alpha1.LVMVolum
 			fmt.Fprintf(&failed, "unable to create thin-pool %s, err: %s. ", tp.Name, err.Error())
 		}
 	}
-	return failed.String(), nil
+	if failed.Len() == 0 && names.Len() != 0 {
+		return "", thinPoolNameError{names: names.String()}
+	}
+	return failed.String() + names.String(), nil
 }
 
 func (r *Reconciler) shouldUpdateLVGLabels(lvg *v1alpha1.LVMVolumeGroup, labelKey, labelValue string) bool {
@@ -2102,7 +2149,7 @@ func (r *Reconciler) reconcileThinPoolsIfNeeded(
 		}
 	}
 
-	errs := strings.Builder{}
+	var errs, names strings.Builder
 	for _, specTp := range lvg.Spec.ThinPools {
 		tpRequestedSize, err := utils.GetRequestedSizeFromString(specTp.Size, lvg.Status.VGSize)
 		if err != nil {
@@ -2111,6 +2158,10 @@ func (r *Reconciler) reconcileThinPoolsIfNeeded(
 		}
 
 		if actualTp, exist := actualThinPools[specTp.Name]; !exist {
+			if problem := utils.NewLVNameProblem(vg.VGName, specTp.Name, true); problem != "" {
+				names.WriteString(problem + " ")
+				continue
+			}
 			log.Debug(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s is not created yet. Create it", specTp.Name, lvg.Name))
 			if isApplied(lvg) {
 				err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonUpdating, "trying to apply the configuration")
@@ -2191,6 +2242,9 @@ func (r *Reconciler) reconcileThinPoolsIfNeeded(
 		}
 	}
 
+	if names.Len() != 0 {
+		return thinPoolNameError{names: names.String(), otherFailures: errs.String()}
+	}
 	if errs.Len() != 0 {
 		return errors.New(errs.String())
 	}

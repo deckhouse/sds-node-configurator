@@ -38,6 +38,82 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/mock_utils"
 )
 
+func TestThinPoolLongDeviceName(t *testing.T) {
+	name := strings.Repeat("p", 112)
+	t.Run("new group still creates the other pool", func(t *testing.T) {
+		r, mc := droppedPoolsReconciler(t)
+		lvg := thinPoolLVG(name, "fits")
+		mc.EXPECT().CreateThinPool("fits", thinPoolTestVG, gomock.Any(), declaredThinPoolTag(lvg.Name)).Return("lvcreate", nil)
+		_, err := r.createThinPools(t.Context(), lvg, lvg.Status.VGSize, resource.MustParse("4Mi"))
+		require.ErrorAs(t, err, new(thinPoolNameError))
+		require.ErrorContains(t, err, "125 bytes, exceeding the LVM limit of 124 by 1")
+	})
+	t.Run("existing group reports a permanent failure", func(t *testing.T) {
+		r, mc := droppedPoolsReconciler(t)
+		lvg := thinPoolLVG(name)
+		require.NoError(t, r.cl.Create(t.Context(), lvg))
+		mc.EXPECT().ScanVGLVs(gomock.Any(), thinPoolTestVG).Return(nil, "lvs", bytes.Buffer{}, nil)
+		after, err := r.runEventReconcile(t.Context(), lvg, nil)
+		require.NoError(t, err)
+		require.Zero(t, after)
+		c := appliedCondition(t, r, lvg.Name)
+		require.Equal(t, internal.ReasonThinPoolReconcileFailed, c.Reason)
+		require.Contains(t, c.Message, name)
+		require.Contains(t, c.Message, "6-byte pool suffix")
+		require.Contains(t, c.Message, "spec.thinPools")
+	})
+	t.Run("a rejected name does not prevent removal of a dropped pool", func(t *testing.T) {
+		r, mc := droppedPoolsReconciler(t)
+		lvg := thinPoolLVG(name)
+		require.NoError(t, r.cl.Create(t.Context(), lvg))
+		dropped := thinPoolLV(thinPoolTestVG, "dropped", declaredThinPoolTag(lvg.Name))
+		mc.EXPECT().ScanVGLVs(gomock.Any(), thinPoolTestVG).Return([]internal.LVData{dropped}, "lvs", bytes.Buffer{}, nil).Times(2)
+		gomock.InOrder(
+			mc.EXPECT().RemoveEmptyThinPool(gomock.Any(), thinPoolTestVG, "dropped").Return(false, "lvremove", errors.New("busy")),
+			mc.EXPECT().RemoveEmptyThinPool(gomock.Any(), thinPoolTestVG, "dropped").Return(true, "lvremove", nil),
+		)
+		after, err := r.runEventReconcile(t.Context(), lvg, nil)
+		require.NoError(t, err)
+		require.Positive(t, after)
+		c := appliedCondition(t, r, lvg.Name)
+		require.Contains(t, c.Message, name)
+		require.Contains(t, c.Message, "busy")
+
+		after, err = r.runEventReconcile(t.Context(), lvg, nil)
+		require.NoError(t, err)
+		require.Zero(t, after)
+		c = appliedCondition(t, r, lvg.Name)
+		require.Contains(t, c.Message, name)
+		require.NotContains(t, c.Message, "busy")
+	})
+	t.Run("another failure still needs a retry", func(t *testing.T) {
+		r, mc := droppedPoolsReconciler(t)
+		lvg := thinPoolLVG(name, "retry")
+		require.NoError(t, r.cl.Create(t.Context(), lvg))
+		dropped := thinPoolLV(thinPoolTestVG, "dropped", declaredThinPoolTag(lvg.Name))
+		mc.EXPECT().ScanVGLVs(gomock.Any(), thinPoolTestVG).Return([]internal.LVData{dropped}, "lvs", bytes.Buffer{}, nil)
+		mc.EXPECT().RemoveEmptyThinPool(gomock.Any(), thinPoolTestVG, "dropped").Return(true, "lvremove", nil)
+		mc.EXPECT().CreateThinPool("retry", thinPoolTestVG, gomock.Any(), declaredThinPoolTag(lvg.Name)).Return("lvcreate", errors.New("no space"))
+		after, err := r.runEventReconcile(t.Context(), lvg, nil)
+		require.NoError(t, err)
+		require.Positive(t, after)
+		c := appliedCondition(t, r, lvg.Name)
+		require.Contains(t, c.Message, name)
+		require.Contains(t, c.Message, "no space")
+	})
+	t.Run("pool missing from the cache already exists on the node", func(t *testing.T) {
+		r, mc := droppedPoolsReconciler(t)
+		lvg := thinPoolLVG(name)
+		require.NoError(t, r.cl.Create(t.Context(), lvg))
+		pool := thinPoolLV(thinPoolTestVG, name, declaredThinPoolTag(lvg.Name))
+		mc.EXPECT().ScanVGLVs(gomock.Any(), thinPoolTestVG).Return([]internal.LVData{pool}, "lvs", bytes.Buffer{}, nil)
+		after, err := r.runEventReconcile(t.Context(), lvg, nil)
+		require.NoError(t, err)
+		require.Zero(t, after)
+		require.Equal(t, internal.ReasonApplied, appliedCondition(t, r, lvg.Name).Reason)
+	})
+}
+
 func TestThinPoolShrinkBackoff(t *testing.T) {
 	r := reconcilerWithMockedCommands(t, mock_utils.NewMockCommands(gomock.NewController(t)))
 	var warnings bytes.Buffer
