@@ -326,32 +326,33 @@ func run() int {
 		return 1
 	}
 
-	err = controller.AddReconciler(
-		mgr,
+	lvgReconciler := lvg.NewReconciler(
+		mgr.GetClient(),
+		lvg.UncachedReader{Reader: mgr.GetAPIReader()},
 		log,
-		lvg.NewReconciler(
-			mgr.GetClient(),
-			lvg.UncachedReader{Reader: mgr.GetAPIReader()},
-			log,
-			metrics,
-			sdsCache,
-			commands,
-			internal.NewEventRecorder(mgr, lvg.ReconcilerName),
-			lvg.ReconcilerConfig{
-				NodeName:                cfgParams.NodeName,
-				VolumeGroupScanInterval: cfgParams.VolumeGroupScanInterval,
-				BlockDeviceScanInterval: cfgParams.BlockDeviceScanInterval,
-				CmdDeadlineDuration:     cfgParams.CmdDeadlineDuration,
-				FileDevicesDirectory:    cfgParams.FileDevicesDirectory,
+		metrics,
+		sdsCache,
+		commands,
+		internal.NewEventRecorder(mgr, lvg.ReconcilerName),
+		lvg.ReconcilerConfig{
+			NodeName:                cfgParams.NodeName,
+			VolumeGroupScanInterval: cfgParams.VolumeGroupScanInterval,
+			BlockDeviceScanInterval: cfgParams.BlockDeviceScanInterval,
+			CmdDeadlineDuration:     cfgParams.CmdDeadlineDuration,
+			FileDevicesDirectory:    cfgParams.FileDevicesDirectory,
 
-				FileDevicesMinFreeSpacePercent:  cfgParams.FileDevicesMinFreeSpacePercent,
-				FileDevicesOnDemandInitialBytes: cfgParams.FileDevicesOnDemand.InitialSizeBytes,
-				OnDemandGrowth:                  grower,
-				ThinPools:                       thinPoolCfgs.llv.ThinPools,
-				ClusterTag:                      clusterTag,
-			},
-		),
+			FileDevicesMinFreeSpacePercent:  cfgParams.FileDevicesMinFreeSpacePercent,
+			FileDevicesOnDemandInitialBytes: cfgParams.FileDevicesOnDemand.InitialSizeBytes,
+			OnDemandGrowth:                  grower,
+			ThinPools:                       thinPoolCfgs.llv.ThinPools,
+			ClusterTag:                      clusterTag,
+		},
 	)
+	if err := mgr.Add(manager.RunnableFunc(lvgReconciler.RunUdevRetries)); err != nil {
+		log.Error("unable to add the udev trigger retry worker", logger.Err(err))
+		return 1
+	}
+	err = controller.AddReconciler(mgr, log, lvgReconciler)
 	if err != nil {
 		log.Error("unable to controller.RunLVMVolumeGroupWatcherController", logger.Err(err))
 		return 1

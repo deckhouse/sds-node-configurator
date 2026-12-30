@@ -19,10 +19,13 @@ package lvg
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -93,14 +96,8 @@ func TestTriggerUdevForPaths(t *testing.T) {
 	})
 
 	t.Run("swallows_udevadm_error_as_non_fatal", func(t *testing.T) {
-		// The refresh is best-effort: the BD discoverer will pick up
-		// the change on the next periodic scan even if `udevadm
-		// trigger` fails (e.g. udevd not running on the node). A
-		// failure here must therefore NOT propagate to the caller —
-		// otherwise createVGComplex/extendVGComplex would surface
-		// "VGCreationFailed" on the LVG and force a manual recovery
-		// for what is, in practice, only a temporary observability
-		// gap.
+		// A failed refresh must not turn a successful VG creation into
+		// VGCreationFailed. The agent retries the trigger separately.
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
@@ -187,6 +184,98 @@ func TestTriggerUdevForPaths(t *testing.T) {
 			Times(1)
 
 		r.triggerUdevForPaths(parent, []string{"/dev/sda"})
+	})
+}
+
+func startUdevRetries(t *testing.T, r *Reconciler) {
+	t.Helper()
+	r.udevRetries.stat = func(path string) (os.FileInfo, error) {
+		if path == "/dev/gone" {
+			return nil, os.ErrNotExist
+		}
+		return nil, nil
+	}
+	go func() { assert.NoError(t, r.RunUdevRetries(t.Context())) }()
+}
+
+func TestUdevRetriesByPath(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := setupReconciler()
+		cmds := mock_utils.NewMockCommands(gomock.NewController(t))
+		r.commands = cmds
+		paths := []string{"/dev/a", "/dev/b", "/dev/gone"}
+		var retried bool
+		gomock.InOrder(
+			cmds.EXPECT().UdevadmTrigger(gomock.Any(), paths).Return("", context.DeadlineExceeded),
+			cmds.EXPECT().UdevadmTrigger(gomock.Any(), paths[:1]).Return("", context.DeadlineExceeded),
+			cmds.EXPECT().UdevadmTrigger(gomock.Any(), paths[1:2]).Return("", nil),
+			cmds.EXPECT().UdevadmTrigger(gomock.Any(), paths[:1]).DoAndReturn(func(context.Context, []string) (string, error) {
+				retried = true
+				return "", nil
+			}),
+		)
+		startUdevRetries(t, r)
+		r.triggerUdevForPaths(t.Context(), paths)
+		time.Sleep(time.Second)
+		r.triggerUdevForPaths(t.Context(), paths[:1])
+		r.triggerUdevForPaths(t.Context(), paths[1:2])
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		require.True(t, retried)
+		require.Empty(t, r.udevRetries.pending)
+	})
+}
+
+func TestUdevRetryOverlapsNewFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := setupReconciler()
+		cmds := mock_utils.NewMockCommands(gomock.NewController(t))
+		r.commands = cmds
+		paths := []string{"/dev/a"}
+		done := make(chan struct{})
+		gomock.InOrder(
+			cmds.EXPECT().UdevadmTrigger(gomock.Any(), paths).Return("", context.DeadlineExceeded),
+			cmds.EXPECT().UdevadmTrigger(gomock.Any(), paths).DoAndReturn(func(context.Context, []string) (string, error) {
+				<-done
+				return "", nil
+			}),
+			cmds.EXPECT().UdevadmTrigger(gomock.Any(), paths).Return("", context.DeadlineExceeded),
+			cmds.EXPECT().UdevadmTrigger(gomock.Any(), paths).Return("", nil),
+		)
+		startUdevRetries(t, r)
+		r.triggerUdevForPaths(t.Context(), paths)
+		time.Sleep(udevRetryDelay)
+		synctest.Wait()
+		r.triggerUdevForPaths(t.Context(), paths)
+		close(done)
+		time.Sleep(udevRetryDelay)
+		synctest.Wait()
+		require.Empty(t, r.udevRetries.pending)
+	})
+}
+
+func TestUdevRetriesStopWithAgent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := setupReconciler()
+		cmds := mock_utils.NewMockCommands(gomock.NewController(t))
+		r.commands = cmds
+		r.udevRetries.stat = func(string) (os.FileInfo, error) { return nil, nil }
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		stopped := make(chan error, 1)
+		go func() { stopped <- r.RunUdevRetries(ctx) }()
+		paths := []string{"/dev/a", "/dev/b"}
+		cmds.EXPECT().UdevadmTrigger(gomock.Any(), paths).Return("", context.DeadlineExceeded)
+		cmds.EXPECT().UdevadmTrigger(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ []string) (string, error) {
+			<-ctx.Done()
+			assert.ErrorIs(t, ctx.Err(), context.Canceled)
+			return "", ctx.Err()
+		})
+		r.triggerUdevForPaths(ctx, paths)
+		time.Sleep(udevRetryDelay)
+		synctest.Wait()
+		cancel()
+		require.NoError(t, <-stopped)
 	})
 }
 

@@ -22,6 +22,8 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -87,6 +89,47 @@ func (f *deletePVsFixture) reconcile(t *testing.T) controller.Result {
 	result, err := f.r.Reconcile(t.Context(), controller.ReconcileRequest[*v1alpha1.LVMVolumeGroup]{Object: lvg})
 	require.NoError(t, err)
 	return result
+}
+
+func TestDeleteRetriesUdevAfterFinalization(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		persistent  bool
+		wantSeconds []int
+	}{
+		{"transient", false, []int{0, 5}},
+		{"persistent", true, []int{0, 5, 15, 35, 75, 155}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newDeletePVsFixture(t)
+				f.mc.EXPECT().RemoveVG(thinPoolTestVG).DoAndReturn(func(string) (string, error) {
+					f.removeVG()
+					return "vgremove", nil
+				})
+				f.mc.EXPECT().RemovePV(thinPoolTestVG, []string{"/dev/sdb"}).Return("pvremove", nil)
+				var calls []int
+				start := time.Now()
+				f.mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdb"}).DoAndReturn(func(context.Context, []string) (string, error) {
+					calls = append(calls, int(time.Since(start)/time.Second))
+					if tc.persistent || len(calls) == 1 {
+						return "udevadm", errors.New("udevadm failed")
+					}
+					return "udevadm", nil
+				}).AnyTimes()
+
+				startUdevRetries(t, f.r)
+				f.reconcile(t)
+				f.expectDeleted(t)
+				require.Len(t, calls, 1)
+				synctest.Wait()
+				time.Sleep(10 * time.Minute)
+				synctest.Wait()
+				require.Equal(t, tc.wantSeconds, calls)
+				require.Empty(t, f.r.udevRetries.pending)
+			})
+		})
+	}
 }
 
 func TestDeleteRetriesPVRemove(t *testing.T) {

@@ -1114,6 +1114,9 @@ func (commands) UdevadmTrigger(ctx context.Context, paths []string) (string, err
 
 	extendedArgs := udevadmTriggerExtendedArgs(paths)
 	cmd := exec.CommandContext(ctx, internal.NSENTERCmd, extendedArgs...)
+	// Cancellation kills nsenter, but its child can keep stderr open and
+	// block both LVG finalization and the retry worker in cmd.Wait.
+	cmd.WaitDelay = time.Second
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

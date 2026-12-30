@@ -155,6 +155,7 @@ type Reconciler struct {
 	// rules. Same locking story as the two maps above.
 	adoptionTriggeredMu sync.Mutex
 	adoptionTriggered   map[string]struct{}
+	udevRetries         *udevRetries
 
 	releaseMu        sync.Mutex
 	releaseSightings map[string]releaseSighting
@@ -235,6 +236,7 @@ func NewReconciler(
 		aliasResolveFailures: make(map[string]int),
 		noProgressRetries:    make(map[string]noProgressRetry),
 		adoptionTriggered:    make(map[string]struct{}),
+		udevRetries:          newUdevRetries(),
 		recorder:             recorder,
 		thinPools:            thinPools,
 	}
@@ -2712,18 +2714,19 @@ func (r *Reconciler) claimAdoptionTrigger(lvg *v1alpha1.LVMVolumeGroup) bool {
 // LVM2_member as fstype — which blocks the BD discoverer from linking the device
 // to its VG.
 //
-// The call is best-effort: a failure is logged as a warning and never propagates
-// to the caller. Operators observe the call frequency and error rate through
-// the UtilsCommands* metrics with cmd label "udevadm-trigger".
-//
-// The timeout is bounded by a child context derived from the caller's context,
-// so a SIGTERM from kubelet (or any cancellation of the reconcile loop) is
-// honoured immediately instead of being absorbed by a detached background ctx.
+// The first attempt is synchronous. A failure must not hold the LVG finalizer.
 func (r *Reconciler) triggerUdevForPaths(parent context.Context, paths []string) {
 	if len(paths) == 0 {
 		return
 	}
+	err := r.runUdevTrigger(parent, paths)
+	r.udevRetries.record(paths, err)
+	if err != nil {
+		r.log.Warn(fmt.Sprintf("udevadm trigger failed for %v (non-fatal): %v", paths, err))
+	}
+}
 
+func (r *Reconciler) runUdevTrigger(parent context.Context, paths []string) error {
 	ctx, cancel := context.WithTimeout(parent, udevadmTriggerTimeout)
 	defer cancel()
 
@@ -2734,8 +2737,8 @@ func (r *Reconciler) triggerUdevForPaths(parent context.Context, paths []string)
 	r.log.Debug(cmd)
 	if err != nil {
 		r.metrics.UtilsCommandsErrorsCount(ReconcilerName, udevadmTriggerCmdLabel).Inc()
-		r.log.Warn(fmt.Sprintf("udevadm trigger failed for %v (non-fatal): %v, cmd: %s", paths, err, cmd))
 	}
+	return err
 }
 
 func (r *Reconciler) createVGComplex(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, blockDevices map[string]v1alpha1.BlockDevice) (retErr error) {
