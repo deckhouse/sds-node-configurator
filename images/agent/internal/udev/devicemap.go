@@ -247,6 +247,7 @@ func (dm *DeviceMap) snapshot(mounts map[string]string, ownedLoops []string) ([]
 			Type:       dm.resolver.DeviceType(props, props.DevName),
 			Wwn:        props.WWN,
 			KName:      dm.resolver.KernelName(sysName),
+			DMUUID:     props.DMUUID,
 			PkName:     dm.resolver.ParentDeviceAvoiding(sysName, isForeignLoop),
 			FSType:     props.FSType,
 			Rota:       rota,

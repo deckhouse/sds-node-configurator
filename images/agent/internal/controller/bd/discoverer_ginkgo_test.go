@@ -107,12 +107,22 @@ var _ = Describe("Discoverer", func() {
 							var devices internal.Devices
 							err := json.Unmarshal(testLsblkMpathOutput, &devices)
 							Expect(err).ShouldNot(HaveOccurred())
+							for i := range devices.BlockDevices {
+								if devices.BlockDevices[i].Type == internal.MultiPathType {
+									devices.BlockDevices[i].DMUUID = "mpath-360002ac0000000000000017d000209eb"
+								}
+							}
 							return devices.BlockDevices
 						}(), []string{"/dev/sdii", "/dev/sdik", "/dev/sdij", "/dev/sdio"}),
 						Entry("mpath partitioned devices", func() []internal.Device {
 							var devices internal.Devices
 							err := json.Unmarshal(testLsblkMpathPartitionedOutput, &devices)
 							Expect(err).ShouldNot(HaveOccurred())
+							for i := range devices.BlockDevices {
+								if devices.BlockDevices[i].Type == internal.MultiPathType {
+									devices.BlockDevices[i].DMUUID = "mpath-360002ac000000000000002ec000209eb"
+								}
+							}
 							return devices.BlockDevices
 						}(), []string{
 							// mpath parts

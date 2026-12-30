@@ -980,6 +980,22 @@ After that, a [BlockDevice](./cr.html#blockdevice) resource appears for the `/de
 - **The serial number must be unique within a node.** The name of a [BlockDevice](./cr.html#blockdevice) resource is built from the node name, WWN, model, serial number, and PartUUID. Two disks on the same node that share a serial number and a model and have no WWN produce the same name, so a single resource appears instead of two. The usual cause is cloning virtual machines from a template that sets disk serial numbers explicitly.
 - **The label value is transformed.** The value of the `status.blockdevice.storage.deckhouse.io/serial` label is converted into a label-safe form: letters are lowercased and the remaining characters are replaced with a hyphen. Use the already converted value in `blockDeviceSelector` — you can see it with `d8 k get blockdevices --show-labels`.
 
+## What happens to multipath BlockDevice names during an upgrade?
+
+Different LUNs can report the same SCSI serial number. For a new multipath map the agent hashes the node name and the WWID from `DM_UUID=mpath-<WWID>`. For a partition it also includes the PartUUID. If the WWID is unavailable, the agent logs the reason and retries discovery.
+
+When upgrading from v0.12.1 or v0.13.0:
+
+- If the full WWN, PV UUID or recorded WWID uniquely identifies a disk or partition, the existing BlockDevice keeps its name, user labels, annotations and owner references, whether free or in use. The agent records the WWID in `storage.deckhouse.io/multipath-wwid`. Keep clones offline until then: if the original LUN is absent, the agent can bind its name to the only visible LUN with the same full WWN or PV UUID.
+- For an unidentified **free** device the agent deletes the old object before publishing the new `dev-mpath-…` names. A shared serial or a path alone cannot establish ownership. The agent logs the old name and metadata keys and copies nothing. If a previously identified free disk disappears and its object is deleted, it also gets a new WWID-based name on return.
+- If an **in-use** device cannot be identified, or the WWID conflicts with the recorded value, the agent leaves the object unchanged. Check `d8 k describe blockdevice <name>` for `MultipathIdentityConflict`. While even one map on a node remains unidentified, the agent defers deletion of BlockDevices for all missing device-mapper (`dm`) devices on that node, logs their names and retries.
+
+Save custom metadata before upgrading. Before changing selectors or restoring labels, verify the WWID with `multipath -ll`, partitions with `lsblk -o NAME,PARTUUID` and physical volumes with `pvs -o pv_name,pv_uuid,vg_uuid`. A VG cannot be created or extended using an unverified map.
+
+For an intentional LUN replacement, compare the recorded WWID with the array inventory and the commands above. Confirm the old LUN is unmapped, no VG uses it, and no LVMVolumeGroup or other owner references the old object. Only then remove the stale record with `d8 k delete blockdevice <old-name>`. Wait for discovery, verify the new WWID and update selectors. **Do not remove the WWID annotation to resolve a conflict.** It protects the name against a different WWID. Removing it restores the first-scan risk.
+
+Rolling back restores the old naming rules. Free devices can change names again; the old agent may reuse in-use objects, but LUNs with a shared serial can collide again. Do not roll back while such LUNs are visible on the same node. Verify selectors before resuming provisioning.
+
 ## How do file-backed devices (fileDevices) work?
 
 File-backed devices allow you to allocate part of an existing filesystem for LVM without dedicated block devices. The agent creates a preallocated file in the specified directory, attaches it as a loop device via `losetup`, and uses it as an LVM Physical Volume.

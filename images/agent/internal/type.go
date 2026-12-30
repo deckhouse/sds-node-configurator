@@ -241,6 +241,7 @@ type Device struct {
 	// MajMin is the device number, "major:minor", the key the host's mountinfo
 	// names the device by. Only lsblk discovery fills it.
 	MajMin string `json:"maj:min"`
+	DMUUID string `json:"-"`
 
 	SerialInherited string
 	WWNInherited    string

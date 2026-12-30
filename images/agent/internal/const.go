@@ -27,6 +27,8 @@ const (
 
 	PartType                     = "part"
 	MultiPathType                = "mpath"
+	MultipathNamePrefix          = "dev-mpath-"
+	MultipathWWIDAnnotation      = "storage.deckhouse.io/multipath-wwid"
 	CDROMDeviceType              = "rom"
 	DRBDName                     = "/dev/drbd"
 	RBDName                      = "/dev/rbd"

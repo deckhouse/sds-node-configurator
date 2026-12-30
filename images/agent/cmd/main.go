@@ -219,6 +219,8 @@ func run() int {
 			metrics,
 			sdsCache,
 			bd.DiscovererConfig{
+				Recorder:                    internal.NewEventRecorder(mgr, bd.DiscovererName),
+				APIReader:                   mgr.GetAPIReader(),
 				NodeName:                    cfgParams.NodeName,
 				MachineID:                   cfgParams.MachineID,
 				BlockDeviceScanInterval:     cfgParams.BlockDeviceScanInterval,

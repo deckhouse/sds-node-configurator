@@ -110,6 +110,9 @@ type Discoverer struct {
 }
 
 type DiscovererConfig struct {
+	Recorder                conditions.EventRecorder
+	APIReader               client.Reader
+	SysBlockPath            string
 	BlockDeviceScanInterval time.Duration
 	MachineID               string
 	NodeName                string
@@ -126,6 +129,9 @@ func NewDiscoverer(
 	sdsCache *cache.Cache,
 	cfg DiscovererConfig,
 ) *Discoverer {
+	if cfg.APIReader == nil {
+		cfg.APIReader = cl
+	}
 	return &Discoverer{
 		cl:                      cl,
 		log:                     log.Named(DiscovererName),
@@ -171,7 +177,7 @@ func (d *Discoverer) blockDeviceReconcile(ctx context.Context) (bool, error) {
 
 	log.Info("START reconcile of block devices")
 
-	candidates, err := d.getBlockDeviceCandidates()
+	candidates, unresolved, err := d.getBlockDeviceCandidates()
 	if err != nil {
 		d.log.Error("unable to get block device candidates", logger.Err(err))
 		return true, fmt.Errorf("getting block device candidates: %w", err)
@@ -187,7 +193,13 @@ func (d *Discoverer) blockDeviceReconcile(ctx context.Context) (bool, error) {
 		return selector.Matches(labels.Set(blockDevice.Labels))
 	}
 
-	apiBlockDevices, err := d.bdCl.GetAPIBlockDevices(ctx, DiscovererName, nil)
+	reader := d.bdCl
+	if slices.ContainsFunc(candidates, func(c internal.BlockDeviceCandidate) bool { return c.MultipathWWID != "" }) {
+		// The informer can still lack the old object, or show it as free after
+		// another pass found a PV on it.
+		reader = repository.NewBDClient(d.cfg.APIReader, d.metrics)
+	}
+	apiBlockDevices, err := reader.GetAPIBlockDevices(ctx, DiscovererName, nil)
 	if err != nil {
 		d.log.Error("unable to GetAPIBlockDevices", logger.Err(err))
 		return true, fmt.Errorf("getting BlockDevices from API: %w", err)
@@ -198,13 +210,16 @@ func (d *Discoverer) blockDeviceReconcile(ctx context.Context) (bool, error) {
 	}
 
 	blockDevicesToDelete := make([]*v1alpha1.BlockDevice, 0, len(candidates))
-	withheld := false
+	withheld := d.resolveMultipathNames(ctx, candidates, apiBlockDevices, unresolved) || unresolved
 
 	// create new API devices
 	runBlockDeviceControllerLog := d.log
 	for i, candidate := range candidates {
+		if candidate.Name == "" {
+			continue
+		}
 		blockDevice, exist := apiBlockDevices[candidate.Name]
-		if !exist {
+		if !exist && candidate.MultipathWWID == "" {
 			legacyBlockDevice, found := findLegacyNonConsumableBlockDevice(candidate, apiBlockDevices)
 			if found {
 				log.Info(fmt.Sprintf(
@@ -238,6 +253,7 @@ func (d *Discoverer) blockDeviceReconcile(ctx context.Context) (bool, error) {
 			// waits for a udev event.
 			if err = d.updateAPIBlockDevice(ctx, &blockDevice, candidate); err != nil {
 				d.log.Error("unable to update the BlockDevice", logger.Err(err), slog.String("blockDevice", blockDevice.Name))
+				withheld = withheld || candidate.MultipathWWID != ""
 				continue
 			}
 
@@ -265,6 +281,7 @@ func (d *Discoverer) blockDeviceReconcile(ctx context.Context) (bool, error) {
 		err := d.createAPIBlockDevice(ctx, &device)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to create block device blockDevice, name: %s", candidate.Name), logger.Err(err))
+			withheld = withheld || candidate.MultipathWWID != ""
 			continue
 		}
 		log.Info(fmt.Sprintf("created new APIBlockDevice: %s", candidate.Name))
@@ -403,25 +420,20 @@ func (d *Discoverer) markBlockDeviceMissing(ctx context.Context, device v1alpha1
 	return nil
 }
 
-func (d *Discoverer) getBlockDeviceCandidates() ([]internal.BlockDeviceCandidate, error) {
+func (d *Discoverer) getBlockDeviceCandidates() ([]internal.BlockDeviceCandidate, bool, error) {
 	log := d.log
 
 	var candidates []internal.BlockDeviceCandidate
 	devices, _ := d.sdsCache.GetDevices()
 	if len(devices) == 0 {
 		log.Debug("no devices found, returns empty candidates")
-		return candidates, nil
+		return candidates, false, nil
 	}
 
 	filteredDevices, err := d.filterDevices(devices)
 	if err != nil {
 		d.log.Error("unable to filter devices", logger.Err(err))
-		return nil, fmt.Errorf("filtering devices: %w", err)
-	}
-
-	if len(filteredDevices) == 0 {
-		log.Debug("no filtered devices left, returns empty candidates")
-		return candidates, nil
+		return nil, false, fmt.Errorf("filtering devices: %w", err)
 	}
 
 	pvs, _ := d.sdsCache.GetPVs()
@@ -429,12 +441,30 @@ func (d *Discoverer) getBlockDeviceCandidates() ([]internal.BlockDeviceCandidate
 		log.Debug("no PVs found")
 	}
 
-	var delFlag bool
+	var delFlag, unresolved bool
+	checked := make(map[string]bool)
 	candidates = make([]internal.BlockDeviceCandidate, 0, len(filteredDevices))
 
 	for _, device := range filteredDevices {
 		log.Trace(fmt.Sprintf("process device: %+v", device))
 		candidate := internal.NewBlockDeviceCandidateByDevice(&device, d.cfg.NodeName, d.cfg.MachineID)
+		checked[device.KName] = true
+		wwid, err := internal.MultipathWWID(device, devices, d.cfg.SysBlockPath)
+		if err != nil {
+			log.Warn(fmt.Sprintf("unresolved identity for %s: %v", device.Name, err))
+			unresolved = true
+			if device.Type != "dm" {
+				continue
+			}
+			candidate.DMIdentityUnresolved = true
+		}
+		candidate.MultipathWWID = wwid
+		if wwid != "" {
+			candidate.Type = internal.MultiPathType
+			if candidate.PartUUID != "" {
+				candidate.Type = internal.PartType
+			}
+		}
 		scsiTarget, err := d.scsiTargetOf(device.KName)
 		if err != nil {
 			log.Warn(fmt.Sprintf("unable to read the SCSI target of device %s (kname %s)", device.Name, device.KName), logger.Err(err))
@@ -443,7 +473,7 @@ func (d *Discoverer) getBlockDeviceCandidates() ([]internal.BlockDeviceCandidate
 		candidate.SCSITarget = scsiTarget
 
 		log.Trace(fmt.Sprintf("get following candidate: %+v", candidate))
-		candidateName := d.createCandidateName(candidate, devices)
+		candidateName := d.createCandidateName(candidate)
 
 		if candidateName == "" {
 			log.Trace("candidateName is empty. Skipping device")
@@ -485,7 +515,17 @@ func (d *Discoverer) getBlockDeviceCandidates() ([]internal.BlockDeviceCandidate
 		candidates = append(candidates, candidate)
 	}
 
-	return candidates, nil
+	// A map filtered out for lack of active paths can also have lost its
+	// UUID. Its former alias is just as unsafe to clean up in that case.
+	for _, dev := range devices {
+		if !checked[dev.KName] && (dev.Type == internal.MultiPathType || dev.Type == "dm") {
+			if _, err := internal.MultipathWWID(dev, devices, d.cfg.SysBlockPath); err != nil {
+				log.Warn(fmt.Sprintf("unresolved identity for %s: %v", dev.Name, err))
+				return candidates, true, nil
+			}
+		}
+	}
+	return candidates, unresolved, nil
 }
 
 // Calls visitor function for each parent of the device
@@ -814,7 +854,7 @@ func (d *Discoverer) filterDevices(devices []internal.Device) ([]internal.Device
 				return true
 			}
 
-			if device.FSType == "mpath_member" {
+			if device.FSType == internal.MultiPathMemberFSType {
 				log.Trace("filtered out", "name", device.Name, "kname", device.KName, "reason", "mpath_member")
 				return true
 			}
@@ -889,7 +929,13 @@ func (d *Discoverer) filterDevices(devices []internal.Device) ([]internal.Device
 	return filteredDevices, nil
 }
 
-func (d *Discoverer) createCandidateName(candidate internal.BlockDeviceCandidate, devices []internal.Device) string {
+func (d *Discoverer) createCandidateName(candidate internal.BlockDeviceCandidate) string {
+	if candidate.MultipathWWID != "" {
+		return internal.MultipathName(candidate.NodeName, candidate.MultipathWWID, candidate.PartUUID)
+	}
+	if candidate.Type == internal.MultiPathType {
+		return ""
+	}
 	log := d.log
 
 	if len(candidate.Serial) == 0 {
@@ -903,51 +949,29 @@ func (d *Discoverer) createCandidateName(candidate internal.BlockDeviceCandidate
 		} else {
 			log.Debug(fmt.Sprintf("serial number is empty and device type is not part; trying to obtain serial number or its equivalent for device: %s, with type: %s", candidate.Path, candidate.Type))
 
-			switch candidate.Type {
-			case internal.MultiPathType:
-				log.Debug(fmt.Sprintf("device %s type = %s; get serial number from parent device.", candidate.Path, candidate.Type))
-				log.Trace(fmt.Sprintf("device: %+v. Device list: %+v", candidate, devices))
-				serial, err := getSerialForMultipathDevice(candidate, devices)
-				if err != nil {
-					// Fall back to SerialInherited (filled by filterDevices from parents)
-					// before giving up — same value getSerialForMultipathDevice would
-					// return when the parent is an mpath_member.
-					if candidate.SerialInherited != "" {
-						log.Info(fmt.Sprintf("using inherited serial %s for mpath device %s after parent lookup failed: %s", candidate.SerialInherited, candidate.Path, err))
-						candidate.Serial = candidate.SerialInherited
-					} else {
-						log.Warn(fmt.Sprintf("unable to obtain serial number or its equivalent; skipping device: %s. Error: %s", candidate.Path, err))
-						return ""
-					}
+			isMdRaid := false
+			matched, err := regexp.MatchString(`raid.*`, candidate.Type)
+			if err != nil {
+				d.log.Error("failed to match regex - unable to determine if the device is an mdraid. Attempting to retrieve serial number directly from the device", logger.Err(err))
+			} else if matched {
+				log.Trace("device is mdraid")
+				isMdRaid = true
+			}
+			serial, err := readSerialBlockDevice(candidate.Path, isMdRaid)
+			if err != nil {
+				// crypt/dm devices rarely expose /sys/block/<name>/serial; use
+				// the parent serial discovered by filterDevices instead of
+				// skipping the device entirely.
+				if candidate.SerialInherited != "" {
+					log.Info(fmt.Sprintf("using inherited serial %s for device %s after direct read failed: %s", candidate.SerialInherited, candidate.Path, err))
+					candidate.Serial = candidate.SerialInherited
 				} else {
-					candidate.Serial = serial
-					log.Info(fmt.Sprintf("successfully obtained serial number or its equivalent: %s for device: %s", candidate.Serial, candidate.Path))
+					log.Warn(fmt.Sprintf("unable to obtain serial number or its equivalent; skipping device: %s. Error: %s", candidate.Path, err))
+					return ""
 				}
-			default:
-				isMdRaid := false
-				matched, err := regexp.MatchString(`raid.*`, candidate.Type)
-				if err != nil {
-					d.log.Error("failed to match regex - unable to determine if the device is an mdraid. Attempting to retrieve serial number directly from the device", logger.Err(err))
-				} else if matched {
-					log.Trace("device is mdraid")
-					isMdRaid = true
-				}
-				serial, err := readSerialBlockDevice(candidate.Path, isMdRaid)
-				if err != nil {
-					// crypt/dm devices rarely expose /sys/block/<name>/serial; use
-					// the parent serial discovered by filterDevices instead of
-					// skipping the device entirely.
-					if candidate.SerialInherited != "" {
-						log.Info(fmt.Sprintf("using inherited serial %s for device %s after direct read failed: %s", candidate.SerialInherited, candidate.Path, err))
-						candidate.Serial = candidate.SerialInherited
-					} else {
-						log.Warn(fmt.Sprintf("unable to obtain serial number or its equivalent; skipping device: %s. Error: %s", candidate.Path, err))
-						return ""
-					}
-				} else {
-					log.Info(fmt.Sprintf("successfully obtained serial number or its equivalent: %s for device: %s", serial, candidate.Path))
-					candidate.Serial = serial
-				}
+			} else {
+				log.Info(fmt.Sprintf("successfully obtained serial number or its equivalent: %s for device: %s", serial, candidate.Path))
+				candidate.Serial = serial
 			}
 		}
 	}
@@ -990,7 +1014,7 @@ func (d *Discoverer) createAPIBlockDevice(ctx context.Context, blockDevice *v1al
 
 func (d *Discoverer) deleteAPIBlockDevice(ctx context.Context, device *v1alpha1.BlockDevice) error {
 	start := time.Now()
-	err := d.cl.Delete(ctx, device)
+	err := d.cl.Delete(ctx, device, client.Preconditions{UID: &device.UID, ResourceVersion: &device.ResourceVersion})
 	d.metrics.APIMethodsDuration(DiscovererName, "delete").Observe(d.metrics.GetEstimatedTimeInSeconds(start))
 	d.metrics.APIMethodsExecutionCount(DiscovererName, "delete").Inc()
 	if err != nil {
@@ -1000,33 +1024,11 @@ func (d *Discoverer) deleteAPIBlockDevice(ctx context.Context, device *v1alpha1.
 	return nil
 }
 
-func getSerialForMultipathDevice(candidate internal.BlockDeviceCandidate, devices []internal.Device) (string, error) {
-	parentDevice := getParentDevice(candidate.PkName, devices)
-	if parentDevice.Name == "" {
-		err := fmt.Errorf("parent device %s not found for multipath device: %s in device list", candidate.PkName, candidate.Path)
-		return "", err
+func legacyMultipathName(c internal.BlockDeviceCandidate) string {
+	if c.Type != internal.PartType {
+		c.Serial = c.GetSerial()
 	}
-
-	if parentDevice.FSType != internal.MultiPathMemberFSType {
-		err := fmt.Errorf("parent device %s for multipath device %s is not a multipath member (fstype != %s)", parentDevice.Name, candidate.Path, internal.MultiPathMemberFSType)
-		return "", err
-	}
-
-	if parentDevice.Serial == "" {
-		err := fmt.Errorf("serial number is empty for parent device %s", parentDevice.Name)
-		return "", err
-	}
-
-	return parentDevice.Serial, nil
-}
-
-func getParentDevice(pkName string, devices []internal.Device) internal.Device {
-	for _, device := range devices {
-		if device.Name == pkName {
-			return device
-		}
-	}
-	return internal.Device{}
+	return createUniqDeviceName(c)
 }
 
 func shouldDeleteBlockDevice(bd v1alpha1.BlockDevice, actualCandidates map[string]struct{}, nodeName string) bool {
@@ -1073,6 +1075,13 @@ func legacyNonConsumableBlockDeviceMatches(
 	blockDevice v1alpha1.BlockDevice,
 ) bool {
 	if blockDevice.Status.NodeName != candidate.NodeName || blockDevice.Status.Consumable {
+		return false
+	}
+	if strings.HasPrefix(blockDevice.Name, internal.MultipathNamePrefix) ||
+		blockDevice.Annotations[internal.MultipathWWIDAnnotation] != "" ||
+		blockDevice.Status.Type == internal.MultiPathType ||
+		(candidate.PartUUID != "" && blockDevice.Status.PartUUID != "" && candidate.PartUUID != blockDevice.Status.PartUUID) ||
+		(candidate.PVUuid != "" && blockDevice.Status.PVUuid != "" && candidate.PVUuid != blockDevice.Status.PVUuid) {
 		return false
 	}
 

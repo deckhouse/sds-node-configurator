@@ -667,7 +667,7 @@ func TestBlockDeviceCtrl(t *testing.T) {
 
 		d.sdsCache.StoreDevices(devices, bytes.Buffer{})
 
-		candidates, err := d.getBlockDeviceCandidates()
+		candidates, _, err := d.getBlockDeviceCandidates()
 		assert.Equal(t, nil, err)
 		assert.Equal(t, 3, len(candidates))
 		for i := range candidates {
@@ -691,7 +691,7 @@ func TestBlockDeviceCtrl(t *testing.T) {
 		d.sdsCache.StoreDevices(devices, bytes.Buffer{})
 		d.sdsCache.StorePVs(pvs, bytes.Buffer{})
 
-		candidates, err := d.getBlockDeviceCandidates()
+		candidates, _, err := d.getBlockDeviceCandidates()
 		assert.NoError(t, err)
 		byPath := make(map[string]internal.BlockDeviceCandidate, len(candidates))
 		for _, c := range candidates {
@@ -1068,27 +1068,27 @@ func TestBlockDeviceCtrl(t *testing.T) {
 			case 2:
 				assert.Equal(t, "/dev/nvme4n1", device.Name)
 				assert.True(t, candidate.Consumable)
-				candidateName := d.createCandidateName(candidate, devices)
+				candidateName := d.createCandidateName(candidate)
 				assert.Equal(t, "dev-794d93d177d16bc9a85e2dd2ccbdc7325c287374", candidateName, "generated device name unstable with previous release. Don't fix the test. Fix the code.")
 			case 3:
 				assert.Equal(t, "/dev/nvme5n1", device.Name)
 				assert.True(t, candidate.Consumable)
-				candidateName := d.createCandidateName(candidate, devices)
+				candidateName := d.createCandidateName(candidate)
 				assert.Equal(t, "dev-3306e773ab3cde6d519ce8d7c3686bf17a124dcb", candidateName, "generated device name unstable with previous release. Don't fix the test. Fix the code.")
 			case 4:
 				assert.Equal(t, "/dev/sdb4", device.Name)
 				assert.False(t, candidate.Consumable)
-				candidateName := d.createCandidateName(candidate, devices)
+				candidateName := d.createCandidateName(candidate)
 				assert.Equal(t, "dev-377bc6adf33d84eb5932f5c89798bb6c5949ae2d", candidateName, "generated device name unstable with previous release. Don't fix the test. Fix the code.")
 			case 5:
 				assert.Equal(t, "/dev/vdc1", device.Name)
 				assert.True(t, candidate.Consumable)
-				candidateName := d.createCandidateName(candidate, devices)
+				candidateName := d.createCandidateName(candidate)
 				assert.Equal(t, "dev-a9d768213aaead8b42465ec859189de8779f96b7", candidateName, "generated device name unstable with previous release. Don't fix the test. Fix the code.")
 			case 6:
 				assert.Equal(t, "/dev/mapper/mpatha", device.Name)
 				assert.True(t, candidate.Consumable)
-				candidateName := d.createCandidateName(candidate, devices)
+				candidateName := legacyMultipathName(candidate)
 				assert.Equal(t, "dev-98ca88ddaaddec43b1c4894756f4856244985511", candidateName, "generated device name unstable with previous release. Don't fix the test. Fix the code.")
 			}
 		}
@@ -1161,7 +1161,8 @@ func TestBlockDeviceCtrl(t *testing.T) {
 			WWNInherited:    "0xdeadbeef",
 			Model:           "TestModel",
 		}
-		name := d.createCandidateName(candidate, nil)
+		name := d.createCandidateName(candidate)
+		assert.Equal(t, "dev-e53f91bb54ed880f2b056344b67ed11b2c86ec43", name)
 		assert.NotEmpty(t, name, "crypt with SerialInherited must get a BD name")
 		// WWNInherited must not enter the name hash (stability with prior releases).
 		assert.Equal(t, createUniqDeviceName(internal.BlockDeviceCandidate{

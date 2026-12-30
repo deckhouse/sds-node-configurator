@@ -114,6 +114,10 @@ The controller automatically discovers the Volume Group with this tag and create
 
 The examples below show various configuration options using different selectors and with or without thin pool.
 
+After an upgrade, a free multipath disk or partition may have a new BlockDevice name. Before selecting it by `kubernetes.io/metadata.name`, verify its WWID with `multipath -ll` and look up its current name with `d8 k get blockdevices -o wide`. Check existing selectors for groups that have not been created yet.
+
+An unambiguous full WWN, PV UUID or recorded WWID match preserves the existing BlockDevice and its labels. Otherwise a free device can lose its old name and labels. Save custom metadata before upgrading and check the agent log for keys to restore.
+
 Examples without thin pool:
 
 Creating an LVM Volume Group with selection of specific devices by [BlockDevice](./cr.html#blockdevice) resource names (using `matchExpressions`):

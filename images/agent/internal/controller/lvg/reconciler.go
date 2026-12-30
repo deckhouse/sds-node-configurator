@@ -170,6 +170,7 @@ type Reconciler struct {
 }
 
 type ReconcilerConfig struct {
+	SysBlockPath            string
 	NodeName                string
 	BlockDeviceScanInterval time.Duration
 	VolumeGroupScanInterval time.Duration
@@ -1658,6 +1659,8 @@ func (r *Reconciler) validateLVGForCreateFunc(
 			// A change to consumable alone does not wake the agent.
 			log.Trace(fmt.Sprintf("BlockDevice name: %s, status: %+v", bd.Name, bd.Status))
 			reason.add("", "BlockDevice %s is not consumable. ", bd.Name)
+		} else if problem := r.multipathIdentityReason(bd); problem != "" {
+			reason.add("", "%s", problem)
 		}
 	}
 
@@ -1751,6 +1754,12 @@ func (r *Reconciler) validateLVGForUpdateFunc(
 	var additionBlockDeviceSpace int64
 	for _, name := range slices.Sorted(maps.Keys(blockDevices)) {
 		bd := blockDevices[name]
+		if bd.Status.Consumable {
+			if problem := r.multipathIdentityReason(bd); problem != "" {
+				reason.add("", "%s", problem)
+				continue
+			}
+		}
 		if _, found := actualPVPaths[bd.Status.Path]; !found {
 			log.Debug(fmt.Sprintf("unable to find the PV %s for BlockDevice %s. Check if the BlockDevice is already used", bd.Status.Path, bd.Name))
 			for _, n := range lvg.Status.Nodes {
@@ -3071,8 +3080,50 @@ func checkIfVGExist(vgName string, vgs []internal.VGData) bool {
 	return false
 }
 
+// A pending group can reconcile before the first discovery after an
+// upgrade, or while the informer still returns the deleted object.
+func (r *Reconciler) multipathIdentityReason(bd v1alpha1.BlockDevice) string {
+	pinned := bd.Annotations[internal.MultipathWWIDAnnotation]
+	if !internal.MayBeMultipath(bd) {
+		return ""
+	}
+	devices, _ := r.sdsCache.GetDevices()
+	for _, dev := range devices {
+		if dev.Name != bd.Status.Path {
+			continue
+		}
+		wwid, err := internal.MultipathWWID(dev, devices, r.cfg.SysBlockPath)
+		if err != nil {
+			return fmt.Sprintf("BlockDevice %s: %v; retrying discovery. ", bd.Name, err)
+		}
+		if wwid == "" && pinned == "" && bd.Status.Type != internal.MultiPathType && !strings.HasPrefix(bd.Name, internal.MultipathNamePrefix) {
+			return ""
+		}
+		if wwid != "" && dev.PartUUID == bd.Status.PartUUID &&
+			(pinned == wwid || (pinned == "" && bd.Name == internal.MultipathName(bd.Status.NodeName, wwid, dev.PartUUID))) {
+			return ""
+		}
+		return fmt.Sprintf("BlockDevice %s has an unverified legacy multipath name or changed identity. Verify the WWID and partition before selecting the device. ", bd.Name)
+	}
+	return fmt.Sprintf("BlockDevice %s: cannot verify DM_UUID for %s; retrying discovery. ", bd.Name, bd.Status.Path)
+}
+
 func validateSpecBlockDevices(lvg *v1alpha1.LVMVolumeGroup, blockDevices map[string]v1alpha1.BlockDevice) (bool, string) {
 	if len(blockDevices) == 0 {
+		if selector := lvg.Spec.BlockDeviceSelector; selector != nil {
+			names := []string{}
+			if name := selector.MatchLabels[internal.MetadataNameLabelKey]; name != "" {
+				names = append(names, name)
+			}
+			for _, me := range selector.MatchExpressions {
+				if me.Key == internal.MetadataNameLabelKey && me.Operator == v1.LabelSelectorOpIn {
+					names = append(names, me.Values...)
+				}
+			}
+			if len(names) != 0 {
+				return false, fmt.Sprintf("no matching BlockDevices found for %s; for multipath, verify the WWID and check the current BlockDevice name after upgrade", strings.Join(names, ", "))
+			}
+		}
 		return false, "none of specified BlockDevices were found"
 	}
 

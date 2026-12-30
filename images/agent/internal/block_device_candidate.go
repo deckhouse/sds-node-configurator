@@ -21,6 +21,7 @@ import (
 	"maps"
 	"reflect"
 	"strconv"
+	"strings"
 
 	"github.com/gosimple/slug"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -58,8 +59,10 @@ type BlockDeviceCandidate struct {
 	PartUUID              string
 	PartLabel             string
 
-	SerialInherited string
-	WWNInherited    string
+	SerialInherited      string
+	WWNInherited         string
+	MultipathWWID        string
+	DMIdentityUnresolved bool
 
 	// SCSITarget is the identity of the iSCSI or Fibre Channel target the
 	// device is a LUN of (utils.SCSITargetOf), empty for any other device.
@@ -193,6 +196,12 @@ func (candidate BlockDeviceCandidate) AsAPIBlockDevice() v1alpha1.BlockDevice {
 }
 
 func (candidate *BlockDeviceCandidate) UpdateAPIBlockDevice(blockDevice *v1alpha1.BlockDevice) {
+	if candidate.needsWWIDBinding(blockDevice) {
+		if blockDevice.Annotations == nil {
+			blockDevice.Annotations = make(map[string]string)
+		}
+		blockDevice.Annotations[MultipathWWIDAnnotation] = candidate.MultipathWWID
+	}
 	// The whole status is replaced, so the conditions have to be carried across
 	// deliberately. Dropping them and setting the condition afresh would reset
 	// lastTransitionTime on every unrelated change the discoverer picks up — a
@@ -247,8 +256,13 @@ func (candidate *BlockDeviceCandidate) setConsumableCondition(blockDevice *v1alp
 	})
 }
 
+func (candidate *BlockDeviceCandidate) needsWWIDBinding(bd *v1alpha1.BlockDevice) bool {
+	return candidate.MultipathWWID != "" && !strings.HasPrefix(bd.Name, MultipathNamePrefix) && bd.Annotations[MultipathWWIDAnnotation] == ""
+}
+
 func (candidate *BlockDeviceCandidate) HasBlockDeviceDiff(blockDevice v1alpha1.BlockDevice) bool {
-	return candidate.NodeName != blockDevice.Status.NodeName ||
+	return candidate.needsWWIDBinding(&blockDevice) ||
+		candidate.NodeName != blockDevice.Status.NodeName ||
 		candidate.Consumable != blockDevice.Status.Consumable ||
 		candidate.PVUuid != blockDevice.Status.PVUuid ||
 		candidate.VGUuid != blockDevice.Status.VGUuid ||

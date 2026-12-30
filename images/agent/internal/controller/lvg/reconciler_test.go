@@ -948,7 +948,7 @@ func TestLVMVolumeGroupWatcherCtrl(t *testing.T) {
 
 			valid, reason := validateSpecBlockDevices(lvg, nil)
 			assert.False(t, valid)
-			assert.Equal(t, "none of specified BlockDevices were found", reason)
+			assert.Contains(t, reason, "no matching BlockDevices found for first, second")
 		})
 
 		t.Run("validation_passes_with_exists_operator_on_metadata_name", func(t *testing.T) {
