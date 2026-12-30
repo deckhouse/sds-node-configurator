@@ -11,6 +11,8 @@ weight: 2
 
 ## Почему в кластере не создаются ресурсы BlockDevice и LVMVolumeGroup?
 
+- Проверьте, работает ли на узле агент: `d8 k -n d8-sds-node-configurator get pods -l app=sds-node-configurator -o wide`. Если пода нет, проверьте `disableDs` и `dataNodes.nodeSelector` в [настройках модуля](./configuration.html). Если селектор пуст или не задан, агент запускается только на узлах с метками `sds-local-volume`, `sds-replicated-volume` или `sds-elastic`.
+
 - Ресурсы [BlockDevice](./cr.html#blockdevice) могут не создаваться, если устройства не проходят фильтрацию контроллера. Убедитесь, что устройства соответствуют [требованиям](./resources.html#требования-контроллера-к-устройству).
 
 - Частая причина для виртуальных машин — отсутствие серийного номера у виртуального диска. Как это проверить и как задать серийный номер, см. в разделе [«Как настроить серийные номера виртуальных дисков?»](#как-настроить-серийные-номера-виртуальных-дисков).
@@ -820,10 +822,10 @@ spec:
 
    Системные метки, например `kubernetes.io/hostname` или `node.deckhouse.io/group`, так поставить нельзя.
 
-2. Укажите ту же метку в `spec.settings.dataNodes.nodeSelector` модуля `sds-local-volume` или `sds-replicated-volume`, чтобы модуль, а вместе с ним и агент `sds-node-configurator`, работал на этом узле:
+2. Чтобы запустить на узле агента, укажите ту же метку в `spec.settings.dataNodes.nodeSelector` модуля `sds-node-configurator`. Если на узле нужен также `sds-local-volume` или `sds-replicated-volume`, достаточно задать селектор в этом модуле: агент запустится по его метке. Пример рассчитан на пустой селектор. Если в нём уже есть метки, узлы должны будут соответствовать и им, и новой метке.
 
    ```shell
-   d8 k patch mc sds-local-volume --type merge -p '{"spec":{"settings":{"dataNodes":{"nodeSelector":{"storage.example.com/local-nvme":"true"}}}}}'
+   d8 k patch mc sds-node-configurator --type merge -p '{"spec":{"settings":{"dataNodes":{"nodeSelector":{"storage.example.com/local-nvme":"true"}}}}}'
    ```
 
 3. Создайте LVMVolumeGroupSet, который выбирает ту же метку, как в разделе [Как создать LVMVolumeGroup с помощью ресурса LVMVolumeGroupSet?](#как-создать-lvmvolumegroup-с-помощью-ресурса-lvmvolumegroupset):

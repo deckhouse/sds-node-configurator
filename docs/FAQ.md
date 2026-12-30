@@ -11,6 +11,8 @@ Module functionality when using other kernels or distributions is possible but n
 
 ## Why are BlockDevice and LVMVolumeGroup resources not created in the cluster?
 
+- Check that the agent runs on the node: `d8 k -n d8-sds-node-configurator get pods -l app=sds-node-configurator -o wide`. If it is missing, check `disableDs` and `dataNodes.nodeSelector` in the [module settings](./configuration.html). With an empty or omitted selector, only nodes labelled for `sds-local-volume`, `sds-replicated-volume` or `sds-elastic` run the agent.
+
 - [BlockDevice](./cr.html#blockdevice) resources may not be created if devices do not pass controller filtering. Ensure that devices meet the [requirements](./resources.html#controller-requirements-for-devices).
 
 - For virtual machines, a common cause is a virtual disk without a serial number. See ["How to configure serial numbers for virtual disks?"](#how-to-configure-serial-numbers-for-virtual-disks) for how to check and set it.
@@ -820,10 +822,10 @@ Mark the node with a label of your own before it joins the cluster, and select n
 
    System labels such as `kubernetes.io/hostname` or `node.deckhouse.io/group` cannot be set this way.
 
-2. Select the same label in `spec.settings.dataNodes.nodeSelector` of the `sds-local-volume` or `sds-replicated-volume` module, so that the module, and with it the `sds-node-configurator` agent, runs on the node:
+2. Select the same label in `spec.settings.dataNodes.nodeSelector` of `sds-node-configurator` to run the agent on the node. If the node also needs `sds-local-volume` or `sds-replicated-volume`, set the selector in that module instead: its label already places the agent on the node. The example assumes an empty selector. Adding a label to an existing selector requires nodes to match it as well.
 
    ```shell
-   d8 k patch mc sds-local-volume --type merge -p '{"spec":{"settings":{"dataNodes":{"nodeSelector":{"storage.example.com/local-nvme":"true"}}}}}'
+   d8 k patch mc sds-node-configurator --type merge -p '{"spec":{"settings":{"dataNodes":{"nodeSelector":{"storage.example.com/local-nvme":"true"}}}}}'
    ```
 
 3. Create an LVMVolumeGroupSet that selects the same label, as in [How do I create LVMVolumeGroup using LVMVolumeGroupSet?](#how-do-i-create-lvmvolumegroup-using-lvmvolumegroupset):

@@ -1,1 +1,24 @@
 ---
+positive:
+  configValues:
+    - {}
+    - dataNodes:
+        nodeSelector: {}
+    - dataNodes:
+        nodeSelector:
+          storage.example.com/nvme: ""
+          rack: "01"
+negative:
+  configValues:
+    - dataNodes:
+        nodeSelector:
+          rack: 1
+    - dataNodes:
+        nodeSelector:
+          storage: true
+    - dataNodes:
+        nodeSelector:
+          invalid/key/name: "true"
+    - dataNodes:
+        nodeSelector:
+          rack: "-invalid"

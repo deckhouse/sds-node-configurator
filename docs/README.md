@@ -11,7 +11,7 @@ Module functionality when using other kernels or distributions is possible but n
 {{< /alert >}}
 
 {{< alert level="info" >}}
-Please note that for full module functionality, you must enable at least one of (or both) the [sds-replicated-volume](/modules/sds-replicated-volume/) and [sds-local-volume](/modules/sds-local-volume/) modules.
+By default, the agent runs only on nodes labelled for [sds-replicated-volume](/modules/sds-replicated-volume/), [sds-local-volume](/modules/sds-local-volume/) or `sds-elastic`. To run it on additional nodes, set `dataNodes.nodeSelector` in the [module settings](./configuration.html).
 {{< /alert >}}
 
 The `sds-node-configurator` module manages block devices and LVM on Kubernetes cluster nodes through [Kubernetes custom resources](./cr.html). Main module capabilities:

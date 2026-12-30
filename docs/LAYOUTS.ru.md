@@ -64,7 +64,7 @@ weight: 6
 
 1. Добавьте подготовленный узел в кластер.
 
-   Если узел соответствует `nodeSelector`, указанному в `spec.nodeSelector` модулей `sds-replicated-volume` или `sds-local-volume`, на узле запустится агент модуля `sds-node-configurator`. Агент обнаружит группу томов `main` и создаст соответствующий ресурс [LVMVolumeGroup](./cr.html#lvmvolumegroup) в кластере. Ресурс можно использовать для создания томов в модулях `sds-replicated-volume` или `sds-local-volume`.
+   Агент `sds-node-configurator` запускается на узлах, которые соответствуют `spec.settings.dataNodes.nodeSelector` этого модуля или имеют метку `sds-replicated-volume`, `sds-local-volume` или `sds-elastic`. Агент обнаружит группу томов `main` и создаст соответствующий ресурс [LVMVolumeGroup](./cr.html#lvmvolumegroup) в кластере. Ресурс можно использовать для создания томов в модулях `sds-replicated-volume` или `sds-local-volume`.
 
 #### Пример настройки модулей SDS (одинаковые диски, «Полное зеркало»)
 
@@ -207,7 +207,7 @@ EOF
 
 1. Добавьте подготовленный узел в кластер.
 
-   Если узел соответствует `nodeSelector`, указанному в `spec.nodeSelector` модулей `sds-replicated-volume` или `sds-local-volume`, на узле запустится агент модуля `sds-node-configurator`. Агент обнаружит группы томов `main-safe` и `main-unsafe` и создаст соответствующие ресурсы [LVMVolumeGroup](./cr.html#lvmvolumegroup) в кластере. Ресурсы можно использовать для создания томов в модулях `sds-replicated-volume` или `sds-local-volume`.
+   Агент `sds-node-configurator` запускается на узлах, которые соответствуют `spec.settings.dataNodes.nodeSelector` этого модуля или имеют метку `sds-replicated-volume`, `sds-local-volume` или `sds-elastic`. Агент обнаружит группы томов `main-safe` и `main-unsafe` и создаст соответствующие ресурсы [LVMVolumeGroup](./cr.html#lvmvolumegroup) в кластере. Ресурсы можно использовать для создания томов в модулях `sds-replicated-volume` или `sds-local-volume`.
 
 #### Пример настройки модулей SDS (одинаковые диски, «Частичное зеркало»)
 

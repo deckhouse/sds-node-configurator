@@ -83,6 +83,15 @@ spec:
                     operator: In
                     values:
                       - ""
+              {{- with (.Values.sdsNodeConfigurator.dataNodes).nodeSelector }}
+              - matchExpressions:
+                  {{- range $key, $value := . }}
+                  - key: {{ $key | quote }}
+                    operator: In
+                    values:
+                      - {{ $value | quote }}
+                  {{- end }}
+              {{- end }}
       dnsPolicy: ClusterFirstWithHostNet
       imagePullSecrets:
         - name: {{ .Chart.Name }}-module-registry

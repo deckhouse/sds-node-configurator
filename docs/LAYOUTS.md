@@ -64,7 +64,7 @@ Configure the node according to this scenario:
 
 1. Add the prepared node to the cluster.
 
-   If the node matches the `nodeSelector` specified in `spec.nodeSelector` of `sds-replicated-volume` or `sds-local-volume` modules, the `sds-node-configurator` module agent will start on the node. The agent will discover the `main` Volume Group and create the corresponding [LVMVolumeGroup](./cr.html#lvmvolumegroup) resource in the cluster. The resource can be used to create volumes in `sds-replicated-volume` or `sds-local-volume` modules.
+   The `sds-node-configurator` agent starts on nodes matching its `spec.settings.dataNodes.nodeSelector` or labelled for `sds-replicated-volume`, `sds-local-volume` or `sds-elastic`. The agent will discover the `main` Volume Group and create the corresponding [LVMVolumeGroup](./cr.html#lvmvolumegroup) resource in the cluster. The resource can be used to create volumes in `sds-replicated-volume` or `sds-local-volume` modules.
 
 #### SDS modules configuration example (identical disks, "Full mirror")
 
@@ -207,7 +207,7 @@ Configure the node according to the ["Partial mirror"](#partial-mirror) scenario
 
 1. Add the prepared node to the cluster.
 
-   If the node matches the `nodeSelector` specified in `spec.nodeSelector` of `sds-replicated-volume` or `sds-local-volume` modules, the `sds-node-configurator` module agent will start on the node. The agent will discover the `main-safe` and `main-unsafe` Volume Groups and create the corresponding [LVMVolumeGroup](./cr.html#lvmvolumegroup) resources in the cluster. The resources can be used to create volumes in `sds-replicated-volume` or `sds-local-volume` modules.
+   The `sds-node-configurator` agent starts on nodes matching its `spec.settings.dataNodes.nodeSelector` or labelled for `sds-replicated-volume`, `sds-local-volume` or `sds-elastic`. The agent will discover the `main-safe` and `main-unsafe` Volume Groups and create the corresponding [LVMVolumeGroup](./cr.html#lvmvolumegroup) resources in the cluster. The resources can be used to create volumes in `sds-replicated-volume` or `sds-local-volume` modules.
 
 #### SDS modules configuration example (identical disks, "Partial mirror")
 

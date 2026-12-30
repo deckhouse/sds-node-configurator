@@ -6,6 +6,46 @@ properties:
     type: boolean
     default: false
     description: Disable `sds-node-configurator` DaemonSet.
+  dataNodes:
+    type: object
+    description: Placement of the `sds-node-configurator` agent.
+    properties:
+      nodeSelector:
+        type: object
+        additionalProperties:
+          type: string
+          maxLength: 63
+          pattern: '^([a-zA-Z0-9]([-a-zA-Z0-9_.]*[a-zA-Z0-9])?)?$'
+        x-deckhouse-validations:
+          - expression: >-
+              self.all(key,
+                key.matches('^([a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[a-zA-Z0-9]([-a-zA-Z0-9_.]{0,61}[a-zA-Z0-9])?$') &&
+                !key.matches('^[^/]{254,}/'))
+            message: Each nodeSelector key must be a valid Kubernetes label key.
+        description: |
+          The agent runs on nodes matching **all** the labels in this selector, as well as on nodes
+          with any of the following labels set to an empty string:
+
+          - `storage.deckhouse.io/sds-local-volume-node`
+          - `storage.deckhouse.io/sds-replicated-volume-node`
+          - `storage.deckhouse.io/sds-elastic-node`
+
+          The selector cannot exclude nodes selected by these modules. An omitted or empty selector
+          adds no nodes. Without the selector or any of the three labels, the agent runs nowhere.
+          `disableDs: true` disables the agent regardless of the selector.
+
+          Setting `kubernetes.io/os: linux` runs the privileged agent on every Linux node, including
+          control plane nodes.
+
+          Changing the selector updates the DaemonSet pod template and restarts the agent one node
+          at a time, even on nodes where placement stays the same. Before changing it,
+          [check for stuck LVM commands](./faq.html#restart-with-abandoned-scan) on all nodes.
+
+          **Warning:** If a node no longer matches either placement rule, the agent leaves it.
+          Until it returns, the module cannot manage or delete volume groups (`LVMVolumeGroup`)
+          or logical volumes on that node. The change leaves data on disk intact. The controller
+          deletes unreferenced `BlockDevice` resources according to `missingBlockDeviceRetentionHours`.
+          It skips cleanup while no agent pod is assigned to any node in the cluster.
   logLevel:
     type: string
     enum:

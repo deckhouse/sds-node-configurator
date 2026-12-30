@@ -11,7 +11,7 @@ weight: 1
 {{< /alert >}}
 
 {{< alert level="info" >}}
-Обратите внимание, что для полноценной работы модуля требуется включить один из (или оба) модулей [sds-replicated-volume](/modules/sds-replicated-volume/) и [sds-local-volume](/modules/sds-local-volume/).
+По умолчанию агент запускается только на узлах с метками [sds-replicated-volume](/modules/sds-replicated-volume/), [sds-local-volume](/modules/sds-local-volume/) или `sds-elastic`. Чтобы запустить его на дополнительных узлах, задайте `dataNodes.nodeSelector` в [настройках модуля](./configuration.html).
 {{< /alert >}}
 
 Модуль `sds-node-configurator` управляет блочными устройствами и LVM на узлах Kubernetes-кластера через [кастомные ресурсы Kubernetes](./cr.html). Основные возможности модуля:
