@@ -806,6 +806,7 @@ func TestLVMLogicalVolumeWatcher(t *testing.T) {
 				return
 			}
 
+			assert.Equal(t, newSize.String(), newLLV.Spec.Size)
 			assert.Equal(t, v1alpha1.PhasePending, newLLV.Status.Phase)
 			assert.Equal(t, oldSize.Value(), newLLV.Status.ActualSize.Value())
 		}
@@ -969,7 +970,7 @@ func TestLVMLogicalVolumeWatcher(t *testing.T) {
 				return
 			}
 
-			assert.NotContains(t, llv.Finalizers, internal.SdsNodeConfiguratorFinalizer)
+			assert.NotContains(t, llvNoFinalizer.Finalizers, internal.SdsNodeConfiguratorFinalizer)
 		}
 	})
 

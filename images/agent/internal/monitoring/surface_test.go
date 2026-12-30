@@ -22,6 +22,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -67,6 +68,7 @@ var wantSurface = []string{
 	"sds_node_configurator_lvg_vg_free_bytes                                GAUGE   lvg_name,node,volume_group",
 	"sds_node_configurator_lvg_vg_size_bytes                                GAUGE   lvg_name,node,volume_group",
 	"sds_node_configurator_lvm_activation_total                             COUNTER node,result,volume_group",
+	"sds_node_configurator_lvm_changes_outstanding                          GAUGE   command,node",
 	"sds_node_configurator_lvm_logical_volume_size_bytes                    GAUGE   logical_volume,node,volume_group",
 	"sds_node_configurator_lvm_logical_volume_used_bytes                    GAUGE   logical_volume,node,volume_group",
 	"sds_node_configurator_lvm_logical_volume_used_percent                  GAUGE   logical_volume,node,volume_group",
@@ -82,6 +84,8 @@ var wantSurface = []string{
 	"sds_node_configurator_lvm_volume_group_used_bytes                      GAUGE   node,volume_group",
 	"sds_node_configurator_lvm_volume_group_used_percent                    GAUGE   node,volume_group",
 	"sds_node_configurator_no_operational_resources_count_total             GAUGE   resource",
+	"sds_node_configurator_published_block_devices                          GAUGE   node",
+	"sds_node_configurator_published_devices_directory_present              GAUGE   node",
 	"sds_node_configurator_reconcile_duration_seconds                       SUMMARY controller,node",
 	"sds_node_configurator_reconciles_count_total                           COUNTER controller,node",
 	"sds_node_configurator_unreadable_multipath_maps                        GAUGE   node",
@@ -125,8 +129,10 @@ func touchEverySeries(m *Metrics) {
 	m.FileDeviceGrowth("lvg", "ok")
 	m.SetFileDeviceSizeLimits(map[[2]string]int64{{"lvg", "fd"}: 1})
 	m.SetUnreadableMultipathMaps(1)
+	m.SetPublishedBlockDevices(1, true)
 	m.LVMScanAbandoned("lvs")
 	m.SetLVMScanOutstanding("lvs", true)
+	m.SetLVMChangeOutstanding("lvcreate", true)
 	m.ForeignLoopUdevEventSkipped()
 
 	// The five file-device gauges have no per-series accessor; they are written
@@ -164,11 +170,13 @@ func TestSeriesSurfaceIsUnchanged(t *testing.T) {
 	require.NoError(t, err)
 
 	var got []string
+	gathered := make(map[string]bool)
 	for _, f := range families {
 		if !strings.HasPrefix(f.GetName(), "sds_node_configurator") {
 			continue
 		}
 		require.NotEmpty(t, f.GetMetric(), "family %s reported with no series", f.GetName())
+		gathered[f.GetName()] = true
 
 		labels := make([]string, 0, len(f.GetMetric()[0].GetLabel()))
 		for _, l := range f.GetMetric()[0].GetLabel() {
@@ -180,6 +188,22 @@ func TestSeriesSurfaceIsUnchanged(t *testing.T) {
 			f.GetName(), f.GetType().String(), strings.Join(labels, ",")))
 	}
 	sort.Strings(got)
+
+	// Describe includes registered vectors that Gather skips until their first sample.
+	registry, ok := metrics.Registry.(prometheus.Collector)
+	require.True(t, ok)
+	descs := make(chan *prometheus.Desc)
+	go func() {
+		registry.Describe(descs)
+		close(descs)
+	}()
+	for desc := range descs {
+		var name string
+		_, err := fmt.Sscanf(desc.String(), "Desc{fqName: %q", &name)
+		if assert.NoError(t, err) && strings.HasPrefix(name, namespace+"_") {
+			assert.True(t, gathered[name], "registered family %s has no sample in touchEverySeries", name)
+		}
+	}
 
 	assert.Equal(t, wantSurface, got,
 		"the published series changed; every consumer of a renamed or retyped series "+

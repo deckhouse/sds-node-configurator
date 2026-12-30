@@ -101,7 +101,10 @@ func TestUpdateLVMVolumeGroupByConfiguredFromSet_PropagatesFileDevices(t *testin
 	updated, err := updateLVMVolumeGroupByConfiguredFromSet(ctx, cl, existing, configured)
 	assert.NoError(t, err)
 	assert.True(t, updated)
-	assert.Equal(t, configured.Spec.FileDevices, existing.Spec.FileDevices)
+	stored := &v1alpha1.LVMVolumeGroup{}
+	if assert.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(existing), stored)) {
+		assert.Equal(t, configured.Spec.FileDevices, stored.Spec.FileDevices)
+	}
 }
 
 func TestConfigureLVGBySet_CopiesReleaseEmptyBlockDevices(t *testing.T) {
