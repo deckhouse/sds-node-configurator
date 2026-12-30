@@ -277,6 +277,16 @@ func TestBlockDeviceNodeGCPass(t *testing.T) {
 	assert.Equal(t, metav1.ConditionTrue, cond.Status, "Unknown turns True after the grace period")
 }
 
+func TestBlockDeviceNodeGCDoesNotMarkDevicesOfAnAgentMissingFromCache(t *testing.T) {
+	gc, cached := newNodeGCTestEnv(t, interceptor.Funcs{}, node("worker"), agentPod("other"), gcBlockDevice("bd", "worker", nil))
+	_, gc.reader = newNodeGCTestEnv(t, interceptor.Funcs{}, agentPod("worker"), agentPod("other"))
+
+	require.NoError(t, gc.pass(t.Context(), gcNow))
+	bd := &v1alpha1.BlockDevice{}
+	require.NoError(t, cached.Get(t.Context(), client.ObjectKey{Name: "bd"}, bd))
+	require.Nil(t, conditions.Get(bd.Status.Conditions, v1alpha1.BlockDeviceConditionMissing))
+}
+
 func TestBlockDeviceNodeGCPass_FailedPodListWritesNothing(t *testing.T) {
 	ctx := context.Background()
 
@@ -375,7 +385,7 @@ func TestBlockDeviceNodeGCDeletesOnTheAnswerOfTheAPIServer(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			_, server := newNodeGCTestEnv(t, tc.funcs, append(tc.server, agentPod("with-agent"))...)
-			gc, _ := newNodeGCTestEnv(t, interceptor.Funcs{}, node("with-agent"), expired())
+			gc, _ := newNodeGCTestEnv(t, interceptor.Funcs{}, node("with-agent"), agentPod("with-agent"), expired())
 			gc.cl = cacheWithWritesTo{Client: gc.cl, server: server}
 			gc.reader = server
 

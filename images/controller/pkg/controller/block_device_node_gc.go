@@ -113,12 +113,14 @@ func (g *blockDeviceNodeGC) Start(ctx context.Context) error {
 // would look abandoned. Without the LVMVolumeGroups nothing proves a
 // BlockDevice unreferenced.
 //
-// The lists come from the cache, which is enough to mark and to choose what may
-// be deleted. The deletion itself is decided again on what the API server holds:
+// Nodes, BlockDevices and LVMVolumeGroups come from the cache to select
+// candidates. The deletion itself is decided again on what the API server holds:
 // a cache that lags has no LVMVolumeGroup created a moment ago, and its silence
 // would delete a BlockDevice that is in use.
 func (g *blockDeviceNodeGC) pass(ctx context.Context, now time.Time) error {
 	pods := &v1.PodList{}
+	// A Pod missing only from the cache would mark a live agent's devices
+	// Missing. This first check protects the mark; deleteExpired checks again.
 	if err := g.reader.List(ctx, pods, client.InNamespace(g.namespace), client.MatchingLabelsSelector{Selector: g.selector}); err != nil {
 		return fmt.Errorf("listing the agent Pods: %w", err)
 	}

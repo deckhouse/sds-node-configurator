@@ -304,6 +304,7 @@ func reconcileLVMVolumeGroupSet(ctx context.Context, cl client.Client, lvgReader
 	valid, reason := validateLVMVolumeGroupSetNodes(nodes)
 	if !valid {
 		log.Warn(fmt.Sprintf("the LVMVolumeGroupSet %s nodes are invalid: %s", lvgSet.Name, reason))
+		// No child is created here, so a stale list can only delay a status update.
 		// The groups the set already has stay where they are and are still
 		// counted; only the desired count drops to the nodes that match.
 		lvgs, err := GetLVMVolumeGroups(ctx, lvgReader, metrics)
@@ -375,9 +376,9 @@ func provideLVMVolumeGroupsBySet(ctx context.Context, cl client.Client, lvgReade
 }
 
 func provideLVMVolumeGroupsPerNode(ctx context.Context, cl client.Client, lvgReader client.Reader, log logger.Logger, metrics monitoring.Metrics, lvgSet *v1alpha1.LVMVolumeGroupSet, nodes map[string]v1.Node) ([]string, error) {
-	// The LVMVolumeGroups are read past the cache. The set is reconciled again on
-	// the events of the groups it has just created, and a cache that has not seen
-	// all of them yet would have it create a second group on the same node.
+	// One direct list supplies both children and occupied names for all nodes.
+	// A cache missing a child could pick a different free name for the same
+	// node and VG, so a name conflict would not prevent a duplicate.
 	log.Debug("tries to get LVMVolumeGroups")
 	currentLVGs, err := GetLVMVolumeGroups(ctx, lvgReader, metrics)
 	if err != nil {

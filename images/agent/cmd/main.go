@@ -446,6 +446,8 @@ func run() int {
 // matching ReconcilerConfig.FileDevicesDirectory.
 func reattachFileDevicesAtStartup(ctx context.Context, log logger.Logger, mgr manager.Manager, commands utils.Commands, nodeName, baseDir string, cmdTimeout time.Duration) error {
 	var lvgList v1alpha1.LVMVolumeGroupList
+	// After a base directory change, only status may authorize the old path.
+	// A synced cache can still miss that update and leave a PV detached at activation.
 	if err := mgr.GetAPIReader().List(ctx, &lvgList); err != nil {
 		log.Error("unable to list LVMVolumeGroups", logger.Err(err))
 		return err

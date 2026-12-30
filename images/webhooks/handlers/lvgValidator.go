@@ -55,6 +55,8 @@ func LVGValidate(cl client.Reader, log logger.Logger) func(context.Context, *mod
 		}
 
 		var lvgs cn.LVMVolumeGroupList
+		// Use a direct reader: a cache miss can admit a duplicate of a group
+		// just created on this node. Admission never retries an allowed CREATE.
 		if err := cl.List(ctx, &lvgs); err != nil {
 			log.Warn("unable to list LVMVolumeGroups, allowing the request", "lvg", lvg.Name, "error", err.Error())
 			return &kwhvalidating.ValidatorResult{Valid: true}, nil

@@ -406,6 +406,8 @@ func (r *missingNodeRelease) release(ctx context.Context, obj client.Object, kin
 	if !ok {
 		return fmt.Errorf("unable to copy the %s %s", kind, obj.GetName())
 	}
+	// Removing the last finalizer can delete the resource immediately.
+	// The cache may still show an earlier set of finalizers.
 	if err := r.reader.Get(ctx, client.ObjectKeyFromObject(obj), fresh); err != nil {
 		return client.IgnoreNotFound(err)
 	}

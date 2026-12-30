@@ -200,6 +200,46 @@ func TestReleaseVerdict(t *testing.T) {
 	}
 }
 
+func TestMissingNodeReleaseSeesTheLastFinalizerDespiteCacheLag(t *testing.T) {
+	volume := releaseLLV("data", "vg", true, internal.AgentFinalizer)
+	stale := volume.DeepCopy()
+	stale.Finalizers = append(stale.Finalizers, testForeignFinal)
+	f := newReleaseFixture(t, testGrace, &interceptor.Funcs{
+		Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+			*obj.(*v1alpha1.LVMLogicalVolume) = *stale.DeepCopy()
+			return nil
+		},
+	}, volume)
+
+	require.NoError(t, f.r.release(t.Context(), volume, kindLVMLogicalVolume, testGoneNode, releaseNow.Add(-time.Hour)))
+	require.True(t, f.gone(t, volume))
+}
+
+func TestMissingNodeReleaseKeepsGroupWithUncachedDependents(t *testing.T) {
+	for _, dependent := range []client.Object{
+		releaseLLV("volume", "vg", false),
+		releaseLLVS("snapshot", "gone", &v1alpha1.LVMLogicalVolumeSnapshotStatus{
+			NodeName: testGoneNode, ActualVGNameOnTheNode: "vg-vg",
+		}, testForeignFinal),
+	} {
+		t.Run(dependent.GetName(), func(t *testing.T) {
+			group := withMissingSince(releaseLVG("vg", testGoneNode, true, internal.AgentFinalizer), time.Hour)
+			f := newReleaseFixture(t, testGrace, &interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					switch list.(type) {
+					case *v1alpha1.LVMLogicalVolumeList, *v1alpha1.LVMLogicalVolumeSnapshotList:
+						return nil
+					}
+					return c.List(ctx, list, opts...)
+				},
+			}, group, dependent)
+			require.NoError(t, f.r.pass(t.Context(), releaseNow))
+			require.False(t, f.gone(t, group))
+			require.Equal(t, []string{internal.AgentFinalizer}, group.Finalizers)
+		})
+	}
+}
+
 // A group being deleted whose node has been gone past the grace period loses
 // the agent's finalizer and, with nothing else holding it, goes away; the
 // release is announced by an Event.

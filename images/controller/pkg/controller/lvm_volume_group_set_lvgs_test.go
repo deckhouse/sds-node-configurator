@@ -225,6 +225,44 @@ func TestLVGSetRequestsForLVG(t *testing.T) {
 	assert.Empty(t, lvgSetRequestsForLVG(ctx, cl, logger.NewNop(), &unrelated))
 }
 
+func TestLVGSetDoesNotDuplicateChildrenMissingFromCache(t *testing.T) {
+	ctx := t.Context()
+	api := newFakeClientWithLVGSetStatus()
+	set := blockLVGSet("set-a", "vg")
+	require.NoError(t, api.Create(ctx, set))
+	for _, suffix := range []string{"2", "3"} {
+		n := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-" + suffix, Labels: map[string]string{"set": set.Name}}}
+		require.NoError(t, api.Create(ctx, n))
+		child := configureLVGBySet(set, *n)
+		child.Name = "set-a-" + suffix
+		require.NoError(t, api.Create(ctx, child))
+	}
+	cached := interceptor.NewClient(api, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*v1alpha1.LVMVolumeGroupList); ok {
+				return nil
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	lists := 0
+	reader := interceptor.NewClient(api, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*v1alpha1.LVMVolumeGroupList); ok {
+				lists++
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+
+	_, err := reconcileLVMVolumeGroupSet(ctx, cached, reader, nil, logger.NewNop(), monitoring.GetMetrics(""), set)
+	require.NoError(t, err)
+	var groups v1alpha1.LVMVolumeGroupList
+	require.NoError(t, api.List(ctx, &groups))
+	require.Len(t, groups.Items, 2, "a free lower suffix must not cause another group on either node")
+	require.Equal(t, 1, lists, "one direct list covers both nodes")
+}
+
 // A group deleted from the set comes back under its name on the next pass, and
 // the status follows the groups as they are.
 func TestProvideLVMVolumeGroupsPerNodeRecreatesADeletedGroup(t *testing.T) {

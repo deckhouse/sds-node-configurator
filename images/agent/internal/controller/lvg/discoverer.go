@@ -1011,6 +1011,9 @@ func (d *Discoverer) rebuildCandidatesFromAPIServer(ctx context.Context) ([]inte
 		},
 	}
 
+	// A stale miss can take a healthy VG out of service as NodeNotDescribed.
+	// This read avoids that delay. An incomplete candidate already blocks
+	// import and selector backfill until every PV is named.
 	blockDevices, err := d.bdAPICl.GetAPIBlockDevices(ctx, uncachedDiscovererName, selector)
 	if err != nil {
 		return nil, fmt.Errorf("unable to list BlockDevices from the API server: %w", err)
@@ -1139,7 +1142,8 @@ func countFileDevices(nodes map[string][]internal.LVMVGFileDevice) int {
 // it, and a BlockDevice deleted between the two reads is absent from it too. Both
 // would hand the loop below MORE unnamed Physical Volumes than the cache had — and
 // that number is what decides whether status.nodes is published at all and whether
-// a spec.blockDeviceSelector is derived, neither of which has a second chance.
+// a spec.blockDeviceSelector is derived. A later pass can repair status, but
+// cannot widen a selector once written.
 //
 // "Worse" is not only the unnamed Physical Volumes, because the rebuild is a whole
 // second candidate rather than a fresh BlockDevice list grafted onto the first: it

@@ -18,14 +18,21 @@ package main
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/mock_utils"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
@@ -161,6 +168,36 @@ func TestCollectFileDevicesToReattach_ConfinesSpecPathsToTheBaseDirectory(t *tes
 		got := collectFileDevicesToReattach(log, lvgs, reattachNode, "")
 		assert.Equal(t, []string{"/somewhere/else/sds-lvg-a.d1.img"}, paths(got))
 	})
+}
+
+type reattachManager struct {
+	manager.Manager
+	cached client.Client
+	api    client.Reader
+}
+
+func (m reattachManager) GetClient() client.Client    { return m.cached }
+func (m reattachManager) GetAPIReader() client.Reader { return m.api }
+
+func TestStartupReattachesPathMissingFromCachedStatus(t *testing.T) {
+	ctx := t.Context()
+	cached, api := test_utils.NewFakeClient(), test_utils.NewFakeClient()
+	lvg := reattachLVG("lvg-a", reattachNode, reattachEntry("d1", "/mnt/data"))
+	require.NoError(t, cached.Create(ctx, lvg.DeepCopy()))
+
+	const path = "/mnt/data/sds-lvg-a.d1.img"
+	lvg.Status.Nodes = []v1alpha1.LVMVolumeGroupNode{{
+		Name:        reattachNode,
+		FileDevices: []v1alpha1.LVMVolumeGroupFileDevice{{Name: "d1", FilePath: path}},
+	}}
+	require.NoError(t, api.Create(ctx, &lvg))
+
+	cmd := mock_utils.NewMockCommands(gomock.NewController(t))
+	cmd.EXPECT().FindLoopDeviceByFile(gomock.Any(), path).Return("find", "", nil)
+	cmd.EXPECT().SetupLoopDevice(gomock.Any(), path).Return("setup", "/dev/loop7", nil)
+	cmd.EXPECT().SetLoopDirectIO(gomock.Any(), "/dev/loop7").Return("direct", nil)
+	mgr := reattachManager{cached: cached, api: api}
+	require.NoError(t, reattachFileDevicesAtStartup(ctx, logger.NewNop(), mgr, cmd, reattachNode, reattachBaseDir, time.Second))
 }
 
 // Status-derived paths bypass the base-directory check on purpose: the discoverer

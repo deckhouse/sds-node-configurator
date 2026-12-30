@@ -55,6 +55,10 @@ var (
 	}
 )
 
+func newWebhookClient(mgr manager.Manager) (client.Client, error) {
+	return client.New(mgr.GetConfig(), client.Options{Scheme: mgr.GetScheme()})
+}
+
 func main() {
 	ctx := context.Background()
 
@@ -212,7 +216,7 @@ func main() {
 		os.Exit(1)
 	}
 	if webhooksEnabled {
-		cl, err := client.New(kConfig, client.Options{Scheme: scheme})
+		cl, err := newWebhookClient(mgr)
 		if err != nil {
 			log.Error("unable to create the Kubernetes client for the webhooks", logger.Err(err))
 			os.Exit(1)
