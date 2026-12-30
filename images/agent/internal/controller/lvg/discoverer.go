@@ -48,6 +48,8 @@ import (
 
 const DiscovererName = "lvm-volume-group-discover-controller"
 
+const missingPVName = "[unknown]"
+
 type Discoverer struct {
 	cl    client.Client
 	log   logger.Logger
@@ -941,6 +943,18 @@ func (d *Discoverer) GetLVMVolumeGroupCandidates(ctx context.Context, bds map[st
 		var fileDevicesKnown bool
 		candidate.Nodes, candidate.FileDeviceNodes, fileDevicesKnown, candidate.UnnamedPVs = d.configureCandidateNodeDevices(ctx, sortedPVs, sortedBDs, vg, d.cfg.NodeName)
 		candidate.FileDeviceStateUnknown = !fileDevicesKnown
+		candidate.Partial = utils.IsVGPartial(vg.VGAttr) || slices.Contains(candidate.UnnamedPVs, missingPVName)
+		if candidate.Partial {
+			// A missing disk is a failure even when LVM emitted no warnings.
+			candidate.Health = internal.LVMVGHealthNonOperational
+			for _, pv := range sortedPVs[vg.VGName+vg.VGUUID] {
+				if pv.PVName == missingPVName && pv.PVUuid != "" {
+					candidate.MissingPVUUIDs = append(candidate.MissingPVUUIDs, pv.PVUuid)
+				}
+			}
+			slices.Sort(candidate.MissingPVUUIDs)
+			candidate.Message = missingPVMessage(candidate)
+		}
 
 		candidates = append(candidates, candidate)
 	}
@@ -985,7 +999,7 @@ func anyUnnamedPVWithinBudget(candidates []internal.LVMVolumeGroupCandidate, pas
 		}
 
 		for _, pv := range candidate.UnnamedPVs {
-			if passes[unnamedPVKey(candidate.ActualVGNameOnTheNode, pv)] < maxUnnamedPVPasses {
+			if pv != missingPVName && passes[unnamedPVKey(candidate.ActualVGNameOnTheNode, pv)] < maxUnnamedPVPasses {
 				return true
 			}
 		}
@@ -1389,6 +1403,10 @@ func (d *Discoverer) UpdateLVMVolumeGroupByCandidate(
 // must not take it out of service. Use vgReadyForWithheldStatus where that is not
 // true.
 func vgReadyForPublishedStatus(candidate internal.LVMVolumeGroupCandidate) (status metav1.ConditionStatus, reason, message string) {
+	// BlockDeviceNotFound keeps the group schedulable. A missing disk does not.
+	if candidate.Partial || slices.Contains(candidate.UnnamedPVs, missingPVName) {
+		return metav1.ConditionFalse, internal.ReasonScanFailed, missingPVMessage(candidate)
+	}
 	if len(candidate.UnnamedPVs) == 0 {
 		return metav1.ConditionTrue, internal.ReasonUpdated, "ready to create LV"
 	}
@@ -1408,8 +1426,22 @@ func vgReadyForPublishedStatus(candidate internal.LVMVolumeGroupCandidate) (stat
 // ReasonNodeNotDescribed and the LVMVolumeGroup is meant to leave Ready and stop
 // receiving new volumes until a device shows up.
 func vgReadyForWithheldStatus(candidate internal.LVMVolumeGroupCandidate) (status metav1.ConditionStatus, reason, message string) {
+	if candidate.Partial || slices.Contains(candidate.UnnamedPVs, missingPVName) {
+		return metav1.ConditionFalse, internal.ReasonNodeNotDescribed, missingPVMessage(candidate) + " The node status may be out of date."
+	}
 	return metav1.ConditionFalse, internal.ReasonNodeNotDescribed,
 		unnamedPVMessage(candidate, "so status.nodes does not describe this node at all and what it holds may be out of date")
+}
+
+func missingPVMessage(candidate internal.LVMVolumeGroupCandidate) string {
+	message := fmt.Sprintf("Volume Group %s is partial: a disk is missing. Restore access to the missing disk and verify the Physical Volume UUIDs with pvs.", candidate.ActualVGNameOnTheNode)
+	if len(candidate.MissingPVUUIDs) > 0 {
+		message += " Missing Physical Volume UUIDs: " + strings.Join(candidate.MissingPVUUIDs, ", ") + "."
+	}
+	if len(candidate.UnnamedPVs) > 0 {
+		message += " Physical Volumes without a BlockDevice: " + strings.Join(candidate.UnnamedPVs, ", ") + "."
+	}
+	return message
 }
 
 // unnamedPVMessage names the Physical Volumes and both ways their absence ends, so
@@ -1492,6 +1524,9 @@ func trackUnnamedPVs(candidate internal.LVMVolumeGroupCandidate, previous, curre
 	)
 
 	for _, pv := range candidate.UnnamedPVs {
+		if pv == missingPVName {
+			continue
+		}
 		key := unnamedPVKey(candidate.ActualVGNameOnTheNode, pv)
 		// What the previous pass concluded about this PV, so the transition can be
 		// recognised without remembering it separately.
@@ -1699,6 +1734,10 @@ func (d *Discoverer) configureCandidateNodeDevices(ctx context.Context, pvs map[
 
 	configureCandidateNodeDevicesLog := d.log
 	for _, pv := range filteredPV {
+		if pv.PVName == missingPVName {
+			unnamedPVs = append(unnamedPVs, pv.PVName)
+			continue
+		}
 		if strings.HasPrefix(pv.PVName, utils.LoopDevicePathPrefix) {
 			fileDev, known := d.buildFileDeviceFromLoopPV(ctx, pv, ownerLVGName, false)
 			if !known {
@@ -2034,6 +2073,11 @@ func (d *Discoverer) sortPVIssuesByVG(log logger.Logger, pvs []internal.PVData) 
 	pvIssuesByVG := make(map[string][]string, len(pvs))
 
 	for _, pv := range pvs {
+		if pv.PVName == missingPVName {
+			key := pv.VGName + pv.VGUuid
+			pvIssuesByVG[key] = append(pvIssuesByVG[key], fmt.Sprintf("Physical Volume %s is missing from VG %s. ", pv.PVUuid, pv.VGName))
+			continue
+		}
 		_, cmd, stdErr, err := d.commands.GetPV(pv.PVName)
 		log.Debug(fmt.Sprintf("runs cmd: %s", cmd))
 

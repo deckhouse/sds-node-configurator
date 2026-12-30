@@ -957,18 +957,18 @@ func (mr *MockCommandsMockRecorder) UnmarshalDevices(out any) *gomock.Call {
 }
 
 // VGActivate mocks base method.
-func (m *MockCommands) VGActivate(ctx context.Context, vgName string, shared bool) (string, error) {
+func (m *MockCommands) VGActivate(ctx context.Context, vgName string, shared bool, before []internal.LVData) (string, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "VGActivate", ctx, vgName, shared)
+	ret := m.ctrl.Call(m, "VGActivate", ctx, vgName, shared, before)
 	ret0, _ := ret[0].(string)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // VGActivate indicates an expected call of VGActivate.
-func (mr *MockCommandsMockRecorder) VGActivate(ctx, vgName, shared any) *gomock.Call {
+func (mr *MockCommandsMockRecorder) VGActivate(ctx, vgName, shared, before any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VGActivate", reflect.TypeOf((*MockCommands)(nil).VGActivate), ctx, vgName, shared)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VGActivate", reflect.TypeOf((*MockCommands)(nil).VGActivate), ctx, vgName, shared, before)
 }
 
 // VGChangeAddTag mocks base method.

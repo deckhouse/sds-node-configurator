@@ -167,7 +167,7 @@ func TestEnsureVGActivation_LeavesANestedClustersVGAlone(t *testing.T) {
 		{LVName: "thin-pool", VGName: "csecheck", LVAttr: "twi---tz--"},
 		{LVName: "data", VGName: "ours", LVAttr: "-wi-------"},
 	}
-	mc.EXPECT().VGActivate(gomock.Any(), "ours", false).Return("vgchange -ay ours", nil)
+	mc.EXPECT().VGActivate(gomock.Any(), "ours", false, gomock.Len(1)).Return("vgchange -ay ours", nil)
 
 	activated := utils.EnsureVGActivation(context.Background(), testLogger(t), mc,
 		monitoring.GetMetrics(ownTestNode), vgs, lvs, nil, ownerOf("ours"), 30*time.Second)
@@ -221,7 +221,7 @@ func TestActivateAllManagedVGs_LeavesANestedClustersVGAlone(t *testing.T) {
 		{PVName: "/dev/mapper/mpatha", VGUuid: "uuid-guest", VGName: "pkarpov_repl_test"},
 		{PVName: "/dev/sdb", VGUuid: "uuid-ours", VGName: "ours"},
 	}, "lvm pvs", bytes.Buffer{}, nil)
-	mc.EXPECT().VGActivate(gomock.Any(), "ours", false).Return("vgchange -ay ours", nil)
+	mc.EXPECT().VGActivate(gomock.Any(), "ours", false, nil).Return("vgchange -ay ours", nil)
 
 	err := utils.ActivateAllManagedVGs(context.Background(), testLogger(t), mc, monitoring.GetMetrics(ownTestNode), ownerOf("ours"), 30*time.Second)
 	assert.NoError(t, err)
@@ -243,7 +243,7 @@ func TestActivateAllManagedVGs_GoesByTheClusterTagWithoutTheAPI(t *testing.T) {
 		{PVName: "/dev/sdc", VGUuid: "uuid-guest", VGName: "guest"},
 		{PVName: "/dev/sdb", VGUuid: "uuid-ours", VGName: "ours"},
 	}, "lvm pvs", bytes.Buffer{}, nil)
-	mc.EXPECT().VGActivate(gomock.Any(), "ours", false).Return("vgchange -ay ours", nil)
+	mc.EXPECT().VGActivate(gomock.Any(), "ours", false, nil).Return("vgchange -ay ours", nil)
 
 	owners := utils.NewVGOwnershipSource(testLogger(t), ownTestNode, tag, time.Second, &failingReader{})
 	err := utils.ActivateAllManagedVGs(context.Background(), testLogger(t), mc, monitoring.GetMetrics(ownTestNode), owners, 30*time.Second)

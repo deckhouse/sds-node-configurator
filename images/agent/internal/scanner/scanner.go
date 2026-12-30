@@ -442,8 +442,8 @@ func (s *scanner) fillTheCache(ctx context.Context, log logger.Logger, cache *ca
 	// host, once per udev burst, because it carries the managed tag.
 	loopVerdicts := utils.ClassifyLoopVGs(ctx, log, s.commands, cfg.CmdDeadlineDuration, vgs, pvs)
 
-	if activated := utils.EnsureVGActivation(ctx, log, s.commands, metrics, vgs, lvs, loopVerdicts, s.owners, cfg.CmdDeadlineDuration); activated {
-		log.Info("LVs were activated, re-scanning LVs and VGs")
+	if utils.EnsureVGActivation(ctx, log, s.commands, metrics, vgs, lvs, loopVerdicts, s.owners, cfg.CmdDeadlineDuration) {
+		log.Info("re-scanning LVs and VGs after activation attempt")
 		now = time.Now()
 		lvs, lvsErr, err = s.scanLVs(ctx, log, cfg)
 		log.Trace(fmt.Sprintf("LVS re-scan runs for: %s", realClock.Since(now).String()))

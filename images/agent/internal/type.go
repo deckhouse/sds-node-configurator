@@ -31,6 +31,8 @@ type LVMVolumeGroupCandidate struct {
 	Type                  string
 	AllocatedSize         resource.Quantity
 	Health                string
+	Partial               bool
+	MissingPVUUIDs        []string
 	Message               string
 	StatusThinPools       []LVMVGStatusThinPool
 	VGSize                resource.Quantity
@@ -293,6 +295,7 @@ type LV struct {
 
 type LVData struct {
 	LVName string `json:"lv_name"`
+	VGAttr string `json:"vg_attr,omitempty"`
 	// LVUuid is requested by Commands.GetLV and Commands.GetAllLVs only.
 	LVUuid          string            `json:"lv_uuid"`
 	VGName          string            `json:"vg_name"`

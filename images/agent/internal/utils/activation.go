@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 
@@ -42,6 +44,104 @@ const (
 
 	activationControllerName = "Activation"
 )
+
+func IsVGPartial(attr string) bool {
+	return len(attr) >= 6 && attr[3] == 'p'
+}
+
+var (
+	missingDeviceWarning = regexp.MustCompile(`^WARNING: Couldn't find device with uuid [A-Za-z0-9-]+\.$`)
+	missingPVWarning     = regexp.MustCompile(`^WARNING: VG ([^ ]+) is missing PV [A-Za-z0-9-]+( \(last written to [^)]+\))?\.$`)
+	partialLVRefusal     = regexp.MustCompile(`^Refusing activation of partial LV ([^/]+)/([^/ ]+)\. +(Use '--activationmode partial' to override|Try '--activationmode degraded')\.$`)
+)
+
+func missingDiskWarning(vgName, line string) bool {
+	m := missingPVWarning.FindStringSubmatch(line)
+	return line == "" || missingDeviceWarning.MatchString(line) || (m != nil && m[1] == vgName)
+}
+
+// vgchange continues after refusing a partial LV. Exit 5 also covers unrelated
+// failures, so require both the exact refusals and a fresh report.
+func confirmPartialActivation(ctx context.Context, vgName, diagnostic string, before []internal.LVData, build func([]string) *exec.Cmd) bool {
+	refused := make(map[string]bool)
+	for line := range strings.SplitSeq(diagnostic, "\n") {
+		line = strings.TrimSpace(line)
+		if missingDiskWarning(vgName, line) {
+			continue
+		}
+		m := partialLVRefusal.FindStringSubmatch(line)
+		if m == nil || m[1] != vgName {
+			return false
+		}
+		refused[m[2]] = true
+	}
+	if len(refused) == 0 || ctx.Err() != nil {
+		return false
+	}
+	args := []string{"lvs", "--reportformat", "json", "-o", "vg_name,vg_uuid,vg_attr,lv_name,lv_uuid,lv_attr"}
+	// Startup has no LV inventory. The periodic scan includes hidden LVs.
+	if before != nil {
+		args = append(args, "--all")
+	}
+	cmd := build(append(args, vgName))
+	out, stderr, err := runScanDetached(ctx, "lvs "+vgName, cmd)
+	if err != nil {
+		return false
+	}
+	for line := range strings.SplitSeq(stderr.String(), "\n") {
+		if !missingDiskWarning(vgName, strings.TrimSpace(line)) {
+			return false
+		}
+	}
+	lvs, err := unmarshalLVs(out.Bytes())
+	if err != nil || len(lvs) == 0 {
+		return false
+	}
+	// Only surviving activation candidates have to become active. A concurrent
+	// create or delete changes the inventory, and a name can be reused.
+	candidates := make(map[string]bool)
+	for _, lv := range before {
+		if lv.VGName != vgName || lv.VGUuid != lvs[0].VGUuid || lv.LVUuid == "" || len(lv.LVAttr) != 10 {
+			return false
+		}
+		if needsActivation(lv) && lv.LVAttr[8] == '-' {
+			candidates[lv.LVUuid] = true
+		}
+	}
+	active := false
+	for _, lv := range lvs {
+		if lv.VGName != vgName || lv.VGUuid == "" || lv.VGUuid != lvs[0].VGUuid ||
+			!IsVGPartial(lv.VGAttr) || lv.LVName == "" || lv.LVUuid == "" || len(lv.LVAttr) != 10 {
+			return false
+		}
+		if lv.LVAttr[8] == 'p' {
+			delete(refused, lv.LVName)
+		}
+		if before == nil {
+			if lv.LVAttr[8] == 'p' || strings.HasPrefix(lv.LVName, "[") || IsLVActivationSkip(lv.LVAttr) {
+				continue
+			}
+		} else if !candidates[lv.LVUuid] {
+			continue
+		}
+		if !IsLVActive(lv.LVAttr) || lv.LVAttr[8] != '-' {
+			return false
+		}
+		active = true
+	}
+	return active && len(refused) == 0
+}
+
+func needsActivation(lv internal.LVData) bool {
+	attr := lv.LVAttr
+	// A partial LV cannot be activated by -ay. The next complete scan
+	// clears the flag when its disk returns.
+	if len(attr) == 10 && attr[8] == 'p' {
+		return false
+	}
+	return (IsLVThinPool(attr) || IsLVThick(attr) || IsLVThinVolume(attr)) &&
+		!strings.HasPrefix(lv.LVName, "[") && !IsLVActivationSkip(attr) && !IsLVActive(attr)
+}
 
 func IsLVActive(attr string) bool {
 	return len(attr) > lvAttrActiveIndex && attr[lvAttrActiveIndex] == lvAttrActiveChar
@@ -282,7 +382,7 @@ func ActivateAllManagedVGs(ctx context.Context, log logger.Logger, commands Comm
 	for _, vg := range managedVGs {
 		shared := vg.VGShared != ""
 		cmd, err := RunWithTimeout(ctx, cmdTimeout, func(ctx context.Context) (string, error) {
-			return commands.VGActivate(ctx, vg.VGName, shared)
+			return commands.VGActivate(ctx, vg.VGName, shared, nil)
 		})
 		if err != nil {
 			log.Error(fmt.Sprintf("failed to activate VG %s (shared=%t, cmd: %s)", vg.VGName, shared, cmd), logger.Err(err))
@@ -347,15 +447,7 @@ func EnsureVGActivation(
 			continue
 		}
 
-		if !IsLVThinPool(lv.LVAttr) && !IsLVThick(lv.LVAttr) && !IsLVThinVolume(lv.LVAttr) {
-			continue
-		}
-
-		if IsLVActivationSkip(lv.LVAttr) {
-			continue
-		}
-
-		if !IsLVActive(lv.LVAttr) {
+		if needsActivation(lv) {
 			inactiveLVs[lv.VGName] = append(inactiveLVs[lv.VGName], lv)
 		}
 	}
@@ -382,25 +474,36 @@ func EnsureVGActivation(
 	}
 
 	log.Info(fmt.Sprintf("activating %d VGs with inactive LVs", len(vgsToActivate)))
-	activated := false
+	groupLVs := make(map[string][]internal.LVData, len(vgsToActivate))
+	for _, lv := range lvs {
+		if _, ok := vgsToActivate[lv.VGName]; ok {
+			groupLVs[lv.VGName] = append(groupLVs[lv.VGName], lv)
+		}
+	}
+	rescan := false
 	for _, vg := range vgsToActivate {
 		shared := vg.VGShared != ""
 		cmd, err := RunWithTimeout(ctx, cmdTimeout, func(ctx context.Context) (string, error) {
-			return commands.VGActivate(ctx, vg.VGName, shared)
+			return commands.VGActivate(ctx, vg.VGName, shared, groupLVs[vg.VGName])
 		})
 		if err != nil {
 			log.Error(fmt.Sprintf("failed to activate VG %s (cmd: %s)", vg.VGName, cmd), logger.Err(err))
 			metrics.UtilsCommandsErrorsCount(activationControllerName, "vgchange").Inc()
 			metrics.LVMActivationTotal(vg.VGName, "error").Inc()
+			// Even an unconfirmed exit 5 may have brought some LVs up.
+			var exit *exec.ExitError
+			if !shared && IsVGPartial(vg.VGAttr) && errors.As(err, &exit) && exit.ExitCode() == 5 {
+				rescan = true
+			}
 			continue
 		}
 		metrics.UtilsCommandsExecutionCount(activationControllerName, "vgchange").Inc()
 		metrics.LVMActivationTotal(vg.VGName, "success").Inc()
 		log.Info(fmt.Sprintf("activated VG %s (shared=%t)", vg.VGName, shared))
-		activated = true
+		rescan = true
 	}
 
-	return activated
+	return rescan
 }
 
 func ownership(ctx context.Context, owners VGOwnershipSource) VGOwnership {

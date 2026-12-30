@@ -19,6 +19,7 @@ package utils
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -587,6 +588,126 @@ func TestModuleLVMRunsOnlyThroughLVMCommand(t *testing.T) {
 	require.NoError(t, err)
 	require.Positive(t, checked)
 	assert.Empty(t, offenders)
+}
+
+func TestVGActivateZero(t *testing.T) {
+	for _, attr := range []string{"wz--n-", "wz-pn-"} {
+		for _, change := range []string{"created", "deleted"} {
+			t.Run(attr+"/"+change, func(t *testing.T) {
+				lv := internal.LVData{VGName: "vg", VGUuid: "id", VGAttr: attr, LVName: "good", LVUuid: "g", LVAttr: "-wi-------"}
+				other := lv
+				other.LVName, other.LVUuid = "other", "o"
+				before, after := []internal.LVData{lv}, []internal.LVData{lv}
+				after[0].LVAttr = "-wi-a-----"
+				if change == "deleted" {
+					before = append(before, other)
+				} else {
+					after = append(after, other)
+				}
+				report, err := json.Marshal(internal.LVReport{Report: []internal.LV{{LV: after}}})
+				require.NoError(t, err)
+				calls := 0
+				build := func(args []string) *exec.Cmd {
+					calls++
+					if args[0] == "lvs" {
+						return exec.Command("printf", "%s", string(report))
+					}
+					require.Equal(t, []string{"vgchange", "-ay", "vg"}, args)
+					return exec.Command("sh", "-c", `echo 'WARNING: File descriptor leaked' >&2`)
+				}
+				_, err = (commands{}).vgActivate(context.Background(), "vg", false, before, build)
+				require.NoError(t, err)
+				require.Equal(t, 1, calls)
+			})
+		}
+	}
+}
+
+func TestVGActivatePartial(t *testing.T) {
+	const (
+		refusal = "  WARNING: Couldn't find device with uuid abc-123.\n  WARNING: VG vg is missing PV abc-123 (last written to /dev/sdc).\n  Refusing activation of partial LV vg/bad.  Use '--activationmode partial' to override.\n"
+		report  = `{"report":[{"lv":[
+			{"vg_name":"vg","vg_uuid":"id","vg_attr":"wz-pn-","lv_name":"bad","lv_uuid":"b","lv_attr":"twi---tzp-"},
+			{"vg_name":"vg","vg_uuid":"id","vg_attr":"wz-pn-","lv_name":"good","lv_uuid":"g","lv_attr":"twi-a-tz--"}
+		]}]}`
+	)
+	withExtra := strings.Replace(report, `]}]}`, `,{"vg_name":"vg","vg_uuid":"id","vg_attr":"wz-pn-","lv_name":"extra","lv_uuid":"e","lv_attr":"-wi-------"}]}]}`, 1)
+	for _, tc := range []struct {
+		name, diagnostic, output string
+		code, scanCode           int
+		shared, wantOK           bool
+	}{
+		{"confirmed", refusal, report, 5, 0, false, true},
+		{"startup", refusal, report, 5, 0, false, true},
+		{"deleted one of two", refusal, report, 5, 0, false, true},
+		{"created inactive", refusal, withExtra, 5, 0, false, true},
+		{"still inactive", refusal, withExtra, 5, 0, false, false},
+		{"renamed", refusal, strings.Replace(report, `"good"`, `"renamed"`, 1), 5, 0, false, true},
+		{"only candidate missing", refusal, report, 5, 0, false, false},
+		{"already active", refusal, report, 5, 0, false, false},
+		{"replaced LV", refusal, strings.Replace(report, `"g"`, `"new"`, 1), 5, 0, false, false},
+		{"no change on zero", "", strings.Replace(report, "twi-a", "twi--", 1), 0, 0, false, true},
+		{"disk returned", "", strings.ReplaceAll(strings.Replace(report, "twi---tzp-", "twi-a-tz--", 1), "wz-pn-", "wz--n-"), 0, 0, false, true},
+		{"healthy VG", refusal, strings.ReplaceAll(report, "wz-pn-", "wz--n-"), 5, 0, false, false},
+		{"wrong LV", refusal, strings.Replace(report, `"bad"`, `"other"`, 1), 5, 0, false, false},
+		{"different VG UUID", refusal, strings.Replace(report, `"id"`, `"other"`, 1), 5, 0, false, false},
+		{"not partial", refusal, strings.Replace(report, "tzp-", "tz--", 1), 5, 0, false, false},
+		{"inactive", refusal, strings.Replace(report, "twi-a", "twi--", 1), 5, 0, false, false},
+		{"short attributes", refusal, strings.Replace(report, "twi-a-tz--", "twi-a", 1), 5, 0, false, false},
+		{"nothing healthy", refusal, strings.Replace(report, "twi-a-tz--", "twi---tzp-", 1), 5, 0, false, false},
+		{"empty report", refusal, `{"report":[{"lv":[]}]}`, 5, 0, false, false},
+		{"broken report", refusal, `{`, 5, 0, false, false},
+		{"failed scan", refusal, report, 5, 5, false, false},
+		{"additional error", refusal + "device-mapper: ioctl failed\n", report, 5, 0, false, false},
+		{"unrelated error", "Cannot activate LVs in a foreign VG.", report, 5, 0, false, false},
+		{"silence", "", report, 5, 0, false, false},
+		{"other exit", refusal, report, 3, 0, false, false},
+		{"shared", refusal, report, 5, 0, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			build := func(args []string) *exec.Cmd {
+				calls++
+				if calls == 1 {
+					require.Equal(t, "vgchange", args[0])
+					return exec.Command("sh", "-c", `printf "%s" "$1" >&2; exit "$2"`, "vgchange", tc.diagnostic, fmt.Sprint(tc.code))
+				}
+				require.Equal(t, 2, calls)
+				require.Equal(t, "lvs", args[0])
+				require.Contains(t, args, "vg")
+				require.Contains(t, strings.Join(args, " "), "vg_attr")
+				require.Equal(t, tc.name != "startup", slices.Contains(args, "--all"))
+				require.Contains(t, strings.Join(args, " "), "lv_uuid")
+				return exec.Command("sh", "-c", `printf "%s" "$1"; exit "$2"`, "lvs", tc.output, fmt.Sprint(tc.scanCode))
+			}
+			before, err := unmarshalLVs([]byte(report))
+			require.NoError(t, err)
+			if tc.name != "already active" && tc.name != "only candidate missing" {
+				before[1].LVAttr = "twi---tz--"
+			}
+			switch tc.name {
+			case "deleted one of two", "only candidate missing", "still inactive":
+				before = append(before, internal.LVData{VGName: "vg", VGUuid: "id", LVName: "extra", LVUuid: "e", LVAttr: "-wi-------"})
+			}
+			if tc.name == "startup" {
+				before = nil
+			}
+			_, err = (commands{}).vgActivate(context.Background(), "vg", tc.shared, before, build)
+			switch {
+			case tc.code == 0:
+				require.NoError(t, err)
+				assert.Equal(t, 1, calls)
+			case tc.wantOK:
+				require.NoError(t, err)
+				assert.Equal(t, 2, calls)
+			default:
+				var exit *exec.ExitError
+				require.ErrorAs(t, err, &exit)
+				assert.Equal(t, tc.code, exit.ExitCode())
+				assert.Contains(t, err.Error(), tc.diagnostic)
+			}
+		})
+	}
 }
 
 func TestUdevadmTriggerExtendedArgs(t *testing.T) {

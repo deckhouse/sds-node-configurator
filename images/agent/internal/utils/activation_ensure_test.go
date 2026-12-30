@@ -18,6 +18,7 @@ package utils_test
 
 import (
 	"context"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -44,7 +45,7 @@ func TestEnsureVGActivation_ActivatesAnInactiveThinLVUnderAnActivePool(t *testin
 	defer ctrl.Finish()
 	mc := mock_utils.NewMockCommands(ctrl)
 
-	mc.EXPECT().VGActivate(gomock.Any(), "vg-thin", false).Return("vgchange -ay vg-thin", nil)
+	mc.EXPECT().VGActivate(gomock.Any(), "vg-thin", false, gomock.Len(3)).Return("vgchange -ay vg-thin", nil)
 
 	activated := ensureVGActivation(t, mc, []internal.LVData{
 		{LVName: "tp", VGName: "vg-thin", LVAttr: "twi-aotz--"},
@@ -65,6 +66,45 @@ func TestEnsureVGActivation_LeavesAnActiveThinLVAlone(t *testing.T) {
 		{LVName: "pvc-1", VGName: "vg-thin", LVAttr: "Vwi-a-tz--"},
 	})
 	assert.False(t, activated)
+}
+
+func TestEnsureVGActivationPartialRetryAndReturn(t *testing.T) {
+	mc := mock_utils.NewMockCommands(gomock.NewController(t))
+	calls := 0
+	mc.EXPECT().VGActivate(gomock.Any(), "vg-thin", false, gomock.Len(4)).Do(func(context.Context, string, bool, []internal.LVData) {
+		calls++
+	}).Return("vgchange", nil).AnyTimes()
+	lvs := []internal.LVData{
+		{VGName: "vg-thin", LVName: "lost", LVAttr: "twi---tzp-"},
+		{VGName: "vg-thin", LVName: "lost-thin", LVAttr: "Vwi---tzp-"},
+		{VGName: "vg-thin", LVName: "lost-thick", LVAttr: "-wi-----p-"},
+		{VGName: "vg-thin", LVName: "healthy", LVAttr: "-wi-------"},
+	}
+	assert.True(t, ensureVGActivation(t, mc, lvs))
+	lvs[3].LVAttr = "-wi-a-----"
+	for range 2 {
+		assert.False(t, ensureVGActivation(t, mc, lvs))
+		assert.Equal(t, 1, calls)
+	}
+	lvs[0].LVAttr = "twi---tz--"
+	assert.True(t, ensureVGActivation(t, mc, lvs))
+	assert.Equal(t, 2, calls)
+	lvs[0].LVAttr = "twi-aotz--"
+	assert.False(t, ensureVGActivation(t, mc, lvs))
+	assert.Equal(t, 2, calls)
+}
+
+func TestEnsureVGActivationRescansAfterUnconfirmedPartialChange(t *testing.T) {
+	mc := mock_utils.NewMockCommands(gomock.NewController(t))
+	lvs := []internal.LVData{
+		{VGName: "vg-thin", LVName: "lost", LVAttr: "twi---tzp-"},
+		{VGName: "vg-thin", LVName: "healthy", LVAttr: "-wi-------"},
+	}
+	vgs := []internal.VGData{{VGName: "vg-thin", VGUUID: "uuid-thin", VGTags: managedTag, VGAttr: "wz-pn-"}}
+	err := exec.Command("sh", "-c", "exit 5").Run()
+	mc.EXPECT().VGActivate(gomock.Any(), "vg-thin", false, lvs).Return("vgchange", err)
+	assert.True(t, utils.EnsureVGActivation(context.Background(), testLogger(t), mc,
+		monitoring.GetMetrics("test_node"), vgs, lvs, nil, ownerOf("vg-thin"), 30*time.Second))
 }
 
 // `vgchange -ay` passes over an LV with the activation skip flag, so counting it

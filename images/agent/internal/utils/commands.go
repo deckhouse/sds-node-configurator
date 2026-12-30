@@ -73,7 +73,7 @@ type Commands interface {
 	LVChangeAddTag(ctx context.Context, vgName, lvName, tag string) (string, error)
 	LVChangeAddTagIfUnchanged(ctx context.Context, lv internal.LVData, tag string) (string, error)
 	RemoveEmptyThinPool(ctx context.Context, vgName, poolName string) (removed bool, command string, err error)
-	VGActivate(ctx context.Context, vgName string, shared bool) (string, error)
+	VGActivate(ctx context.Context, vgName string, shared bool, before []internal.LVData) (string, error)
 	LVActivate(ctx context.Context, vgName, lvName string) (string, error)
 	VGScan(ctx context.Context) (string, error)
 	PVScan(ctx context.Context) (string, error)
@@ -1032,16 +1032,24 @@ func (c commands) LVChangeDelTag(ctx context.Context, lv internal.LVData, tag st
 	return cmd.String(), nil
 }
 
-func (c commands) VGActivate(ctx context.Context, vgName string, shared bool) (string, error) {
+func (c commands) VGActivate(ctx context.Context, vgName string, shared bool, before []internal.LVData) (string, error) {
+	return c.vgActivate(ctx, vgName, shared, before, lvmCommand)
+}
+
+func (c commands) vgActivate(ctx context.Context, vgName string, shared bool, before []internal.LVData, build func([]string) *exec.Cmd) (string, error) {
 	activateFlag := "-ay"
 	if shared {
 		activateFlag = "-asy"
 	}
 	args := []string{"vgchange", activateFlag, vgName}
-	cmd := lvmCommand(args)
+	cmd := build(args)
 
 	_, stderr, err := c.runChange(ctx, cmd, vgName)
 	if err != nil {
+		var exit *exec.ExitError
+		if !shared && errors.As(err, &exit) && exit.ExitCode() == 5 && confirmPartialActivation(ctx, vgName, stderr.String(), before, build) {
+			return cmd.String(), nil
+		}
 		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, stderr.String())
 	}
 	return cmd.String(), nil

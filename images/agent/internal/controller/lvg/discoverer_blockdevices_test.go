@@ -173,6 +173,71 @@ func bdRaceVGReadyCondition(t *testing.T, lvg v1alpha1.LVMVolumeGroup) *metav1.C
 	return nil
 }
 
+func TestMissingPVCondition(t *testing.T) {
+	candidate := internal.LVMVolumeGroupCandidate{
+		ActualVGNameOnTheNode: bdRaceVGName, UnnamedPVs: []string{"/dev/sdd", "[unknown]"},
+	}
+	for _, verdict := range []func(internal.LVMVolumeGroupCandidate) (metav1.ConditionStatus, string, string){
+		vgReadyForPublishedStatus, vgReadyForWithheldStatus,
+	} {
+		status, reason, message := verdict(candidate)
+		assert.Equal(t, metav1.ConditionFalse, status)
+		assert.NotEqual(t, internal.ReasonBlockDeviceNotFound, reason, "this reason keeps the group in service")
+		assert.Contains(t, message, "[unknown]")
+		assert.Contains(t, message, "/dev/sdd")
+		assert.Contains(t, message, "missing")
+		assert.Contains(t, message, "Restore")
+		assert.NotContains(t, message, "seconds")
+	}
+}
+
+func TestMissingPVIsNotADevicePath(t *testing.T) {
+	cl := test_utils.NewFakeClient(&v1alpha1.LVMVolumeGroup{})
+	d := bdRaceDiscoverer(t, cl, UncachedReader{Reader: cl}, bdRaceCache(t))
+	d.commands.(*mock_utils.MockCommands).EXPECT().GetPV(bdRacePVName)
+	issues := d.sortPVIssuesByVG(d.log, []internal.PVData{
+		{PVName: bdRacePVName, VGName: bdRaceVGName, VGUuid: bdRaceVGUUID},
+		{PVName: "[unknown]", PVUuid: "missing-id", VGName: bdRaceVGName, VGUuid: bdRaceVGUUID},
+	})
+	require.Len(t, issues[bdRaceVGName+bdRaceVGUUID], 1)
+	assert.Contains(t, issues[bdRaceVGName+bdRaceVGUUID][0], "missing-id")
+}
+
+func TestMissingPVStableScanFailure(t *testing.T) {
+	ctx := context.Background()
+	cl := test_utils.NewFakeClient(&v1alpha1.LVMVolumeGroup{})
+	lvg := bdRaceLVG()
+	require.NoError(t, cl.Create(ctx, lvg))
+	require.NoError(t, cl.Status().Update(ctx, lvg))
+	require.NoError(t, cl.Create(ctx, bdRaceBlockDevice(true)))
+	c := bdRaceCache(t)
+	vgs, _ := c.GetVGs()
+	vgs[0].VGAttr = "wz-pn-"
+	c.StoreVGs(vgs, bytes.Buffer{})
+	pvs, _ := c.GetPVs()
+	c.StorePVs(append(pvs, internal.PVData{
+		PVName: "[unknown]", PVUuid: "missing-id", VGName: bdRaceVGName, VGUuid: bdRaceVGUUID,
+	}), bytes.Buffer{})
+	d := bdRaceDiscoverer(t, cl, UncachedReader{Reader: cl}, c)
+	var version string
+	for range 2 {
+		d.LVMVolumeGroupDiscoverReconcile(ctx)
+		var got v1alpha1.LVMVolumeGroup
+		require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(lvg), &got))
+		cond := bdRaceVGReadyCondition(t, got)
+		require.NotNil(t, cond)
+		assert.Equal(t, metav1.ConditionFalse, cond.Status)
+		assert.Equal(t, internal.ReasonScanFailed, cond.Reason)
+		assert.Contains(t, cond.Message, "Restore")
+		assert.Contains(t, cond.Message, "missing-id")
+		assert.NotContains(t, cond.Message, "seconds")
+		if version != "" {
+			assert.Equal(t, version, got.ResourceVersion)
+		}
+		version = got.ResourceVersion
+	}
+}
+
 // A PV whose BlockDevice has not been reported yet leaves the device set
 // incomplete, and the candidate has to say so: it is the difference between "this
 // node has no devices in this VG" and "this node was not able to tell".
