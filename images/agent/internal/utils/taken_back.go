@@ -25,8 +25,8 @@ import (
 )
 
 // VGTakenBack tells whether the tag that hands a Volume Group over to the module was
-// removed from the one lvg has served. status.vgUUID is written only while the tag is
-// there, so a group that never had it is not one of them.
+// removed from the one lvg has served. Discovery writes status.vgUUID only for
+// tagged groups. vgRemovalAllowed separately checks UUIDs first recorded on deletion.
 func VGTakenBack(lvg *v1alpha1.LVMVolumeGroup, vgs []internal.VGData) bool {
 	return lvg.Status.VGUuid != "" && slices.ContainsFunc(vgs, func(vg internal.VGData) bool {
 		return vg.VGName == lvg.Spec.ActualVGNameOnTheNode && vg.VGUUID == lvg.Status.VGUuid && !HasManagedTag(vg.VGTags)

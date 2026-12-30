@@ -127,10 +127,6 @@ type Reconciler struct {
 	// utils.HostNsenterCanonicalResolver; overridable in tests.
 	resolver utils.CanonicalPathResolver
 
-	// freedPVs are the PVs ([]internal.PVData), by the VG name, that a command left
-	// running at its deadline takes out of the VG or wipes: see wipeFreedPVs.
-	freedPVs sync.Map
-
 	// reducedPVs and closedReleases are what this agent knows about the entries of
 	// status.releasingPhysicalVolumes and could not write there, by releaseMemoryKey:
 	// whether the vgreduce it ran itself has succeeded (func() bool, as a command left
@@ -329,12 +325,34 @@ func (r *Reconciler) Reconcile(ctx context.Context, request controller.Reconcile
 			log.Info(fmt.Sprintf("the deletion of the LVMVolumeGroup %s waits for the finalizers %s", lvg.Name, strings.Join(foreign, ", ")))
 			return controller.Result{}, nil
 		}
+		// A stale event may predate the write before vgremove. In particular
+		// it must not take the "VG never created" path past an unfinished wipe.
+		fresh := &v1alpha1.LVMVolumeGroup{}
+		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(lvg), fresh); err != nil {
+			return controller.Result{}, client.IgnoreNotFound(err)
+		}
+		if fresh.UID != lvg.UID || fresh.DeletionTimestamp == nil || !checkIfLVGBelongsToNode(fresh, r.cfg.NodeName) ||
+			!slices.Contains(fresh.Finalizers, internal.SdsNodeConfiguratorFinalizer) || len(foreignFinalizers(fresh)) > 0 {
+			return controller.Result{}, nil
+		}
+		lvg = fresh
 	}
 
 	if waiting, err := r.waitForPendingChange(ctx, lvg); err != nil {
 		return controller.Result{}, err
 	} else if waiting {
 		return controller.Result{RequeueAfter: r.requeueInterval()}, nil
+	}
+
+	if lvg.DeletionTimestamp != nil {
+		done, err := r.resumeVGRemoval(ctx, lvg)
+		if err != nil {
+			return controller.Result{RequeueAfter: r.requeueInterval()}, r.holdDeletion(ctx, lvg, err.Error())
+		}
+		if done {
+			requeue, err := r.finishLVGDeletion(ctx, lvg)
+			return controller.Result{RequeueAfter: r.requeueIntervalIf(requeue)}, err
+		}
 	}
 
 	// Also on deletion: what is left undone there is not finished later.
@@ -772,7 +790,7 @@ func (r *Reconciler) reconcileLVGDeleteFunc(ctx context.Context, lvg *v1alpha1.L
 	// variable of its own: assigning the condition write's result over it hands the
 	// caller a nil error whenever the write succeeds, which is every ordinary run
 	// of this branch.
-	if vgErr := r.deleteVGIfExist(ctx, lvg.Spec.ActualVGNameOnTheNode); vgErr != nil {
+	if vgErr := r.deleteVGIfExist(ctx, lvg); vgErr != nil {
 		log.Error(fmt.Sprintf("unable to delete VG %s", lvg.Spec.ActualVGNameOnTheNode), logger.Err(vgErr))
 		if condErr := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonTerminating, vgErr.Error()); condErr != nil {
 			log.Error(fmt.Sprintf("unable to add the condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(condErr))
@@ -2435,6 +2453,9 @@ func (r *Reconciler) removeLVGFinalizerIfExist(ctx context.Context, lvg *v1alpha
 	uid, generation := lvg.UID, lvg.Generation
 	removed := false
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		if hasVGRemoval(lvg) {
+			return fmt.Errorf("the Physical Volumes of %s still need to be released", lvg.Name)
+		}
 		lvg.Finalizers = slices.DeleteFunc(lvg.Finalizers, func(f string) bool { return f == internal.SdsNodeConfiguratorFinalizer })
 		updateErr := r.cl.Update(ctx, lvg)
 		if !apierrors.IsConflict(updateErr) {
@@ -2463,8 +2484,9 @@ func (r *Reconciler) removeLVGFinalizerIfExist(ctx context.Context, lvg *v1alpha
 	return removed, err
 }
 
-func (r *Reconciler) deleteVGIfExist(ctx context.Context, vgName string) error {
+func (r *Reconciler) deleteVGIfExist(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup) error {
 	log := r.log
+	vgName := lvg.Spec.ActualVGNameOnTheNode
 
 	vg := r.sdsCache.FindVG(vgName)
 	if vg == nil {
@@ -2480,20 +2502,18 @@ func (r *Reconciler) deleteVGIfExist(ctx context.Context, vgName string) error {
 		return err
 	}
 
-	if err := r.confirmVGOnNode(ctx, vg); err != nil {
+	if err := r.confirmVGOnNode(ctx, lvg, vg); err != nil {
 		log.Warn(fmt.Sprintf("VG %s is not removed", vgName), logger.Err(err))
 		return err
 	}
 
-	var (
-		freed       []internal.PVData
-		pvsToRemove []string
-	)
-	for _, pv := range pvs {
-		if pv.VGName == vgName {
-			freed = append(freed, pv)
-			pvsToRemove = append(pvsToRemove, pv.PVName)
-		}
+	if err := r.recordVGRemoval(ctx, lvg, vg); err != nil {
+		return fmt.Errorf("cannot record the Physical Volumes before vgremove: %w", err)
+	}
+	// The API write may have taken a while. Check ownership again before
+	// passing a name to vgremove.
+	if err := r.confirmVGOnNode(ctx, lvg, vg); err != nil {
+		return err
 	}
 
 	start := time.Now()
@@ -2504,50 +2524,31 @@ func (r *Reconciler) deleteVGIfExist(ctx context.Context, vgName string) error {
 	if err != nil {
 		r.metrics.UtilsCommandsErrorsCount(ReconcilerName, "vgremove").Inc()
 		r.log.Error("RemoveVG "+command, logger.Err(err))
-		if errors.Is(err, utils.ErrLVMChangePending) {
-			r.rememberFreedPVs(vgName, freed)
-		}
 		return err
 	}
 	r.sdsCache.RemoveVG(vg.VGUUID)
 	log.Debug(fmt.Sprintf("VG %s was successfully deleted from the node", vgName))
 
-	start = time.Now()
-	command, err = r.commands.RemovePV(vgName, pvsToRemove)
-	r.metrics.UtilsCommandsDuration(ReconcilerName, "pvremove").Observe(r.metrics.GetEstimatedTimeInSeconds(start))
-	r.metrics.UtilsCommandsExecutionCount(ReconcilerName, "pvremove").Inc()
-	r.log.Debug(command)
-	if !errors.Is(err, utils.ErrLVMChangePending) {
-		// udevd does not watch a disk while it handles an event of it. vgremove
-		// causes one, and pvremove follows at once: udev can read the disk before the
-		// label is wiped, miss the wipe, and keep calling the disk LVM2_member.
-		// A failed pvremove may have wiped some of the disks, and the next reconcile
-		// does not come back to them: the Volume Group is gone.
-		r.reprobeFreedDisks(ctx, pvsToRemove)
-	}
-	if err != nil {
-		r.metrics.UtilsCommandsErrorsCount(ReconcilerName, "pvremove").Inc()
-		r.log.Error("RemovePV "+command, logger.Err(err))
-		if errors.Is(err, utils.ErrLVMChangePending) {
-			r.rememberFreedPVs(vgName, freed)
-		}
-		return err
-	}
-	log.Debug(fmt.Sprintf("successfully delete PVs of VG %s from the node", vgName))
-
-	return nil
+	return r.finishVGRemoval(ctx, lvg)
 }
 
 // confirmVGOnNode checks with LVM itself that vg is on the node. A cache that is
 // behind may still have a Volume Group that is gone, and vgremove takes a name,
 // which may belong to another one by now.
-func (r *Reconciler) confirmVGOnNode(ctx context.Context, vg *internal.VGData) error {
+func (r *Reconciler) confirmVGOnNode(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, vg *internal.VGData) error {
 	vgs, err := r.readVGs(ctx)
 	if err != nil {
 		return fmt.Errorf("unable to read the Volume Groups of the node before removing VG %s: %w", vg.VGName, err)
 	}
-	if !slices.ContainsFunc(vgs, func(live internal.VGData) bool { return live.VGName == vg.VGName && live.VGUUID == vg.VGUUID }) {
+	i := slices.IndexFunc(vgs, func(live internal.VGData) bool { return live.VGName == vg.VGName && live.VGUUID == vg.VGUUID })
+	if i < 0 {
 		return fmt.Errorf("VG %s (UUID %s) is not found on the node although the agent's cache has it; nothing is removed until the next scan", vg.VGName, vg.VGUUID)
+	}
+	if lvg.Status.VGUuid == "" && utils.HasManagedTag(vgs[i].VGTags) != utils.HasManagedTag(vg.VGTags) {
+		return fmt.Errorf("the management tag of VG %s changed since the last scan", vg.VGName)
+	}
+	if why, allowed := vgRemovalAllowed(lvg, vgs); !allowed {
+		return errors.New(why)
 	}
 	return nil
 }
@@ -2937,7 +2938,7 @@ func vgRemovalAllowed(lvg *v1alpha1.LVMVolumeGroup, vgs []internal.VGData) (stri
 
 	vg := matched[0]
 
-	// status.vgUuid is written when the agent creates or adopts the Volume Group, so
+	// status.vgUUID is also pinned before vgremove when discovery has not run, so
 	// a mismatch means the VG under this name is not the one this resource was
 	// serving. Empty status is not a mismatch: the resource never got that far.
 	if lvg.Status.VGUuid != "" && vg.VGUUID != lvg.Status.VGUuid {
@@ -2945,7 +2946,7 @@ func vgRemovalAllowed(lvg *v1alpha1.LVMVolumeGroup, vgs []internal.VGData) (stri
 			vg.VGUUID, lvg.Status.VGUuid), false
 	}
 
-	if utils.VGTakenBack(lvg, matched) {
+	if utils.VGTakenBack(lvg, matched) && !removingUntaggedVG(lvg) {
 		return fmt.Sprintf("the tag %s was removed from it, so it was taken back from the module", internal.LVMTags[0]), false
 	}
 

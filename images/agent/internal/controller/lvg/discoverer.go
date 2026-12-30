@@ -717,6 +717,12 @@ func (d *Discoverer) ReconcileUnhealthyLVMVolumeGroups(
 
 	var err error
 	for _, lvg := range lvgs {
+		// During teardown the UUID and disk list identify what was removed.
+		// A new VG under the same name must not replace either of them.
+		if lvg.DeletionTimestamp != nil && hasVGRemoval(&lvg) {
+			vgNamesToSkip[lvg.Spec.ActualVGNameOnTheNode] = struct{}{}
+			continue
+		}
 		// this means VG was actually created on the node before
 		if len(lvg.Status.VGUuid) > 0 {
 			messageBldr := strings.Builder{}

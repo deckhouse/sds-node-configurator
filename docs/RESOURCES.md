@@ -403,6 +403,19 @@ The field applies to block devices only. A file device is changed through `spec.
 
 Thin pools are never shrunk. A thin pool whose `size` is a percentage is checked against the Volume Group without the Physical Volume: if the thin pool is already larger than its percentage of the smaller Volume Group, the resource would fail validation after `vgreduce`, so the agent does not remove the Physical Volume and the condition names the thin pool. To release such a device, first set the `size` of the thin pool to an absolute value no smaller than its current size. Otherwise, only the free space of the Volume Group becomes smaller.
 
+### Physical Volume labels when deleting an LVMVolumeGroup
+
+Before `vgremove`, the agent records each Physical Volume UUID and its BlockDevice in `status.releasingPhysicalVolumes` with `vgRemoval: Pending`. If `status.vgUUID` is empty, the same update records the UUID of the Volume Group verified on the node. Once the Volume Group is gone, `vgRemoval` changes to `Removed`. This cleanup runs independently of `spec.releaseEmptyBlockDevices`.
+
+If `pvremove` fails, the agent keeps the finalizer, reports the reason in `VGConfigurationApplied` and retries, including after a restart. If a Volume Group has reused the name, the agent compares its UUID with `status.vgUUID`. If either UUID is missing, the agent keeps the finalizer until it can identify the group.
+
+For an older `Pending` record with `missing VG UUID`, check the node in `spec.local.nodeName`:
+
+1. Run `vgs -o vg_name,vg_uuid,vg_tags`, `pvs -o pv_name,pv_uuid,vg_name,vg_uuid` and `lvs -a -o vg_name,vg_uuid,lv_name`. Compare the group and all its PV UUIDs with the LVM metadata backup from before deletion and `status.releasingPhysicalVolumes`. Check that all disks are accessible and there are no duplicate names or UUIDs.
+2. Only if the original group is uniquely identified, still intended for deletion and has no logical volumes or users, have the storage administrator remove that empty group with `vgremove` without force. The agent will retry PV cleanup. If the name has been reused, a disk is missing or ownership is uncertain, leave the disks and finalizer intact and contact support with the reports and the resource YAML. Do not copy a UUID from a name match into the status.
+
+The agent checks that LVM and the BlockDevice point to the same disk and the Physical Volume belongs to no Volume Group. If a path cannot be resolved, the agent retries. If LVM reports a duplicate Physical Volume UUID or the disk disappears, changes identity or joins another group, the agent leaves the label in place and reports `PhysicalVolumeReleaseGivenUp`. An older controller can drop `vgRemoval` during a rolling update. In that case or after a rollback to v0.13.0, check for remaining labels before reusing the disks.
+
 ## Protection against data leakage between volumes
 
 When deleting files, the operating system does not physically delete the contents, but only marks the corresponding blocks as "free". If a new volume receives physical blocks previously used by another volume, the previous user's data may remain in them.

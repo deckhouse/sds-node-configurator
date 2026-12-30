@@ -382,8 +382,8 @@ type LVMVolumeGroupStatus struct {
 	// Physical extent size of the Volume Group.
 	// +optional
 	ExtentSize resource.Quantity `json:"extentSize"`
-	// Physical Volumes the agent takes out of the Volume Group because of
-	// `spec.releaseEmptyBlockDevices`. An entry is written before `vgreduce` and removed
+	// Physical Volumes the agent releases on deletion or because of
+	// `spec.releaseEmptyBlockDevices`. An entry is written before `vgremove` or `vgreduce` and removed
 	// once `pvremove` has wiped the label of the Physical Volume or the agent gives it up.
 	// +optional
 	// +listType=map
@@ -395,10 +395,14 @@ type LVMVolumeGroupStatus struct {
 type LVMVolumeGroupReleasingPhysicalVolume struct {
 	// LVM Physical Volume UUID.
 	PVUuid string `json:"pvUUID"`
-	// Name of the BlockDevice resource the Physical Volume is on.
+	// Name of the BlockDevice resource, empty for a file device or an unidentified disk.
 	BlockDevice string `json:"blockDevice"`
+	// Set only on deletion: Pending before `vgremove`, Removed after the Volume Group is gone.
+	// +optional
+	// +kubebuilder:validation:Enum=Pending;Removed
+	VGRemoval string `json:"vgRemoval,omitempty"`
 	// Whether `vgreduce` of the agent has taken the Physical Volume out of the Volume
-	// Group. The label is wiped only after that.
+	// Group. Applies only to `spec.releaseEmptyBlockDevices`.
 	// +optional
 	RemovedFromVG bool `json:"removedFromVG,omitempty"`
 	// Why the label of the Physical Volume has not been wiped yet. The agent retries.

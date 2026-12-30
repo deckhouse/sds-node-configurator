@@ -93,12 +93,12 @@ func (r *Reconciler) reducedHere(lvg *v1alpha1.LVMVolumeGroup, pvUUID string) bo
 // the Volume Group, and returns whether something is left to retry. It holds nothing
 // else back.
 //
-// An entry of status.releasingPhysicalVolumes is a permission to wipe one Physical
-// Volume, and it is not kept for later: the first pass that finds the disk in any other
+// A vgreduce entry of status.releasingPhysicalVolumes is a permission to wipe one
+// Physical Volume. The first pass that finds the disk in any other
 // state than reducePV left it in gives it up. What happens to the disk after that is
 // not known, and it may be somebody else's by then.
 func (r *Reconciler) finishReleases(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup) (retry bool) {
-	if len(lvg.Status.ReleasingPhysicalVolumes) == 0 {
+	if !slices.ContainsFunc(lvg.Status.ReleasingPhysicalVolumes, func(p releasingPV) bool { return p.VGRemoval == "" }) {
 		return false
 	}
 	// Not the cache: an entry it still has may be gone, the option may be off, and the
@@ -119,29 +119,49 @@ func (r *Reconciler) finishReleases(ctx context.Context, lvg *v1alpha1.LVMVolume
 	}
 
 	for _, entry := range slices.Clone(lvg.Status.ReleasingPhysicalVolumes) {
-		var (
-			pvName, givenUp string
-			err             error
-		)
-		if reason, closed := r.closedReleases.Load(releaseMemoryKey(lvg, entry.PVUuid)); closed {
-			givenUp = reason.(string)
-		} else if pvName, givenUp, err = r.assessRelease(ctx, lvg, entry, view); err == nil && pvName != "" {
-			err = r.wipeReleasedPV(ctx, lvg.Spec.ActualVGNameOnTheNode, internal.PVData{PVName: pvName, PVUuid: entry.PVUuid})
+		if entry.VGRemoval != "" {
+			continue
 		}
-		if errors.Is(err, errNotAsLeft) {
-			givenUp, err = err.Error(), nil
-		}
-		if err != nil {
+		if err := r.finishRelease(ctx, lvg, entry, view); err != nil {
 			retry = true
 			r.log.Warn(fmt.Sprintf("the release of the BlockDevice %s from the LVMVolumeGroup %s is not finished: %s", entry.BlockDevice, lvg.Name, err))
 			r.updateRelease(ctx, lvg, entry.PVUuid, err.Error())
-			continue
-		}
-		if r.giveUpRelease(ctx, lvg, entry, givenUp) != nil {
-			retry = true
 		}
 	}
 	return retry
+}
+
+func (r *Reconciler) finishRelease(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, entry releasingPV, view lvmView) error {
+	if reason, closed := r.closedReleases.Load(releaseMemoryKey(lvg, entry.PVUuid)); closed {
+		return r.giveUpRelease(ctx, lvg, entry, reason.(string))
+	}
+	pvName, givenUp, err := r.assessRelease(ctx, lvg, entry, view)
+	if err != nil {
+		return err
+	}
+	if pvName != "" {
+		if entry.VGRemoval != "" {
+			// A previous disk may have taken a long time. Check that the
+			// permission is still there before the final LVM read.
+			fresh, err := r.deletingLVG(ctx, lvg)
+			if err != nil {
+				return err
+			}
+			if !slices.Contains(fresh.Status.ReleasingPhysicalVolumes, entry) {
+				return fmt.Errorf("the release record for PV %s changed", entry.PVUuid)
+			}
+		}
+		err = r.wipeReleasedPV(ctx, lvg.Spec.ActualVGNameOnTheNode, internal.PVData{PVName: pvName, PVUuid: entry.PVUuid})
+		if errors.Is(err, errNotAsLeft) {
+			givenUp = err.Error()
+		} else if err != nil {
+			if entry.VGRemoval != "" && !errors.Is(err, utils.ErrLVMChangePending) {
+				r.triggerUdevForPaths(ctx, []string{pvName})
+			}
+			return err
+		}
+	}
+	return r.giveUpRelease(ctx, lvg, entry, givenUp)
 }
 
 // updateRelease writes the message and whether the vgreduce of this agent went through.
@@ -149,7 +169,7 @@ func (r *Reconciler) updateRelease(ctx context.Context, lvg *v1alpha1.LVMVolumeG
 	reduced := r.reducedHere(lvg, pvUUID)
 	if err := r.lvgCl.UpdateReleasingPVsIfNeeded(ctx, lvg, func(pvs []releasingPV) []releasingPV {
 		for i := range pvs {
-			if pvs[i].PVUuid == pvUUID {
+			if pvs[i].PVUuid == pvUUID && pvs[i].VGRemoval == "" {
 				pvs[i].Message = conditions.TruncateMessage(message)
 				pvs[i].RemovedFromVG = pvs[i].RemovedFromVG || reduced
 			}
@@ -163,8 +183,18 @@ func (r *Reconciler) updateRelease(ctx context.Context, lvg *v1alpha1.LVMVolumeG
 // assessRelease returns the path to run pvremove on. Without one there is nothing to
 // wipe, and givenUp says why if the label may still be there. An error is retried.
 func (r *Reconciler) assessRelease(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, entry releasingPV, view lvmView) (pvName, givenUp string, err error) {
-	if !lvg.Spec.ReleaseEmptyBlockDevices {
+	deletingVG := entry.VGRemoval == vgRemoved && lvg.DeletionTimestamp != nil
+	if entry.PVUuid == "" || (entry.VGRemoval != "" && !deletingVG) {
+		return "", "the release record does not identify a Physical Volume ready for removal", nil
+	}
+	if !deletingVG && !lvg.Spec.ReleaseEmptyBlockDevices {
 		return "", "spec.releaseEmptyBlockDevices is off", nil
+	}
+	if deletingVG && entry.Message != "" {
+		return "", entry.Message, nil
+	}
+	if view.duplicatePV(entry.PVUuid) {
+		return "", duplicatePVReason, nil
 	}
 
 	var found []internal.PVData
@@ -176,18 +206,21 @@ func (r *Reconciler) assessRelease(ctx context.Context, lvg *v1alpha1.LVMVolumeG
 	if len(found) > 1 {
 		return "", "LVM reports several Physical Volumes with this UUID", nil
 	}
-	if len(found) == 1 && found[0].VGUuid != "" && found[0].VGUuid == lvg.Status.VGUuid {
+	if !deletingVG && len(found) == 1 && found[0].VGUuid != "" && found[0].VGUuid == lvg.Status.VGUuid {
 		// vgreduce has not done its work: releaseLostBlockDevices starts over.
 		return "", "", nil
 	}
-	if len(found) == 1 && found[0].VGName != "" {
+	if len(found) == 1 && (found[0].VGName != "" || found[0].VGUuid != "") {
 		return "", fmt.Sprintf("it is in VG %s now", found[0].VGName), nil
 	}
-	if len(found) == 1 && !entry.RemovedFromVG && !r.reducedHere(lvg, entry.PVUuid) {
+	if !deletingVG && len(found) == 1 && !entry.RemovedFromVG && !r.reducedHere(lvg, entry.PVUuid) {
 		// vgreduce failed in the end, or the agent was restarted around it.
 		return "", "vgreduce of the agent is not known to have succeeded, so somebody else could have taken the Physical Volume out of the Volume Group", nil
 	}
 
+	if deletingVG && entry.BlockDevice == "" {
+		return r.assessReleasedLoop(ctx, lvg, found)
+	}
 	bd, err := r.bdAPICl.GetAPIBlockDevice(ctx, ReconcilerName, entry.BlockDevice)
 	if apierrors.IsNotFound(err) {
 		return "", "the BlockDevice resource does not exist any more", nil
@@ -201,9 +234,15 @@ func (r *Reconciler) assessRelease(ctx context.Context, lvg *v1alpha1.LVMVolumeG
 	case conditions.Get(bd.Status.Conditions, v1alpha1.BlockDeviceConditionMissing) != nil:
 		return "", "the disk is gone from the node", nil
 	case len(found) == 0:
+		if deletingVG && slices.ContainsFunc(view.pvs, func(p internal.PVData) bool { return p.PVName == bd.Status.Path }) {
+			return "", "LVM reports a different Physical Volume on the disk", nil
+		}
 		// The label is wiped already, the disk has got another content, or it is given to a
 		// workload as a block volume, and then the filter of the agent hides it from LVM.
 		r.triggerUdevForPaths(ctx, []string{bd.Status.Path})
+		if deletingVG && bd.Status.PVUuid == entry.PVUuid {
+			return "", "LVM no longer sees the Physical Volume reported by the BlockDevice", nil
+		}
 		return "", "", nil
 	case bd.Status.PVUuid != "" && bd.Status.PVUuid != entry.PVUuid:
 		return "", fmt.Sprintf("the BlockDevice has the Physical Volume %s now", bd.Status.PVUuid), nil
@@ -212,24 +251,39 @@ func (r *Reconciler) assessRelease(ctx context.Context, lvg *v1alpha1.LVMVolumeG
 		return "", "", fmt.Errorf("the content of the BlockDevice is not known")
 	case bd.Status.FsType != internal.LVMFSType:
 		return "", fmt.Sprintf("the disk has a %s signature", bd.Status.FsType), nil
-	case bd.Status.Path != found[0].PVName:
+	case !deletingVG && bd.Status.Path != found[0].PVName:
 		// The disk was renamed or replaced, and the BlockDevice does not know it yet.
 		return "", "", fmt.Errorf("LVM has the Physical Volume on %s, and the BlockDevice is %s", found[0].PVName, bd.Status.Path)
+	case bd.Status.Path != found[0].PVName:
+		bdPath, ok := r.resolveAlias(ctx, nil, bd.Status.Path)
+		if !ok || bdPath == "" {
+			return "", "", fmt.Errorf("cannot resolve BlockDevice path %q", bd.Status.Path)
+		}
+		pvPath, ok := r.resolveAlias(ctx, nil, found[0].PVName)
+		if !ok || pvPath == "" {
+			return "", "", fmt.Errorf("cannot resolve PV path %q", found[0].PVName)
+		}
+		if pvPath != bdPath {
+			return "", fmt.Sprintf("PV %s and BlockDevice %s resolve to different devices (%s and %s)", found[0].PVName, bd.Status.Path, pvPath, bdPath), nil
+		}
 	}
 
-	selector, err := v1.LabelSelectorAsSelector(lvg.Spec.BlockDeviceSelector)
-	if err != nil {
-		return "", "", fmt.Errorf("unable to parse the blockDeviceSelector: %w", err)
-	}
-	if selector.Matches(labels.Set(bd.Labels)) {
-		return "", "the BlockDevice matches the blockDeviceSelector again", nil
-	}
 	twins, err := r.otherBlockDevicesWithPV(ctx, entry.BlockDevice, bd.Status.NodeName, entry.PVUuid)
 	if err != nil {
 		return "", "", fmt.Errorf("unable to list the BlockDevices: %w", err)
 	}
 	if len(twins) > 0 {
 		return "", fmt.Sprintf("the BlockDevices %v have the same Physical Volume", twins), nil
+	}
+	if deletingVG {
+		return found[0].PVName, "", nil
+	}
+	selector, err := v1.LabelSelectorAsSelector(lvg.Spec.BlockDeviceSelector)
+	if err != nil {
+		return "", "", fmt.Errorf("unable to parse the blockDeviceSelector: %w", err)
+	}
+	if selector.Matches(labels.Set(bd.Labels)) {
+		return "", "the BlockDevice matches the blockDeviceSelector again", nil
 	}
 	if !slices.ContainsFunc(view.vgs, func(vg internal.VGData) bool {
 		_, owner := utils.ReadValueFromTags(vg.VGTags, internal.LVMVolumeGroupTag)

@@ -17,7 +17,6 @@
 package lvg
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -70,122 +69,56 @@ func TestReconcileHoldsTheDeletionWhileAChangeIsUnfinished(t *testing.T) {
 }
 
 func TestLabelsAreWipedAfterAnUnfinishedVGRemove(t *testing.T) {
-	ctx := context.Background()
-	const vgName = "removed-vg"
-	mc := mock_utils.NewMockCommands(gomock.NewController(t))
-	r := reconcilerWithMockedCommands(t, mc)
-	vgs := []internal.VGData{{VGName: vgName, VGUUID: "vg-uuid"}}
-	r.sdsCache.StoreVGs(vgs, bytes.Buffer{})
-	mc.EXPECT().GetAllVGs(gomock.Any()).Return(vgs, "vgs", bytes.Buffer{}, nil)
-	r.sdsCache.StorePVs([]internal.PVData{
-		{PVName: "/dev/sda", PVUuid: "a", VGName: vgName},
-		{PVName: "/dev/sdb", PVUuid: "b", VGName: vgName},
-		{PVName: "/dev/sdc", PVUuid: "c"},
-	}, bytes.Buffer{})
-	mc.EXPECT().RemoveVG(vgName).Return("vgremove", utils.ErrLVMChangePending)
-	require.ErrorIs(t, r.deleteVGIfExist(ctx, vgName), utils.ErrLVMChangePending)
-
-	// /dev/sdb was given to another Volume Group meanwhile.
-	r.sdsCache.StorePVs([]internal.PVData{
-		{PVName: "/dev/sda", PVUuid: "a"},
-		{PVName: "/dev/sdb", PVUuid: "b", VGName: "other"},
-		{PVName: "/dev/sdc", PVUuid: "c"},
-	}, bytes.Buffer{})
-	mc.EXPECT().RemovePV(vgName, []string{"/dev/sda"}).Return("pvremove", nil)
-	mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sda"}).Return("udevadm", nil)
-	require.NoError(t, r.wipeFreedPVs(ctx, vgName))
-	require.NoError(t, r.wipeFreedPVs(ctx, vgName), "once is enough")
+	f := newDeletePVsFixture(t)
+	f.mc.EXPECT().RemoveVG(thinPoolTestVG).Return("vgremove", utils.ErrLVMChangePending)
+	require.ErrorIs(t, f.r.deleteVGIfExist(t.Context(), f.lvg), utils.ErrLVMChangePending)
+	f.removeVG()
+	f.mc.EXPECT().RemovePV(thinPoolTestVG, []string{"/dev/sdb"}).Return("pvremove", nil)
+	f.mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdb"}).Return("udevadm", nil)
+	assert.Zero(t, f.reconcile(t).RequeueAfter)
 }
 
 // pvremove itself is left running.
 func TestUdevReadsTheDisksAgainAfterAnUnfinishedPVRemove(t *testing.T) {
-	ctx := context.Background()
-	const vgName, disk = "wiped-vg", "/dev/wiped"
-	mc := mock_utils.NewMockCommands(gomock.NewController(t))
-	r := reconcilerWithMockedCommands(t, mc)
-	vgs := []internal.VGData{{VGName: vgName, VGUUID: "vg-uuid"}}
-	r.sdsCache.StoreVGs(vgs, bytes.Buffer{})
-	mc.EXPECT().GetAllVGs(gomock.Any()).Return(vgs, "vgs", bytes.Buffer{}, nil)
-	r.sdsCache.StorePVs([]internal.PVData{{PVName: disk, PVUuid: "a", VGName: vgName}}, bytes.Buffer{})
-	mc.EXPECT().RemoveVG(vgName).Return("vgremove", nil)
-	mc.EXPECT().RemovePV(vgName, []string{disk}).Return("pvremove", utils.ErrLVMChangePending)
-	require.ErrorIs(t, r.deleteVGIfExist(ctx, vgName), utils.ErrLVMChangePending)
-
-	lvg := &v1alpha1.LVMVolumeGroup{ObjectMeta: v1.ObjectMeta{Name: "lvg"}, Spec: v1alpha1.LVMVolumeGroupSpec{ActualVGNameOnTheNode: vgName}}
-	require.NoError(t, r.cl.Create(ctx, lvg))
-	finish, confirm := utils.AbandonLVMChangeForTest("pvremove", vgName)
-	waiting, err := r.waitForPendingChange(ctx, lvg)
-	require.NoError(t, err)
-	assert.True(t, waiting)
-
+	f := newDeletePVsFixture(t)
+	f.mc.EXPECT().RemoveVG(thinPoolTestVG).Do(func(string) { f.removeVG() }).Return("vgremove", nil)
+	f.mc.EXPECT().RemovePV(thinPoolTestVG, []string{"/dev/sdb"}).Return("pvremove", utils.ErrLVMChangePending)
+	require.ErrorIs(t, f.r.deleteVGIfExist(t.Context(), f.lvg), utils.ErrLVMChangePending)
+	finish, confirm := utils.AbandonLVMChangeForTest("pvremove", thinPoolTestVG)
+	assert.Positive(t, f.reconcile(t).RequeueAfter)
 	finish()
 	confirm()
-	r.sdsCache.StorePVs(nil, bytes.Buffer{})
-	mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{disk}).Return("udevadm", nil)
-	waiting, err = r.waitForPendingChange(ctx, lvg)
-	require.NoError(t, err)
-	assert.False(t, waiting)
-}
-
-// pvremove takes all the disks of the Volume Group and fails if one of them does.
-func TestUdevReadsTheDisksAgainAfterAFailedPVRemove(t *testing.T) {
-	ctx := context.Background()
-	const vgName = "partly-wiped-vg"
-	mc := mock_utils.NewMockCommands(gomock.NewController(t))
-	r := reconcilerWithMockedCommands(t, mc)
-	vgs := []internal.VGData{{VGName: vgName, VGUUID: "vg-uuid"}}
-	r.sdsCache.StoreVGs(vgs, bytes.Buffer{})
-	r.sdsCache.StorePVs([]internal.PVData{
-		{PVName: "/dev/sda", PVUuid: "a", VGName: vgName},
-		{PVName: "/dev/sdb", PVUuid: "b", VGName: vgName},
-	}, bytes.Buffer{})
-	disks := []string{"/dev/sda", "/dev/sdb"}
-	failure := errors.New("/dev/sdb: device busy")
-	gomock.InOrder(
-		mc.EXPECT().GetAllVGs(gomock.Any()).Return(vgs, "vgs", bytes.Buffer{}, nil),
-		mc.EXPECT().RemoveVG(vgName).Return("vgremove", nil),
-		mc.EXPECT().RemovePV(vgName, disks).Return("pvremove", failure),
-		// A disk that is gone does not take the others with it.
-		mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sda"}).Return("udevadm", errors.New("no such device")),
-		mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdb"}).Return("udevadm", nil),
-	)
-	require.ErrorIs(t, r.deleteVGIfExist(ctx, vgName), failure)
+	f.pvs = nil
+	f.mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdb"}).Return("udevadm", nil)
+	assert.Zero(t, f.reconcile(t).RequeueAfter)
 }
 
 func TestARepeatedWipeKeepsTrackOfEveryDisk(t *testing.T) {
-	ctx := context.Background()
-	const vgName = "retried-vg"
-	mc := mock_utils.NewMockCommands(gomock.NewController(t))
-	r := reconcilerWithMockedCommands(t, mc)
-	r.rememberFreedPVs(vgName, []internal.PVData{
-		{PVName: "/dev/sda", PVUuid: "a", VGName: vgName},
-		{PVName: "/dev/sdb", PVUuid: "b", VGName: vgName},
-		{PVName: "/dev/sdc", PVUuid: "c", VGName: vgName},
-	})
-	failure := errors.New("/dev/sdc: device busy")
-
-	// /dev/sda is wiped already, /dev/sdb is wiped by the pvremove that fails.
-	r.sdsCache.StorePVs([]internal.PVData{{PVName: "/dev/sdb", PVUuid: "b"}, {PVName: "/dev/sdc", PVUuid: "c"}}, bytes.Buffer{})
+	f := newDeletePVsFixture(t)
+	f.pvs = append(f.pvs, internal.PVData{PVName: "/dev/sda", PVUuid: "a", VGName: thinPoolTestVG, VGUuid: "vg-uuid"})
+	bd := &v1alpha1.BlockDevice{ObjectMeta: v1.ObjectMeta{Name: "bd-a"}, Status: v1alpha1.BlockDeviceStatus{
+		NodeName: "test_node", Path: "/dev/sda", PVUuid: "a", FsType: internal.LVMFSType,
+	}}
+	require.NoError(t, f.r.cl.Create(t.Context(), bd))
+	failure := errors.New("/dev/sdb: device busy")
 	gomock.InOrder(
-		mc.EXPECT().RemovePV(vgName, []string{"/dev/sdb", "/dev/sdc"}).Return("pvremove", failure),
-		mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sda"}).Return("udevadm", errors.New("no such device")),
-		mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdb"}).Return("udevadm", nil),
-		mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdc"}).Return("udevadm", nil),
+		f.mc.EXPECT().RemoveVG(thinPoolTestVG).Do(func(string) {
+			f.removeVG()
+			f.pvs = append(f.pvs, internal.PVData{PVName: "/dev/sda", PVUuid: "a"})
+		}).Return("vgremove", nil),
+		f.mc.EXPECT().RemovePV(thinPoolTestVG, []string{"/dev/sdb"}).Return("pvremove", failure),
+		f.mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdb"}).Return("udevadm", errors.New("no such device")),
+		f.mc.EXPECT().RemovePV(thinPoolTestVG, []string{"/dev/sda"}).Return("pvremove", nil),
+		f.mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sda"}).Return("udevadm", nil),
 	)
-	require.ErrorIs(t, r.wipeFreedPVs(ctx, vgName), failure)
-
-	// The next pvremove is left running: it still has /dev/sdc to itself.
-	r.sdsCache.StorePVs([]internal.PVData{{PVName: "/dev/sdc", PVUuid: "c"}}, bytes.Buffer{})
-	gomock.InOrder(
-		mc.EXPECT().RemovePV(vgName, []string{"/dev/sdc"}).Return("pvremove", utils.ErrLVMChangePending),
-		mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdb"}).Return("udevadm", nil),
-	)
-	require.ErrorIs(t, r.wipeFreedPVs(ctx, vgName), utils.ErrLVMChangePending)
-
-	r.sdsCache.StorePVs(nil, bytes.Buffer{})
-	mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdc"}).Return("udevadm", nil)
-	require.NoError(t, r.wipeFreedPVs(ctx, vgName))
-	require.NoError(t, r.wipeFreedPVs(ctx, vgName), "once is enough")
+	require.ErrorIs(t, f.r.deleteVGIfExist(t.Context(), f.lvg), failure)
+	require.Len(t, f.lvg.Status.ReleasingPhysicalVolumes, 1)
+	assert.Equal(t, "b", f.lvg.Status.ReleasingPhysicalVolumes[0].PVUuid)
+	f.mc.EXPECT().RemovePV(thinPoolTestVG, []string{"/dev/sdb"}).Return("pvremove", utils.ErrLVMChangePending)
+	assert.Positive(t, f.reconcile(t).RequeueAfter)
+	f.pvs = nil
+	f.mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdb"}).Return("udevadm", nil)
+	assert.Zero(t, f.reconcile(t).RequeueAfter)
 }
 
 func TestTheOwnerTagIsReplacedInOneCommand(t *testing.T) {

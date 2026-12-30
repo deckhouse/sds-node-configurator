@@ -114,6 +114,13 @@ func (lvgCl *LVGClient) UpdateLVGConditionIfNeeded(
 
 	err := updateStatus(ctx, lvgCl.apiReader, lvgCl.cl, lvg, func(fresh *v1alpha1.LVMVolumeGroup) {
 		written = fresh
+		// A scan already in flight must not erase the evidence that the
+		// VG had no management tag when deletion started.
+		if conType == internal.TypeVGReady && fresh.DeletionTimestamp != nil {
+			if current := conditions.Get(fresh.Status.Conditions, conType); current != nil && current.Reason == internal.ReasonRemovingUntaggedVG {
+				return
+			}
+		}
 		gen := fresh.Generation
 		// A caller holding an object that never came from the API server has no
 		// generation to report; the one read back is then the only one there is.
@@ -153,9 +160,15 @@ func (lvgCl *LVGClient) UpdateReleasingPVsIfNeeded(
 	var written *v1alpha1.LVMVolumeGroup
 	if err := updateStatus(ctx, lvgCl.apiReader, lvgCl.cl, lvg, func(fresh *v1alpha1.LVMVolumeGroup) {
 		written = fresh
+		if fresh.UID != lvg.UID {
+			return
+		}
 		fresh.Status.ReleasingPhysicalVolumes = change(fresh.Status.ReleasingPhysicalVolumes)
 	}); err != nil {
 		return err
+	}
+	if written.UID != lvg.UID {
+		return fmt.Errorf("the LVMVolumeGroup %s was replaced during the release", lvg.Name)
 	}
 	lvg.Status = written.Status
 	lvg.ResourceVersion = written.ResourceVersion

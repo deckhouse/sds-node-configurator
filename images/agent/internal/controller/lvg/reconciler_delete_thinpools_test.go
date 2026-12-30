@@ -128,12 +128,19 @@ func TestDeleteRemovesTheOwnEmptyThinPoolBeforeTheVG(t *testing.T) {
 	assert.Empty(t, drainEvents(f.rec))
 
 	f.storeLVs()
+	bd := &v1alpha1.BlockDevice{ObjectMeta: v1.ObjectMeta{Name: "bd-b"}, Status: v1alpha1.BlockDeviceStatus{
+		NodeName: "test_node", Path: "/dev/sdb", PVUuid: "b", FsType: internal.LVMFSType,
+	}}
+	require.NoError(t, f.r.cl.Create(ctx, bd))
 	gomock.InOrder(
 		f.mc.EXPECT().GetAllVGs(gomock.Any()).DoAndReturn(func(context.Context) ([]internal.VGData, string, bytes.Buffer, error) {
 			vgs, _ := f.r.sdsCache.GetVGs()
 			return vgs, "vgs", bytes.Buffer{}, nil
 		}),
+		f.mc.EXPECT().GetAllPVs(gomock.Any()).Return([]internal.PVData{{PVName: "/dev/sdb", PVUuid: "b", VGUuid: "vg-uuid", VGName: thinPoolTestVG}}, "pvs", bytes.Buffer{}, nil),
+		f.mc.EXPECT().GetAllVGs(gomock.Any()).Return([]internal.VGData{{VGName: thinPoolTestVG, VGUUID: "vg-uuid"}}, "vgs", bytes.Buffer{}, nil),
 		f.mc.EXPECT().RemoveVG(thinPoolTestVG).Return("vgremove", nil),
+		f.mc.EXPECT().GetAllPVs(gomock.Any()).Return([]internal.PVData{{PVName: "/dev/sdb", PVUuid: "b"}}, "pvs", bytes.Buffer{}, nil).Times(2),
 		f.mc.EXPECT().RemovePV(gomock.Any(), []string{"/dev/sdb"}).Return("pvremove", nil),
 		f.mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdb"}).Return("udevadm trigger", nil),
 	)

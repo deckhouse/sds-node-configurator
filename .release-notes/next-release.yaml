@@ -7,7 +7,8 @@ highlights: []
 # Optional sections — delete rather than leave empty.
 # new_features: []
 # improvements: []
-# fixes: []
+fixes:
+  - "When deleting an LVMVolumeGroup, the agent retries a failed `pvremove` even after a restart. The `VGConfigurationApplied` condition explains what holds up deletion."
 # security: []
 # breaking: []
 # upgrade_notes: []

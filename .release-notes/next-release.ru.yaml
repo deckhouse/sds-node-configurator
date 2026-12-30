@@ -7,7 +7,8 @@ highlights: []
 # Необязательные разделы — пустые не оставлять, а удалять.
 # new_features: []
 # improvements: []
-# fixes: []
+fixes:
+  - "При удалении LVMVolumeGroup агент повторяет неудавшийся `pvremove` даже после перезапуска. Причина задержки удаления видна в условии `VGConfigurationApplied`."
 # security: []
 # breaking: []
 # upgrade_notes: []

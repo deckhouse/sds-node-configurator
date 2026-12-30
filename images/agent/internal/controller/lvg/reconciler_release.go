@@ -52,9 +52,25 @@ type releaseAssessment struct {
 }
 
 type lvmView struct {
-	pvs []internal.PVData
-	vgs []internal.VGData
-	lvs []internal.LVData
+	pvs        []internal.PVData
+	pvWarnings string
+	vgs        []internal.VGData
+	lvs        []internal.LVData
+}
+
+const duplicatePVReason = "LVM reports duplicate devices for this Physical Volume UUID"
+
+// Without -a pvs only lists the preferred device. LVM 2.03.42 reports
+// the other copies on stderr in lvmcache.c:_warn_unused_duplicates.
+func (view lvmView) duplicatePV(uuid string) bool {
+	for line := range strings.SplitSeq(view.pvWarnings, "\n") {
+		line = strings.TrimSpace(line)
+		if (strings.Contains(line, "Not using device ") && strings.HasSuffix(line, " for PV "+uuid+".")) ||
+			strings.Contains(line, "PV "+uuid+" prefers device ") {
+			return true
+		}
+	}
+	return false
 }
 
 func lostBlockDeviceNames(lvg *v1alpha1.LVMVolumeGroup, blockDevices map[string]v1alpha1.BlockDevice) []string {
@@ -213,13 +229,9 @@ func (r *Reconciler) readLVM(ctx context.Context, fresh bool) (lvmView, error) {
 		return lvmView{pvs: pvs, vgs: vgs, lvs: lvs}, nil
 	}
 
-	pvs, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) ([]internal.PVData, error) {
-		pvs, command, _, err := r.commands.GetAllPVs(ctx)
-		r.log.Debug(command)
-		return pvs, err
-	})
+	view, err := r.readPVs(ctx)
 	if err != nil {
-		return lvmView{}, fmt.Errorf("unable to list the Physical Volumes: %w", err)
+		return lvmView{}, err
 	}
 	vgs, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) ([]internal.VGData, error) {
 		vgs, command, _, err := r.commands.GetAllVGs(ctx)
@@ -237,7 +249,8 @@ func (r *Reconciler) readLVM(ctx context.Context, fresh bool) (lvmView, error) {
 	if err != nil {
 		return lvmView{}, fmt.Errorf("unable to list the Logical Volumes: %w", err)
 	}
-	return lvmView{pvs: pvs, vgs: vgs, lvs: lvs}, nil
+	view.vgs, view.lvs = vgs, lvs
+	return view, nil
 }
 
 // reducePV reports whether the Physical Volume has left the Volume Group: it may have
@@ -282,20 +295,31 @@ func (r *Reconciler) reducePV(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup,
 	return true, nil
 }
 
+func (r *Reconciler) readPVs(ctx context.Context) (lvmView, error) {
+	view, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) (lvmView, error) {
+		pvs, command, stderr, err := r.commands.GetAllPVs(ctx)
+		r.log.Debug(command)
+		return lvmView{pvs: pvs, pvWarnings: stderr.String()}, err
+	})
+	if err != nil {
+		return lvmView{}, fmt.Errorf("unable to list the Physical Volumes: %w", err)
+	}
+	return view, nil
+}
+
 // wipeReleasedPV runs pvremove on a Physical Volume in no Volume Group. pvremove takes
 // a path only, so LVM is asked right before it whether the path still has this very
 // Physical Volume.
 func (r *Reconciler) wipeReleasedPV(ctx context.Context, vgName string, want internal.PVData) error {
-	pvs, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) ([]internal.PVData, error) {
-		pvs, command, _, err := r.commands.GetAllPVs(ctx)
-		r.log.Debug(command)
-		return pvs, err
-	})
+	view, err := r.readPVs(ctx)
 	if err != nil {
-		return fmt.Errorf("unable to list the Physical Volumes: %w", err)
+		return err
 	}
-	pvs = slices.DeleteFunc(slices.Clone(pvs), func(pv internal.PVData) bool { return pv.PVUuid != want.PVUuid && pv.PVName != want.PVName })
-	if len(pvs) != 1 || pvs[0].PVUuid != want.PVUuid || pvs[0].PVName != want.PVName || pvs[0].VGName != "" {
+	if view.duplicatePV(want.PVUuid) {
+		return fmt.Errorf("%s: %s: %w", want.PVName, duplicatePVReason, errNotAsLeft)
+	}
+	pvs := slices.DeleteFunc(slices.Clone(view.pvs), func(pv internal.PVData) bool { return pv.PVUuid != want.PVUuid && pv.PVName != want.PVName })
+	if len(pvs) != 1 || pvs[0].PVUuid != want.PVUuid || pvs[0].PVName != want.PVName || pvs[0].VGName != "" || pvs[0].VGUuid != "" {
 		return fmt.Errorf("%s: %w", want.PVName, errNotAsLeft)
 	}
 

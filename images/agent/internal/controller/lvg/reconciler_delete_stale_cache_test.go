@@ -64,11 +64,18 @@ func (f *staleCacheFixture) scan() {
 }
 
 func (f *staleCacheFixture) expectTeardown() {
+	orphan := []internal.PVData{{PVName: "/dev/loop3", PVUuid: "loop-pv"}}
 	gomock.InOrder(
 		f.mc.EXPECT().GetAllVGs(gomock.Any()).Return([]internal.VGData{{VGName: "data-vg", VGUUID: "vg-uuid"}}, "vgs", bytes.Buffer{}, nil),
+		f.mc.EXPECT().GetAllPVs(gomock.Any()).Return([]internal.PVData{{PVName: "/dev/loop3", PVUuid: "loop-pv", VGName: "data-vg", VGUuid: "vg-uuid"}}, "pvs", bytes.Buffer{}, nil),
+		f.mc.EXPECT().GetAllVGs(gomock.Any()).Return([]internal.VGData{{VGName: "data-vg", VGUUID: "vg-uuid"}}, "vgs", bytes.Buffer{}, nil),
 		f.mc.EXPECT().RemoveVG("data-vg").Return("vgremove", nil),
+		f.mc.EXPECT().GetAllPVs(gomock.Any()).Return(orphan, "pvs", bytes.Buffer{}, nil),
+		f.mc.EXPECT().GetLoopBackingFile(gomock.Any(), "/dev/loop3").Return("losetup", internal.LoopBackingFile{Path: f.path}, nil),
+		f.mc.EXPECT().GetAllPVs(gomock.Any()).Return(orphan, "pvs", bytes.Buffer{}, nil),
 		f.mc.EXPECT().RemovePV("data-vg", []string{"/dev/loop3"}).Return("pvremove", nil),
 		f.mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/loop3"}).Return("udevadm trigger", nil),
+		f.mc.EXPECT().GetAllPVs(gomock.Any()).Return(nil, "pvs", bytes.Buffer{}, nil),
 		f.mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), f.path).Return("losetup -j", "/dev/loop3", nil),
 		f.mc.EXPECT().DetachLoopDevice(gomock.Any(), "/dev/loop3").Return("losetup -d", nil),
 		f.mc.EXPECT().RemoveFileDevice(gomock.Any(), f.path).Return("rm -f", nil),
@@ -102,7 +109,6 @@ func conflict(name string) error {
 func TestDeleteReleasesTheFinalizerAfterAConflictInTheSamePass(t *testing.T) {
 	ctx := context.Background()
 	f := newStaleCacheFixture(t)
-	expectNoLivePVs(f.mc)
 	f.expectTeardown()
 
 	f.interceptUpdate(func(attempt int, _ client.Object) error {
@@ -128,8 +134,8 @@ func TestDeleteReleasesTheFinalizerAfterAConflictInTheSamePass(t *testing.T) {
 func TestDeleteDoesNotRemoveTheVGAgainWhenTheFinalizerStays(t *testing.T) {
 	ctx := context.Background()
 	f := newStaleCacheFixture(t)
-	expectNoLivePVs(f.mc)
 	f.expectTeardown()
+	expectNoLivePVs(f.mc)
 	expectVGAbsentOnNode(f.mc)
 
 	f.interceptUpdate(func(int, client.Object) error { return errors.New("the API server is away") })

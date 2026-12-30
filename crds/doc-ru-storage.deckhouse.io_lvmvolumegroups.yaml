@@ -280,8 +280,8 @@ spec:
                     Размер физического extent'а группы томов.
                 releasingPhysicalVolumes:
                   description: |
-                    Физические тома, которые агент выводит из группы томов по `spec.releaseEmptyBlockDevices`.
-                    Запись появляется до `vgreduce` и удаляется, когда `pvremove` стёр метку физического тома
+                    Физические тома, которые агент освобождает при удалении группы или по `spec.releaseEmptyBlockDevices`.
+                    Запись появляется до `vgremove` или `vgreduce` и удаляется, когда `pvremove` стёр метку физического тома
                     или агент прекратил попытки.
                   items:
                     properties:
@@ -290,11 +290,13 @@ spec:
                           UUID физического тома LVM.
                       blockDevice:
                         description: |
-                          Имя ресурса BlockDevice, на котором находится физический том.
+                          Имя ресурса BlockDevice. Пустое для файлового устройства или неопознанного диска.
+                      vgRemoval:
+                        description: |
+                          Только при удалении группы томов: Pending до `vgremove`, Removed после удаления группы.
                       removedFromVG:
                         description: |
-                          Вывел ли `vgreduce` агента физический том из группы томов. Метка стирается только
-                          после этого.
+                          Вывел ли `vgreduce` агента физический том из группы томов по `spec.releaseEmptyBlockDevices`.
                       message:
                         description: |
                           Почему метка физического тома ещё не стёрта. Агент повторяет попытки.

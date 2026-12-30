@@ -2940,14 +2940,9 @@ func TestDeletionIsNotGatedBySpecValidation(t *testing.T) {
 	r := setupReconciler()
 	assert.NoError(t, r.cl.Create(ctx, lvg))
 
-	// The reconciler reads its object out of the request, exactly as the informer
-	// delivers it, so the fixture is a copy carrying a deletionTimestamp — which is
-	// what the informer hands over for a resource whose deletion is being held by a
-	// finalizer. (The fake client cannot produce that state itself: it drops the
-	// object on Delete instead of honouring the finalizer.)
-	deleting := lvg.DeepCopy()
-	now := v1.Now()
-	deleting.DeletionTimestamp = &now
+	assert.NoError(t, r.cl.Delete(ctx, lvg))
+	deleting := &v1alpha1.LVMVolumeGroup{}
+	assert.NoError(t, r.cl.Get(ctx, client.ObjectKeyFromObject(lvg), deleting))
 
 	// The VG on the node belongs to somebody else, so the delete path must not
 	// remove it — and must still finish, dropping the finalizer.
@@ -2983,12 +2978,6 @@ func TestDeletionIsNotGatedBySpecValidation(t *testing.T) {
 			"a resource being deleted must not be parked on spec validation: %s", applied.Message)
 		assert.Equal(t, internal.ReasonTerminating, applied.Reason,
 			"reaching Terminating is the whole point: the old code returned at ValidationFailed and never got here")
-		// The message is not asserted here. With this fixture the resource in the
-		// store carries no deletionTimestamp — only the copy handed to Reconcile does,
-		// which is how the informer delivers it — so the fake client rejects the
-		// condition write with "metadata.deletionTimestamp field is immutable" and the
-		// agent records that rejection as the message. The wording of the refusal
-		// itself is pinned by TestVGRemovalAllowed.
 	}
 }
 
@@ -3029,9 +3018,9 @@ func TestDeletionRequeuesOnItsOwnInterval(t *testing.T) {
 	r.sdsCache.StoreVGs([]internal.VGData{{VGName: vgName, VGUUID: "uuid-ours"}}, bytes.Buffer{})
 	r.sdsCache.StorePVs(nil, bytes.Buffer{})
 
-	deleting := lvg.DeepCopy()
-	now := v1.Now()
-	deleting.DeletionTimestamp = &now
+	assert.NoError(t, r.cl.Delete(ctx, lvg))
+	deleting := &v1alpha1.LVMVolumeGroup{}
+	assert.NoError(t, r.cl.Get(ctx, client.ObjectKeyFromObject(lvg), deleting))
 
 	res, err := r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMVolumeGroup]{Object: deleting})
 

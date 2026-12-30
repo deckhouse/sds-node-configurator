@@ -165,11 +165,12 @@ const (
 
 	PhaseReady = "Ready"
 
-	ReasonValidationFailed = "ValidationFailed"
-	ReasonCreating         = "Creating"
-	ReasonUpdating         = "Updating"
-	ReasonTerminating      = "Terminating"
-	ReasonScanFailed       = "ScanFailed"
+	ReasonValidationFailed   = "ValidationFailed"
+	ReasonCreating           = "Creating"
+	ReasonUpdating           = "Updating"
+	ReasonTerminating        = "Terminating"
+	ReasonRemovingUntaggedVG = "RemovingUntaggedVG"
+	ReasonScanFailed         = "ScanFailed"
 	// ReasonResizing marks an LVMLogicalVolume whose Logical Volume is being grown
 	// to the requested size. Not a failure, but not usable at the new size yet.
 	ReasonResizing = "Resizing"

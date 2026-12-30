@@ -613,14 +613,14 @@ spec:
                 type: string
               releasingPhysicalVolumes:
                 description: |-
-                  Physical Volumes the agent takes out of the Volume Group because of
-                  `spec.releaseEmptyBlockDevices`. An entry is written before `vgreduce` and removed
+                  Physical Volumes the agent releases on deletion or because of
+                  `spec.releaseEmptyBlockDevices`. An entry is written before `vgremove` or `vgreduce` and removed
                   once `pvremove` has wiped the label of the Physical Volume or the agent gives it up.
                 items:
                   properties:
                     blockDevice:
-                      description: Name of the BlockDevice resource the Physical Volume
-                        is on.
+                      description: Name of the BlockDevice resource, empty for a file
+                        device or an unidentified disk.
                       type: string
                     message:
                       description: Why the label of the Physical Volume has not been
@@ -632,8 +632,15 @@ spec:
                     removedFromVG:
                       description: |-
                         Whether `vgreduce` of the agent has taken the Physical Volume out of the Volume
-                        Group. The label is wiped only after that.
+                        Group. Applies only to `spec.releaseEmptyBlockDevices`.
                       type: boolean
+                    vgRemoval:
+                      description: 'Set only on deletion: Pending before `vgremove`,
+                        Removed after the Volume Group is gone.'
+                      enum:
+                      - Pending
+                      - Removed
+                      type: string
                   required:
                   - blockDevice
                   - pvUUID
