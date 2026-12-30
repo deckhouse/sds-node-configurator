@@ -48,17 +48,19 @@
         plk_grouped_by__d8_sds_node_configurator_multipath_health: "D8SdsNodeConfiguratorMultipathHealth,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
         summary: An lvm {{ $labels.command }} scan is stuck on node {{ $labels.node }}
         description: |
-          An `lvm {{ $labels.command }}` started by the sds-node-configurator agent on node `{{ $labels.node }}` did not finish within its deadline. The agent left it running rather than killing it — killed, a scan blocked on a block device becomes a D-state process that only a reboot removes — and does not repeat it while it lives.
+          An `lvm {{ $labels.command }}` started by the sds-node-configurator agent on node `{{ $labels.node }}` did not finish within its deadline. The agent left it running rather than killing it — killed, a scan blocked on a block device becomes a D-state process that stays until the device is released or the node is rebooted — and does not repeat it while it lives.
 
           If it was a scan of the whole node, the agent's picture of the node's LVM is frozen for that command until the process exits: BlockDevice and LVMVolumeGroup resources of the node are not refreshed from `{{ $labels.command }}`. If it was an `lvs` of one Volume Group, only the thin pools of that group are not reconciled, and `VGConfigurationApplied` of its LVMVolumeGroup is `False` with the reason `ThinPoolReconcileFailed`. In both cases the process holds open every block device it had reached, which blocks a CSI driver from detaching those devices.
 
           The scan is almost always blocked on a multipath map with no usable path; `D8SdsNodeConfiguratorUnreadableMultipathMaps` on the same node names them. A map that lost its paths after the agent's filter was built is still opened once, and this is that once.
 
+          **Do not restart or update the agent on this node until the process exits.** That includes deleting its pod and updating the module. The container cannot stop while the process is blocked: the pod stays in `Terminating`, a new one does not start, and the node is left without an agent.
+
           The recommended course of action, on the node:
           1. Find the process and what it is blocked on: `ps -o pid,stat,wchan:24,lstart,cmd -C lvm`, then `ls -l /proc/<pid>/fd | grep -E "/dev/(dm-|mapper)"` for the devices it holds. A state of `S` with `wchan` `read_events` is the expected shape and is recoverable.
           2. Release it by stopping the queueing on the dead map it holds: `dmsetup message <map> 0 fail_if_no_path`. The process gets an I/O error and exits; this alert resolves on the agent's next pass.
           3. Remove the dead maps as `D8SdsNodeConfiguratorUnreadableMultipathMaps` describes, or the next scan may block again.
-          4. If the process is in state `D`, it was not this agent that stopped it and it will not exit; plan a reboot of the node.
+          4. A process in state `D` was usually killed together with the agent's container. Step 2 releases it too, and the agent's pod is then replaced on its own. Plan a reboot of the node only if the device cannot be released or the process stays after that.
 
     - alert: D8SdsNodeConfiguratorLVMChangeAbandoned
       expr: max by (node, command) (sds_node_configurator_lvm_changes_outstanding) > 0
@@ -76,6 +78,8 @@
           An `lvm {{ $labels.command }}` started by the sds-node-configurator agent on node `{{ $labels.node }}` did not finish within its deadline. The agent left it running: killed between two writes, it could leave the Volume Group half changed.
 
           Until it exits and the agent has read LVM again, the agent changes nothing else in the same Volume Group or on the same device. LVMVolumeGroup, LVMLogicalVolume and LVMLogicalVolumeSnapshot resources of that Volume Group wait, deletions included.
+
+          **Do not restart or update the agent on this node until the process exits.** That includes deleting its pod and updating the module. The container cannot stop while the process is blocked: the pod stays in `Terminating`, a new one does not start, and the node is left without an agent. Stopping the container also kills the command, which could leave the Volume Group half changed.
 
           The recommended course of action, on the node:
           1. Find the process and the Volume Group in its arguments: `ps -o pid,stat,wchan:24,lstart,cmd -C lvm`.

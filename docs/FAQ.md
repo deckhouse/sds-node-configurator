@@ -24,10 +24,26 @@ Module functionality when using other kernels or distributions is possible but n
 - A device that kubelet has published to a pod as a block volume (a `volumeMode: Block` PersistentVolume, e.g. a virtual machine's disk on a hypervisor) never becomes a [BlockDevice](./cr.html#blockdevice), and a Volume Group inside it never becomes an [LVMVolumeGroup](./cr.html#lvmvolumegroup), even when it carries the module's tags: the LVM inside such a volume belongs to the volume's consumer (a nested cluster), not to the node. The agent reads the set of published devices from kubelet's `/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices` tree and reports its size as the `sds_node_configurator_published_block_devices` metric; `sds_node_configurator_published_devices_directory_present` is `0` when that tree is not where the agent expects it.
 
 - A multipath map with no usable path (no slaves left, or every path failed, as `multipath -ll` shows after a SAN volume was unmapped while the map stayed) never becomes a [BlockDevice](./cr.html#blockdevice), and the agent's LVM commands do not read it: reading such a map blocks in the kernel instead of failing, and a blocked scan holds every device it opened before, which is what stops a CSI driver from detaching its volume from the node.
-  The agent only steps around such maps; the `sds_node_configurator_unreadable_multipath_maps` metric counts them, and the agent log names them whenever the set changes. A scan that still blocks past `CMD_DEADLINE_DURATION` is left running rather than killed (killed, it would become a D-state process only a reboot removes); `sds_node_configurator_lvm_scans_abandoned_total` counts these and `sds_node_configurator_lvm_scans_outstanding` is `1` while such a process is still on the node. Remove the maps with `multipath -f <map>` after disabling queueing on them (`dmsetup message <map> 0 fail_if_no_path`), and the abandoned scan exits on its own.
+  The agent only steps around such maps; the `sds_node_configurator_unreadable_multipath_maps` metric counts them, and the agent log names them whenever the set changes. A scan that still blocks past `CMD_DEADLINE_DURATION` is left running rather than killed (killed, it would become a D-state process that stays until the map is released or the node is rebooted); `sds_node_configurator_lvm_scans_abandoned_total` counts these and `sds_node_configurator_lvm_scans_outstanding` is `1` while such a process is still on the node. Remove the maps with `multipath -f <map>` after disabling queueing on them (`dmsetup message <map> 0 fail_if_no_path`), and the abandoned scan exits on its own.
   A command that changes LVM (`lvcreate`, `vgextend` and so on) is not killed at the deadline either: killed between two writes, it could leave the Volume Group half changed. Until it exits and the agent has read LVM again, the agent changes nothing else in that Volume Group, and its resources say so in their status; `sds_node_configurator_lvm_changes_outstanding` is `1` while the process is running.
 
 - A path of a multipath map (a device listed in `/sys/block/dm-N/slaves` of a map whose `dm/uuid` starts with `mpath-`) never becomes a [BlockDevice](./cr.html#blockdevice), even when `lsblk` shows it without the `mpath_member` filesystem type. udev marks a path `mpath_member` only if multipath claimed it when it appeared, and with `find_multipaths yes` it does not claim a path that appeared before the LUN's WWID was registered — the order in which a CSI driver connects a volume. Such a path is a raw way into the LUN the map serves; an LVM Volume Group on it would overwrite the volume's data.
+
+<a id="restart-with-abandoned-scan"></a>
+
+## Why can restarting or updating the agent leave a node without it?
+
+This happens when an LVM command of the agent is blocked on a device that does not answer, for example a multipath map with no usable path. The command runs in the agent's container, so the container cannot stop until the device is released. The pod stays in `Terminating`, the DaemonSet does not start a new one, and nothing manages LVM on the node. Any stop of the container leads to this: deleting the pod, updating the module or running out of memory.
+
+Before restarting the agent or updating the module, check that no node has such a command. The alerts `D8SdsNodeConfiguratorLVMScanAbandoned` and `D8SdsNodeConfiguratorLVMChangeAbandoned` report one after 5 minutes; this query shows it at once and must return nothing:
+
+```promql
+sds_node_configurator_lvm_scans_outstanding > 0 or sds_node_configurator_lvm_changes_outstanding > 0
+```
+
+If it returns a node, follow the steps of the alert: find the device, restore its paths or stop queueing on the dead map (`dmsetup message <map> 0 fail_if_no_path`), and wait for the command to exit. Then restart or update the agent.
+
+If the pod is already stuck in `Terminating`, release the device the same way: the process exits and the new pod starts on its own. Reboot the node only if the device cannot be released or the process stays after that.
 
 ## A nested cluster's Logical Volumes are still active on the hypervisor after the upgrade. What do I do with them?
 
