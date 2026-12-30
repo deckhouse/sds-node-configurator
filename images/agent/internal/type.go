@@ -312,6 +312,8 @@ type LVData struct {
 	ConvertLv       string            `json:"convert_lv"`
 	LvTags          string            `json:"lv_tags"`
 	ThinID          string            `json:"thin_id"`
+	DataLV          string            `json:"data_lv"`
+	ParentLV        string            `json:"lv_parent"`
 	MetadataLv      string            `json:"metadata_lv"`
 	LVDmPath        string            `json:"lv_dm_path"`
 	Discards        string            `json:"discards"`

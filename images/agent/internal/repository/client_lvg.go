@@ -150,6 +150,34 @@ func (lvgCl *LVGClient) UpdateLVGConditionIfNeeded(
 	return nil
 }
 
+// UpdatePartialVGStatus changes pool health and VGReady together, without
+// publishing capacity or dropping devices based on an incomplete scan.
+func (lvgCl *LVGClient) UpdatePartialVGStatus(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, candidate internal.LVMVolumeGroupCandidate, reason, message string) error {
+	pools := make(map[string]internal.LVMVGStatusThinPool, len(candidate.StatusThinPools))
+	for _, pool := range candidate.StatusThinPools {
+		pools[pool.Name] = pool
+	}
+	return updateStatus(ctx, lvgCl.apiReader, lvgCl.cl, lvg, func(fresh *v1alpha1.LVMVolumeGroup) {
+		if fresh.UID != lvg.UID || fresh.Spec.ActualVGNameOnTheNode != candidate.ActualVGNameOnTheNode ||
+			fresh.Spec.Local.NodeName != lvg.Spec.Local.NodeName {
+			return
+		}
+		conditions.Set(&fresh.Status.Conditions, v1.Condition{
+			Type: internal.TypeVGReady, Status: v1.ConditionFalse, Reason: reason,
+			Message: conditions.TruncateMessage(message), ObservedGeneration: fresh.Generation,
+		})
+		for i := range fresh.Status.ThinPools {
+			tp := &fresh.Status.ThinPools[i]
+			pool, ok := pools[tp.Name]
+			if !ok || candidate.VGUUID == "" || candidate.VGUUID != fresh.Status.VGUuid {
+				tp.Ready, tp.Message = false, "Cannot verify the thin pool in this partial Volume Group."
+				continue
+			}
+			tp.Ready, tp.Message = pool.Ready, pool.Message
+		}
+	}, conditions.WithEvents(lvgCl.recorder, internal.LVGConditions, internal.LVGEventConditionTypes...))
+}
+
 // UpdateReleasingPVsIfNeeded replaces status.releasingPhysicalVolumes with what
 // change makes of the list the API server has.
 func (lvgCl *LVGClient) UpdateReleasingPVsIfNeeded(

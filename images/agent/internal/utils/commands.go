@@ -190,7 +190,7 @@ func (commands) GetVG(vgName string) (vgData internal.VGData, command string, st
 }
 
 func allLVsArgs() []string {
-	return []string{"lvs", "-o", "+vg_uuid,tags,thin_id,metadata_lv,lv_dm_path,discards,lv_uuid", "--units", "B", "--nosuffix", "--all", "--reportformat", "json"}
+	return []string{"lvs", "-o", "+vg_uuid,tags,thin_id,metadata_lv,lv_dm_path,discards,lv_uuid,vg_attr,data_lv,lv_parent", "--units", "B", "--nosuffix", "--all", "--reportformat", "json"}
 }
 
 func (commands) GetAllLVs(ctx context.Context) (data []internal.LVData, command string, stdErr bytes.Buffer, err error) {
@@ -239,7 +239,7 @@ func (commands) GetLV(vgName, lvName string) (lvData internal.LVData, command st
 }
 
 func vgLVsArgs(vgName string) []string {
-	return []string{"lvs", "-o", "+vg_uuid,tags", "--units", "B", "--nosuffix", "--all", "--reportformat", "json", vgName}
+	return []string{"lvs", "-o", "+vg_uuid,tags,vg_attr", "--units", "B", "--nosuffix", "--all", "--reportformat", "json", vgName}
 }
 
 func (commands) ScanVGLVs(ctx context.Context, vgName string) (data []internal.LVData, command string, stdErr bytes.Buffer, err error) {

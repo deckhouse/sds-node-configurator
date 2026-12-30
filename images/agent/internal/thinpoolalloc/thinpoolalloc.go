@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
@@ -162,6 +163,12 @@ func CheckSpace(log logger.Logger, lister LVLister, potentials PotentialSource, 
 	}
 
 	vgName := lvg.Spec.ActualVGNameOnTheNode
+	for _, condition := range lvg.Status.Conditions {
+		if condition.Type == internal.TypeVGReady && condition.Status == metav1.ConditionFalse &&
+			(condition.Reason == internal.ReasonScanFailed || condition.Reason == internal.ReasonNodeNotDescribed) {
+			return fmt.Errorf("cannot allocate space in thin pool %s: VG %s is not ready (%s)", poolName, vgName, condition.Reason)
+		}
+	}
 	lvs, cmd, _, err := lister.GetVGLVs(vgName)
 	log.Debug(fmt.Sprintf("ran cmd: %s", cmd))
 	if err != nil {
@@ -173,6 +180,11 @@ func CheckSpace(log logger.Logger, lister LVLister, potentials PotentialSource, 
 	for _, lv := range lvs {
 		if lv.VGName != vgName {
 			continue
+		}
+		// The phase can lag behind a device loss. A healthy pool in a
+		// partial VG can serve I/O but must not accept new allocations.
+		if utils.IsVGPartial(lv.VGAttr) {
+			return fmt.Errorf("cannot allocate space in thin pool %s: VG %s is partial", poolName, vgName)
 		}
 		if lv.LVName == poolName && utils.IsLVThinPool(lv.LVAttr) {
 			poolSize = lv.LVSize

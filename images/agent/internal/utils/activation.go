@@ -60,6 +60,17 @@ func missingDiskWarning(vgName, line string) bool {
 	return line == "" || missingDeviceWarning.MatchString(line) || (m != nil && m[1] == vgName)
 }
 
+// OnlyMissingDiskWarnings leaves unrelated diagnostics and command failures
+// visible even when LVM also warns about missing PVs on every LV query.
+func OnlyMissingDiskWarnings(vgName, diagnostic string) bool {
+	for line := range strings.SplitSeq(diagnostic, "\n") {
+		if !missingDiskWarning(vgName, strings.TrimSpace(line)) {
+			return false
+		}
+	}
+	return true
+}
+
 // vgchange continues after refusing a partial LV. Exit 5 also covers unrelated
 // failures, so require both the exact refusals and a fresh report.
 func confirmPartialActivation(ctx context.Context, vgName, diagnostic string, before []internal.LVData, build func([]string) *exec.Cmd) bool {
@@ -88,10 +99,8 @@ func confirmPartialActivation(ctx context.Context, vgName, diagnostic string, be
 	if err != nil {
 		return false
 	}
-	for line := range strings.SplitSeq(stderr.String(), "\n") {
-		if !missingDiskWarning(vgName, strings.TrimSpace(line)) {
-			return false
-		}
+	if !OnlyMissingDiskWarnings(vgName, stderr.String()) {
+		return false
 	}
 	lvs, err := unmarshalLVs(out.Bytes())
 	if err != nil || len(lvs) == 0 {

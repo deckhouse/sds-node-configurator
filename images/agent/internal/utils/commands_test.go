@@ -375,6 +375,13 @@ func TestCommands(t *testing.T) {
 	})
 }
 
+func TestPartialVGReportFields(t *testing.T) {
+	for _, field := range []string{"data_lv", "metadata_lv", "lv_parent", "vg_attr"} {
+		assert.Contains(t, strings.Split(allLVsArgs()[2], ","), field)
+	}
+	assert.Contains(t, strings.Split(vgLVsArgs("vg")[2], ","), "vg_attr")
+}
+
 // TestLvmStaticExtendedArgs pins three behaviors of the argv builder for
 // every lvm invocation that the agent runs through nsenter:
 //

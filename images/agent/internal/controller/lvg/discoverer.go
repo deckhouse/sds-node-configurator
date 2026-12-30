@@ -413,6 +413,21 @@ func (d *Discoverer) LVMVolumeGroupDiscoverReconcile(ctx context.Context) bool {
 
 	runLVMVolumeGroupDiscoverControllerLog := d.log
 	for _, candidate := range candidates {
+		if candidate.Partial {
+			// A partial scan cannot establish a selector or replace the device
+			// list and capacity. Publish health only, and never import this VG.
+			if lvg, ok := filteredLVGs[candidate.ActualVGNameOnTheNode]; ok {
+				_, reason, message := vgReadyForPublishedStatus(candidate)
+				if len(candidate.Nodes) == 0 && len(candidate.FileDeviceNodes) == 0 {
+					_, reason, message = vgReadyForWithheldStatus(candidate)
+				}
+				if err := d.lvgCl.UpdatePartialVGStatus(ctx, &lvg, candidate, reason, message); err != nil {
+					log.Error(fmt.Sprintf("unable to report partial VG %s", lvg.Name), logger.Err(err))
+					shouldRequeue = true
+				}
+			}
+			continue
+		}
 		// A candidate whose file devices could not all be classified describes the
 		// node incompletely, and every use below turns it into a claim: an update
 		// would drop a provisioned entry out of status.nodes[].fileDevices (read
@@ -736,6 +751,9 @@ func (d *Discoverer) ReconcileUnhealthyLVMVolumeGroups(
 				} else {
 					fmt.Fprintf(&messageBldr, "Unable to find VG %s (it should be created with special tag %s). ", lvg.Spec.ActualVGNameOnTheNode, internal.LVMTags[0])
 				}
+			} else if candidate.Partial {
+				// The partial VG path also marks unreported pools unavailable.
+				continue
 			} else if lost := pvsGoneFromVG(lvg, candidate, pvs); len(lost) > 0 {
 				// The thin pools of the status can be gone or smaller together with
 				// these Physical Volumes, and the reconciler creates them again only
@@ -954,6 +972,7 @@ func (d *Discoverer) GetLVMVolumeGroupCandidates(ctx context.Context, bds map[st
 			}
 			slices.Sort(candidate.MissingPVUUIDs)
 			candidate.Message = missingPVMessage(candidate)
+			setPartialPoolHealth(&candidate, lvs)
 		}
 
 		candidates = append(candidates, candidate)

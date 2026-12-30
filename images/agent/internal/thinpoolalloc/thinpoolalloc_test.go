@@ -70,6 +70,29 @@ func TestCheckSpaceRefusalIsErrNotEnoughSpace(t *testing.T) {
 	assert.NoError(t, CheckSpace(logger.NewNop(), listing("600Mi"), nil, testLVG(), "pool", "new", "", resource.MustParse("400Mi")))
 }
 
+func TestCheckSpaceRefusesPartialVGWithReadyPool(t *testing.T) {
+	lvg := testLVG()
+	lvg.Status.ThinPools[0].Ready = true
+	lvg.Status.Phase = v1alpha1.PhaseReady
+	partial := listerFunc(func(vg string) ([]internal.LVData, string, bytes.Buffer, error) {
+		lvs, cmd, stderr, err := listing("100Mi")(vg)
+		lvs[0].VGAttr = "wz-pn-"
+		return lvs, cmd, stderr, err
+	})
+	for _, name := range []string{"new", "lv"} {
+		t.Run(name, func(t *testing.T) {
+			err := CheckSpace(logger.NewNop(), partial, nil, lvg, "pool", name, "", resource.MustParse("200Mi"))
+			require.ErrorContains(t, err, "partial")
+			assert.NotErrorIs(t, err, ErrNotEnoughSpace)
+		})
+	}
+	for _, reason := range []string{internal.ReasonScanFailed, internal.ReasonNodeNotDescribed} {
+		lvg.Status.Conditions = []metav1.Condition{{Type: internal.TypeVGReady, Status: metav1.ConditionFalse, Reason: reason}}
+		err := CheckSpace(logger.NewNop(), listing("100Mi"), nil, lvg, "pool", "lv", "", resource.MustParse("200Mi"))
+		require.ErrorContains(t, err, reason)
+	}
+}
+
 type potentials map[string]int64
 
 func (p potentials) PotentialDataBytes(vgName, poolName string) (int64, bool) {
