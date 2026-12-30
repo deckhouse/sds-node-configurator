@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -1568,7 +1569,8 @@ func (r *Reconciler) validateLVGForCreateFunc(
 	log.Debug(fmt.Sprintf("check if every selected BlockDevice of the LVMVolumeGroup %s is consumable", lvg.Name))
 	// totalVGSize needs to count if there is enough space for requested thin-pools
 	totalVGSize := countVGSizeByBlockDevices(blockDevices)
-	for _, bd := range blockDevices {
+	for _, name := range slices.Sorted(maps.Keys(blockDevices)) {
+		bd := blockDevices[name]
 		if !bd.Status.Consumable {
 			log.Warn(fmt.Sprintf("BlockDevice %s is not consumable", bd.Name))
 			log.Trace(fmt.Sprintf("BlockDevice name: %s, status: %+v", bd.Name, bd.Status))
@@ -1663,7 +1665,8 @@ func (r *Reconciler) validateLVGForUpdateFunc(
 	// Check if added BlockDevices are consumable
 	// additionBlockDeviceSpace value is needed to count if VG will have enough space for thin-pools
 	var additionBlockDeviceSpace int64
-	for _, bd := range blockDevices {
+	for _, name := range slices.Sorted(maps.Keys(blockDevices)) {
+		bd := blockDevices[name]
 		if _, found := actualPVPaths[bd.Status.Path]; !found {
 			log.Debug(fmt.Sprintf("unable to find the PV %s for BlockDevice %s. Check if the BlockDevice is already used", bd.Status.Path, bd.Name))
 			for _, n := range lvg.Status.Nodes {

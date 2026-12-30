@@ -140,6 +140,39 @@ func TestLVMVolumeGroupDiscover(t *testing.T) {
 		assert.Equal(t, health, internal.LVMVGHealthNonOperational)
 	})
 
+	t.Run("checkVGHealth_keeps_VGReady_stable", func(t *testing.T) {
+		vg := internal.VGData{VGName: "vg", VGUUID: "uuid"}
+		key := vg.VGName + vg.VGUUID
+		vgIssues := map[string]string{key: "VG error\n"}
+		pvIssues := map[string][]string{key: {"PV 2\n", "PV 1\n"}}
+		lvIssues := map[string]map[string]string{key: {"pool-b": "full", "pool-a": "missing\n"}}
+		const want = "VG error\nPV 2\nPV 1\npool-a: missing\npool-b: full"
+
+		d := setupDiscoverer(nil)
+		lvg := &v1alpha1.LVMVolumeGroup{ObjectMeta: metav1.ObjectMeta{Name: "lvg"}}
+		require.NoError(t, d.cl.Create(ctx, lvg))
+		publish := func() string {
+			t.Helper()
+			health, message := checkVGHealth(vgIssues, pvIssues, lvIssues, vg)
+			candidate := internal.LVMVolumeGroupCandidate{Health: health, Message: message}
+			require.NoError(t, d.UpdateLVMVolumeGroupByCandidate(ctx, lvg, candidate))
+			got := &v1alpha1.LVMVolumeGroup{}
+			require.NoError(t, d.cl.Get(ctx, client.ObjectKeyFromObject(lvg), got))
+			require.Len(t, got.Status.Conditions, 1)
+			require.Equal(t, internal.TypeVGReady, got.Status.Conditions[0].Type)
+			assert.Equal(t, want, got.Status.Conditions[0].Message)
+			return got.ResourceVersion
+		}
+		version := publish()
+		require.Equal(t, version, publish())
+		for range 100 {
+			health, message := checkVGHealth(vgIssues, pvIssues, lvIssues, vg)
+			require.Equal(t, internal.LVMVGHealthNonOperational, health)
+			require.Equal(t, want, message)
+		}
+		require.Equal(t, []string{"b", "a"}, removeDuplicates([]string{"b", "a", "b"}))
+	})
+
 	t.Run("getUsedSizeMiB_returns_usedSize_in_M", func(t *testing.T) {
 		size, err := resource.ParseQuantity("2Gi")
 		if err != nil {

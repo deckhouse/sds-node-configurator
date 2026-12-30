@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	errors2 "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -42,6 +43,21 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
+
+func TestStableBlockDeviceValidationMessages(t *testing.T) {
+	r := setupReconciler()
+	lvg := &v1alpha1.LVMVolumeGroup{}
+	bds := map[string]v1alpha1.BlockDevice{
+		"bd-b": {ObjectMeta: v1.ObjectMeta{Name: "bd-b"}},
+		"bd-a": {ObjectMeta: v1.ObjectMeta{Name: "bd-a"}},
+	}
+	for range 100 {
+		_, create := r.validateLVGForCreateFunc(t.Context(), lvg, bds)
+		_, update, _ := r.validateLVGForUpdateFunc(t.Context(), lvg, bds)
+		require.Equal(t, "BlockDevice bd-a is not consumable. BlockDevice bd-b is not consumable. ", create)
+		require.Equal(t, "BlockDevice bd-a is not consumable. ", update)
+	}
+}
 
 func TestLVMVolumeGroupWatcherCtrl(t *testing.T) {
 	ctx := context.Background()

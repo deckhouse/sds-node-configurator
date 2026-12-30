@@ -1945,8 +1945,8 @@ func checkVGHealth(vgIssues map[string]string, pvIssues map[string][]string, lvI
 	}
 
 	if lvIssue, exist := lvIssues[vg.VGName+vg.VGUUID]; exist {
-		for lvName, issue := range lvIssue {
-			issues = append(issues, fmt.Sprintf("%s: %s", lvName, issue))
+		for _, lvName := range slices.Sorted(maps.Keys(lvIssue)) {
+			issues = append(issues, fmt.Sprintf("%s: %s", lvName, lvIssue[lvName]))
 		}
 	}
 
@@ -1960,16 +1960,13 @@ func checkVGHealth(vgIssues map[string]string, pvIssues map[string][]string, lvI
 
 func removeDuplicates(strList []string) []string {
 	unique := make(map[string]struct{}, len(strList))
+	result := make([]string, 0, len(strList))
 
 	for _, str := range strList {
 		if _, ok := unique[str]; !ok {
 			unique[str] = struct{}{}
+			result = append(result, str)
 		}
-	}
-
-	result := make([]string, 0, len(unique))
-	for str := range unique {
-		result = append(result, str)
 	}
 	return result
 }
