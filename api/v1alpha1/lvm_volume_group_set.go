@@ -57,6 +57,8 @@ type LVMVolumeGroupSet struct {
 }
 
 // +k8s:deepcopy-gen=true
+// +kubebuilder:validation:XValidation:rule="self.strategy != 'PerBlockDevice' || !has(self.lvmVolumeGroupTemplate.fileDevices) || size(self.lvmVolumeGroupTemplate.fileDevices) == 0",message="fileDevices are forbidden with PerBlockDevice."
+// +kubebuilder:validation:XValidation:rule="self.strategy != 'PerBlockDevice' || size(self.lvmVolumeGroupTemplate.actualVGNameOnTheNode) <= 118",message="PerBlockDevice requires a Volume Group name prefix of at most 118 characters."
 type LVMVolumeGroupSetSpec struct {
 	// Node selector for nodes that will be used by LVMVolumeGroups.
 	// +crd-enricher:unset:x-kubernetes-map-type
@@ -72,8 +74,21 @@ type LVMVolumeGroupSetSpec struct {
 	NodeSelector *metav1.LabelSelector `json:"nodeSelector"`
 	// Common template for LVMVolumeGroup resources provided by the set.
 	LVGTemplate LVMVolumeGroupTemplate `json:"lvmVolumeGroupTemplate"`
-	// Strategy (rule) to provide LVMVolumeGroup resources by the set.
-	// +kubebuilder:validation:Enum=PerNode
+	// `PerNode` creates one LVMVolumeGroup per selected node.
+	// `PerBlockDevice` creates one per matching BlockDevice with `status.consumable: true`
+	// on those nodes. An empty `blockDeviceSelector: {}` selects all such devices.
+	// `PerBlockDevice` creates only one group for a shared LUN seen on several nodes
+	// with the same WWN (for partitions, both WWN and PartUUID must match).
+	// `fileDevices` are not supported with `PerBlockDevice`.
+	// Device selectors of different sets and groups must not overlap. If two groups
+	// claim a free disk, the agent applies the first one it processes and the second
+	// fails. Check the disk's owner and narrow the other selector to exclude that disk.
+	// If a device disappears, moves or stops matching, the group is retained unchanged
+	// and the set reports why in its `Ready` condition. Deleting the set preserves its groups.
+	// After moving and wiping a disk, verify that the old group is unused and delete it
+	// before reusing the disk on the new node.
+	// This field is immutable.
+	// +kubebuilder:validation:Enum=PerNode;PerBlockDevice
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="The strategy field is immutable."
 	Strategy string `json:"strategy"`
 }
@@ -104,7 +119,8 @@ type LVMVolumeGroupTemplate struct {
 	// Desired name of a Volume Group in LVMVolumeGroups. Must be unique for the node it is on.
 	//
 	// > This field is immutable.
-	// > Note that this Volume Group name will be common for every LVMVolumeGroup created by the set.
+	// PerNode uses this name unchanged. PerBlockDevice appends a hyphen and the last eight
+	// characters of the BlockDevice name; its prefix must be at most 118 characters.
 	// Must be a valid LVM Volume Group name: up to 127 characters from a-z, A-Z, 0-9, +, _, . and -, not starting with a hyphen, and other than `.` and `..`.
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="The actualVGNameOnTheNode field is immutable."
 	// +kubebuilder:validation:MinLength=1
@@ -184,8 +200,8 @@ type LVMVolumeGroupTemplateMeta struct {
 
 // +k8s:deepcopy-gen=true
 type LVMVolumeGroupSetStatus struct {
-	// Brief information about LVMVolumeGroups of the set: the ones it created that
-	// still exist and the one it keeps on each selected node.
+	// Groups managed by the set, including retained groups. With `PerBlockDevice`,
+	// each entry identifies the original device.
 	// +optional
 	CreatedLVGs []LVMVolumeGroupSetStatusLVG `json:"createdLVMVolumeGroups"`
 	// Current number of LVMVolumeGroups of the set.
@@ -235,4 +251,7 @@ type LVMVolumeGroupSetStatusLVG struct {
 	// Name of the node where the LVMVolumeGroup resource was created.
 	// +optional
 	NodeName string `json:"nodeName"`
+	// Name of the device backing this child; populated only for PerBlockDevice.
+	// +optional
+	BlockDeviceName string `json:"blockDeviceName,omitempty"`
 }

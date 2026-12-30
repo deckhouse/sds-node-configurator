@@ -776,7 +776,46 @@ Do neither for a Volume Group that belongs to another cluster.
 
 To create [LVMVolumeGroup](./cr.html#lvmvolumegroup) resources using [LVMVolumeGroupSet](./cr.html#lvmvolumegroupset), specify node selectors and a template for the created [LVMVolumeGroup](./cr.html#lvmvolumegroup) resources in the [LVMVolumeGroupSet](./cr.html#lvmvolumegroupset) specification.
 
-Only the `PerNode` strategy is supported: the controller creates one [LVMVolumeGroup](./cr.html#lvmvolumegroup) resource from the template for each node matching the selector.
+Choose `PerNode` for one group per selected node or `PerBlockDevice` for one group per disk. The strategy is immutable.
+
+### One group per disk
+
+For Ceph OSDs, label the data disks `example.com/use: osd`. The following set creates a separate group for each matching disk on the selected nodes. The OSD set can select the groups by the `example.com/role: osd` label copied from the template at creation. No thin pool is needed.
+
+```yaml
+apiVersion: storage.deckhouse.io/v1alpha1
+kind: LVMVolumeGroupSet
+metadata:
+  name: osd-disks
+spec:
+  strategy: PerBlockDevice
+  nodeSelector:
+    matchLabels:
+      example.com/storage: "true"
+  lvmVolumeGroupTemplate:
+    metadata:
+      labels:
+        example.com/role: osd
+    type: Local
+    actualVGNameOnTheNode: osd
+    blockDeviceSelector:
+      matchLabels:
+        example.com/use: osd
+```
+
+Only devices with `status.consumable: true` get new groups. **`blockDeviceSelector: {}` selects all such devices on the selected nodes.** Use a dedicated label to avoid taking unrelated disks. `fileDevices` are not supported.
+
+The VG name is `osd-` followed by the last eight characters of the BlockDevice name. The group selects that device by name. If the device disappears, moves or stops matching, the controller leaves the group unchanged and reports the reason in the set's `Ready` condition. Check `status.createdLVMVolumeGroups[].blockDeviceName` before resolving a conflict or a device rename. Deleting the set leaves the groups and their data in place.
+
+If several nodes see a shared LUN with the same WWN, `PerBlockDevice` creates only one group and reports the conflicting nodes in `Ready` (for partitions, both WWN and PartUUID must match). A serial number alone does not identify a disk across nodes. After moving and wiping a disk, verify that its old LVMVolumeGroup is unused and delete it before reusing the disk on the new node.
+
+If a disk disappears and a new device on the same node matches only its serial number, the set will not create a new group while the old one exists: restore the missing disk or verify that the old group and its data are no longer needed before deleting the group.
+
+A set created again under the same name does not take over the groups of the deleted one: it creates nothing on their disks and reports the conflict in `Ready`. The groups and their data keep working. The new set creates groups only for other disks.
+
+**Device selectors of different sets and groups must not overlap.** If two groups claim the same free disk, the first one the agent processes gets it. The second fails to apply. Creation time does not determine the order. The `PerBlockDevice` set reports the conflict in `Ready`. Check `status.lvmVolumeGroupName` on the BlockDevice, then narrow the other set's template selector or the manually created group's selector. If an unapplied group remains, verify that it has no VG or data before removing it. Deleting its set alone leaves the group in place.
+
+### One group per node
 
 Example [LVMVolumeGroupSet](./cr.html#lvmvolumegroupset) specification:
 
@@ -805,7 +844,7 @@ spec:
 
 The controller keeps the `thinPools`, `blockDeviceSelector` and `fileDevices` fields of the created resources in line with the template, and recreates a resource of the set that is deleted while its node still matches the selector. Deleting the set leaves its LVMVolumeGroup resources in place. The set carries a finalizer of the controller and goes only once the controller has stopped working on it, so no LVMVolumeGroup is created for a set after it is gone.
 
-The set takes over an LVMVolumeGroup it did not create when it finds one on its node for its `actualVGNameOnTheNode`. The exception is a resource labelled `storage.deckhouse.io/local-storage-class-uid` with a value other than the one in the set's template (or labelled while the template is not): it belongs to another LocalStorageClass, possibly one deleted and created again under the same name, and may hold its volumes. The set leaves it alone, creates nothing on that node and reports it with the `NotCreated` phase, naming the resource. Remove or relabel the resource to let the set take the node.
+`PerNode` can adopt an existing LVMVolumeGroup on the same node with the same `actualVGNameOnTheNode`. It skips groups created by `PerBlockDevice` and groups whose `storage.deckhouse.io/local-storage-class-uid` label differs from the template or is absent from the template. These groups may contain data even after their set or LocalStorageClass is deleted. `PerNode` creates nothing on that node and reports `NotCreated` with the group's name. Use a different VG name and disjoint device selectors.
 
 The `CURRENT LVG COUNT`, `DESIRED LVG COUNT` and `READY LVG COUNT` columns of `d8 k get lvgset` show how many LVMVolumeGroup resources the set has, how many nodes match the selector, and how many of the resources are in the `Ready` phase.
 

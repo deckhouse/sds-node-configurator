@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -69,6 +70,7 @@ func RunLVMVolumeGroupSetWatcher(
 	cl := mgr.GetClient()
 	apiReader := mgr.GetAPIReader()
 	recorder := newEventRecorder(mgr, LVMVolumeGroupSetCtrlName)
+	retries := workqueue.NewTypedItemExponentialFailureRateLimiter[string](cfg.ScanInterval, 5*time.Minute)
 
 	c, err := controller.New(LVMVolumeGroupSetCtrlName, mgr, controller.Options{
 		Reconciler: reconcile.Func(func(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
@@ -79,6 +81,7 @@ func RunLVMVolumeGroupSetWatcher(
 			err := cl.Get(ctx, request.NamespacedName, lvgSet)
 			if err != nil {
 				if errors.IsNotFound(err) {
+					retries.Forget(request.Name)
 					log.Warn(fmt.Sprintf("seems like the LVMVolumeGroupSet %s has been deleted. Stop the reconcile", lvgSet.Name))
 					return reconcile.Result{}, nil
 				}
@@ -87,15 +90,19 @@ func RunLVMVolumeGroupSetWatcher(
 				return reconcile.Result{}, err
 			}
 
+			previous := lvgSet.Status.Reason
+			if lvgSet.Status.ObservedGeneration != lvgSet.Generation {
+				retries.Forget(request.Name)
+			}
 			shouldRequeue, err := reconcileLVMVolumeGroupSet(ctx, cl, apiReader, recorder, log, metrics, lvgSet)
 			if err != nil {
 				log.Error(fmt.Sprintf("unable to reconcile the LVMVolumeGroupSet %s", lvgSet.Name), logger.Err(err))
 				return reconcile.Result{}, err
 			}
 
-			if shouldRequeue {
-				log.Warn(fmt.Sprintf("the LVMVolumeGroupSet %s request should be requeued in %s", lvgSet.Name, cfg.ScanInterval.String()))
-				return reconcile.Result{RequeueAfter: cfg.ScanInterval}, nil
+			if after := lvgSetRetryAfter(retries, lvgSet, previous, shouldRequeue, cfg.ScanInterval); after > 0 {
+				log.Warn(fmt.Sprintf("the LVMVolumeGroupSet %s request should be requeued in %s", lvgSet.Name, after))
+				return reconcile.Result{RequeueAfter: after}, nil
 			}
 
 			log.Info(fmt.Sprintf("successfully reconciled the request of the LVMVolumeGroupSet %s", request.Name))
@@ -107,7 +114,24 @@ func RunLVMVolumeGroupSetWatcher(
 		return err
 	}
 
-	err = c.Watch(source.Kind(mgr.GetCache(), &v1alpha1.LVMVolumeGroupSet{}, handler.TypedFuncs[*v1alpha1.LVMVolumeGroupSet, reconcile.Request]{
+	return watchLVGSetResources(c, mgr.GetCache(), cl, log)
+}
+
+func lvgSetRetryAfter(retries workqueue.TypedRateLimiter[string], set *v1alpha1.LVMVolumeGroupSet, previous string, retry bool, interval time.Duration) time.Duration {
+	if !retry || previous != set.Status.Reason {
+		retries.Forget(set.Name)
+	}
+	if !retry {
+		return 0
+	}
+	if set.Spec.Strategy == strategyPerBlockDevice {
+		return retries.When(set.Name)
+	}
+	return interval
+}
+
+func watchLVGSetResources(c interface{ Watch(source.Source) error }, informerCache cache.Cache, cl client.Client, log logger.Logger) error {
+	err := c.Watch(source.Kind(informerCache, &v1alpha1.LVMVolumeGroupSet{}, handler.TypedFuncs[*v1alpha1.LVMVolumeGroupSet, reconcile.Request]{
 		CreateFunc: func(_ context.Context, e event.TypedCreateEvent[*v1alpha1.LVMVolumeGroupSet], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			log := log.Named("create")
 
@@ -116,7 +140,7 @@ func RunLVMVolumeGroupSetWatcher(
 			q.Add(request)
 			log.Info(fmt.Sprintf("CreateFunc added a request for the LVMVolumeGroupSet %s to the Reconcilers queue", e.Object.GetName()))
 		},
-		UpdateFunc: func(_ context.Context, e event.TypedUpdateEvent[*v1alpha1.LVMVolumeGroupSet], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+		UpdateFunc: func(ctx context.Context, e event.TypedUpdateEvent[*v1alpha1.LVMVolumeGroupSet], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			log := log.Named("update")
 
 			log.Info(fmt.Sprintf("UpdateFunc got a update event for the LVMVolumeGroupSet %s", e.ObjectNew.GetName()))
@@ -127,7 +151,15 @@ func RunLVMVolumeGroupSetWatcher(
 
 			request := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: e.ObjectNew.GetNamespace(), Name: e.ObjectNew.GetName()}}
 			q.Add(request)
+			if e.ObjectNew.Spec.Strategy == strategyPerNode {
+				addRequests(q, setsWaitingForPerNode(ctx, cl, log, e.ObjectNew.Name))
+			}
 			log.Info(fmt.Sprintf("UpdateFunc added a request for the LVMVolumeGroupSet %s to the Reconcilers queue", e.ObjectNew.Name))
+		},
+		DeleteFunc: func(ctx context.Context, e event.TypedDeleteEvent[*v1alpha1.LVMVolumeGroupSet], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if e.Object.Spec.Strategy == strategyPerNode {
+				addRequests(q, setsWaitingForPerNode(ctx, cl, log, e.Object.Name))
+			}
 		},
 	}))
 	if err != nil {
@@ -135,7 +167,7 @@ func RunLVMVolumeGroupSetWatcher(
 		return err
 	}
 
-	err = c.Watch(source.Kind(mgr.GetCache(), &v1alpha1.LVMVolumeGroup{},
+	err = c.Watch(source.Kind(informerCache, &v1alpha1.LVMVolumeGroup{},
 		handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup) []reconcile.Request {
 			return lvgSetRequestsForLVG(ctx, cl, log, lvg)
 		}),
@@ -150,7 +182,11 @@ func RunLVMVolumeGroupSetWatcher(
 		return err
 	}
 
-	err = c.Watch(source.Kind(mgr.GetCache(), &v1.Node{}, handler.TypedFuncs[*v1.Node, reconcile.Request]{
+	if err := watchLVGSetBlockDevices(c, informerCache, cl, log); err != nil {
+		return err
+	}
+
+	err = c.Watch(source.Kind(informerCache, &v1.Node{}, handler.TypedFuncs[*v1.Node, reconcile.Request]{
 		CreateFunc: func(ctx context.Context, e event.TypedCreateEvent[*v1.Node], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			addRequests(q, lvgSetRequestsForNodeLabels(ctx, cl, log, e.Object.Labels))
 		},
@@ -246,6 +282,8 @@ func shouldLVGSetWatcherReconcileLVGUpdateEvent(oldLVG, newLVG *v1alpha1.LVMVolu
 	// The class label decides which set a group belongs to (ownedByAnotherClass),
 	// and labels do not move the generation.
 	return oldLVG.Generation != newLVG.Generation || oldLVG.Status.Phase != newLVG.Status.Phase ||
+		oldLVG.Annotations[lvgSetUIDAnnotation] != newLVG.Annotations[lvgSetUIDAnnotation] ||
+		oldLVG.Labels[lvgSetBlockDeviceLabel] != newLVG.Labels[lvgSetBlockDeviceLabel] ||
 		oldMarked != newMarked || oldUID != newUID
 }
 
@@ -261,7 +299,8 @@ func lvgSetRequestsForLVG(ctx context.Context, cl client.Client, log logger.Logg
 
 	var requests []reconcile.Request
 	for _, lvgSet := range lvgSets.Items {
-		if lvgSet.Spec.LVGTemplate.ActualVGNameOnTheNode == lvg.Spec.ActualVGNameOnTheNode {
+		if (lvgSet.Spec.Strategy == strategyPerBlockDevice && affectsBlockDeviceSet(&lvgSet, lvg)) ||
+			(lvgSet.Spec.Strategy != strategyPerBlockDevice && lvgSet.Spec.LVGTemplate.ActualVGNameOnTheNode == lvg.Spec.ActualVGNameOnTheNode) {
 			requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Name: lvgSet.Name}})
 		}
 	}
@@ -290,6 +329,10 @@ func reconcileLVMVolumeGroupSet(ctx context.Context, cl client.Client, lvgReader
 		if err != nil {
 			return false, err
 		}
+	}
+
+	if lvgSet.Spec.Strategy == strategyPerBlockDevice {
+		return reconcileLVGSetPerBlockDevice(ctx, cl, lvgReader, recorder, log, metrics, lvgSet)
 	}
 
 	log.Debug(fmt.Sprintf("tries to get nodes by the LVMVolumeGroupSet %s nodeSelector", lvgSet.Name))
@@ -338,11 +381,7 @@ func reconcileLVMVolumeGroupSet(ctx context.Context, cl client.Client, lvgReader
 	log.Debug(fmt.Sprintf("successfully provided LVMVolumeGroups by the LVMVolumeGroupSet %s", lvgSet.Name))
 
 	if len(conflicts) > 0 {
-		// A group of another LocalStorageClass sits where the set would keep
-		// its own. It is left alone, and nothing is created next to it: the agent
-		// would refuse a second LVMVolumeGroup for the same Volume Group anyway.
-		// Only a human can tell which of the two is meant to be there.
-		reason := "LVMVolumeGroups of another LocalStorageClass are where the set keeps its own, and are not taken over: " + strings.Join(conflicts, "; ")
+		reason := "LVMVolumeGroups already managed by another LocalStorageClass or a PerBlockDevice set are not taken over: " + strings.Join(conflicts, "; ")
 		log.Warn(fmt.Sprintf("the LVMVolumeGroupSet %s: %s", lvgSet.Name, reason))
 		return false, updateLVMVolumeGroupSetPhaseIfNeeded(ctx, cl, lvgReader, recorder, log, lvgSet, phaseNotCreated, reason)
 	}
@@ -356,8 +395,7 @@ func reconcileLVMVolumeGroupSet(ctx context.Context, cl client.Client, lvgReader
 }
 
 // provideLVMVolumeGroupsBySet brings the set's LVMVolumeGroups in line with it
-// and returns, one per node, the groups of another LocalStorageClass it found
-// where it keeps its own (see ownedByAnotherClass).
+// and returns the groups the set must not take over.
 func provideLVMVolumeGroupsBySet(ctx context.Context, cl client.Client, lvgReader client.Reader, log logger.Logger, metrics monitoring.Metrics, lvgSet *v1alpha1.LVMVolumeGroupSet, nodes map[string]v1.Node) ([]string, error) {
 	//nolint:gocritic
 	switch lvgSet.Spec.Strategy {
@@ -406,9 +444,12 @@ func provideLVMVolumeGroupsPerNode(ctx context.Context, cl client.Client, lvgRea
 			}
 			continue
 		}
-		if foreign := findLVGOfAnotherClass(configuredLVG, currentLVGs); foreign != nil {
-			conflicts = append(conflicts, fmt.Sprintf("%s on the node %s (local-storage-class-uid %q)",
-				foreign.Name, nodeName, foreign.Labels[v1alpha1.LocalStorageClassUIDLabel]))
+		if foreign := findForeignLVG(configuredLVG, currentLVGs); foreign != nil {
+			owner := fmt.Sprintf("local-storage-class-uid %q", foreign.Labels[v1alpha1.LocalStorageClassUIDLabel])
+			if uid := foreign.Annotations[lvgSetUIDAnnotation]; uid != "" {
+				owner = fmt.Sprintf("PerBlockDevice set UID %q, BlockDevice %s", uid, foreign.Labels[lvgSetBlockDeviceLabel])
+			}
+			conflicts = append(conflicts, fmt.Sprintf("%s on the node %s (%s)", foreign.Name, nodeName, owner))
 			continue
 		}
 
@@ -435,10 +476,10 @@ func provideLVMVolumeGroupsPerNode(ctx context.Context, cl client.Client, lvgRea
 
 // matchConfiguredLVGWithExistingOne finds the LVMVolumeGroup the set keeps where
 // lvg is configured: on its node, for its Volume Group, and not of another
-// LocalStorageClass.
+// LocalStorageClass or a PerBlockDevice set.
 func matchConfiguredLVGWithExistingOne(lvg *v1alpha1.LVMVolumeGroup, lvgs map[string]v1alpha1.LVMVolumeGroup) *v1alpha1.LVMVolumeGroup {
 	for _, l := range lvgs {
-		if sameVolumeGroup(&l, lvg) && !ownedByAnotherClass(&l, lvg.Labels) {
+		if sameVolumeGroup(&l, lvg) && !foreignToPerNode(&l, lvg.Labels) {
 			return &l
 		}
 	}
@@ -446,12 +487,14 @@ func matchConfiguredLVGWithExistingOne(lvg *v1alpha1.LVMVolumeGroup, lvgs map[st
 	return nil
 }
 
-// findLVGOfAnotherClass finds an LVMVolumeGroup where lvg is configured that
-// belongs to another LocalStorageClass.
-func findLVGOfAnotherClass(lvg *v1alpha1.LVMVolumeGroup, lvgs map[string]v1alpha1.LVMVolumeGroup) *v1alpha1.LVMVolumeGroup {
+func foreignToPerNode(group *v1alpha1.LVMVolumeGroup, setLabels map[string]string) bool {
+	return group.Annotations[lvgSetUIDAnnotation] != "" || ownedByAnotherClass(group, setLabels)
+}
+
+func findForeignLVG(lvg *v1alpha1.LVMVolumeGroup, lvgs map[string]v1alpha1.LVMVolumeGroup) *v1alpha1.LVMVolumeGroup {
 	for _, name := range slices.Sorted(maps.Keys(lvgs)) {
 		l := lvgs[name]
-		if sameVolumeGroup(&l, lvg) && ownedByAnotherClass(&l, lvg.Labels) {
+		if sameVolumeGroup(&l, lvg) && foreignToPerNode(&l, lvg.Labels) {
 			return &l
 		}
 	}
@@ -579,7 +622,7 @@ func setLVMVolumeGroupSetLVGs(lvgSet *v1alpha1.LVMVolumeGroupSet, lvgs map[strin
 			if _, onNode := existingNodes[lvg.Spec.Local.NodeName]; !onNode {
 				continue
 			}
-			if ownedByAnotherClass(&lvg, lvgSet.Spec.LVGTemplate.Metadata.Labels) {
+			if foreignToPerNode(&lvg, lvgSet.Spec.LVGTemplate.Metadata.Labels) {
 				continue
 			}
 			listed = append(listed, v1alpha1.LVMVolumeGroupSetStatusLVG{

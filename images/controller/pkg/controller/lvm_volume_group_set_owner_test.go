@@ -58,7 +58,7 @@ func TestMatchConfiguredLVGWithExistingOneKeepsToItsClass(t *testing.T) {
 
 	foreign := lvgOfClass("old", "lsc-3fa9c0d27e", "uid-old")
 	assert.Nil(t, matchConfiguredLVGWithExistingOne(configured, lvgsByName(foreign)), "a group of another class is not taken over")
-	assert.Equal(t, "old", findLVGOfAnotherClass(configured, lvgsByName(foreign)).Name)
+	assert.Equal(t, "old", findForeignLVG(configured, lvgsByName(foreign)).Name)
 
 	unmarked := lvgOfClass("plain", "lsc-3fa9c0d27e", "")
 	assert.Equal(t, "plain", matchConfiguredLVGWithExistingOne(configured, lvgsByName(unmarked)).Name, "an unmarked group is matched as before")
