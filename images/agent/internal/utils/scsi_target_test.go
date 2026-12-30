@@ -119,6 +119,14 @@ func TestSCSITargetOf_ISCSI(t *testing.T) {
 	assert.Equal(t, testIQN, got)
 }
 
+func TestSCSITargetOf_EscapedBlockName(t *testing.T) {
+	f := withFakeSCSISysfs(t)
+	f.iscsiDisk("cciss!c0d0", "session1", testIQN)
+	got, err := SCSITargetOf("/dev/cciss/c0d0")
+	require.NoError(t, err)
+	assert.Equal(t, testIQN, got)
+}
+
 func TestSCSITargetOf_FibreChannel(t *testing.T) {
 	f := withFakeSCSISysfs(t)
 	f.fcDisk("sdc", "rport-3:0-2", "0x500A0981891B8DC5")

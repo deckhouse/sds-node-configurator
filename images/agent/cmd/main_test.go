@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -31,10 +32,28 @@ import (
 	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/controller"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/mock_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
+
+func TestFilterDiscoveryWaitsForScannerCache(t *testing.T) {
+	calls := 0
+	onScan, onFilter := afterFirstScan(func(context.Context) (controller.Result, error) {
+		calls++
+		return controller.Result{}, nil
+	})
+	_, err := onFilter(t.Context())
+	assert.NoError(t, err)
+	assert.Zero(t, calls)
+	_, err = onScan(t.Context())
+	assert.NoError(t, err)
+	assert.Equal(t, 1, calls)
+	_, err = onFilter(t.Context())
+	assert.NoError(t, err)
+	assert.Equal(t, 2, calls)
+}
 
 const (
 	reattachNode    = "node-0"

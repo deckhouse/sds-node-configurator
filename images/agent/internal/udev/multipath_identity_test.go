@@ -51,7 +51,8 @@ func TestDMUUIDFallback(t *testing.T) {
 			event["DM_UUID"] = "mpath-3600"
 		}
 		require.NoError(t, dm.HandleEvent("add", event))
-		snapshot, errs := dm.Snapshot(nil)
+		snapshot, errs, unknown := dm.Snapshot(nil)
+		require.Empty(t, unknown)
 		require.Empty(t, errs)
 		require.Len(t, snapshot, 1)
 		require.Equal(t, kind, snapshot[0].Type)
@@ -130,7 +131,8 @@ func TestMultipath3PARIdentity(t *testing.T) {
 			"DM_NAME": lun.alias, "DM_UUID": "mpath-" + lun.wwid, "ID_FS_TYPE": internal.LVMFSType,
 		}))
 	}
-	snapshot, errs := dm.Snapshot(nil)
+	snapshot, errs, unknown := dm.Snapshot(nil)
+	require.Empty(t, unknown)
 	require.Empty(t, errs)
 	normalized := slices.Clone(decoded)
 	for i := range normalized {

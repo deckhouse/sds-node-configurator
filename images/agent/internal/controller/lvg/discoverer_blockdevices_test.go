@@ -311,6 +311,35 @@ func TestLVMVolumeGroupDiscoverReconcile_UnreportedBlockDeviceKeepsStatusNodes(t
 	assert.Contains(t, cond.Message, "out of date", "and warn that the kept status.nodes is stale")
 }
 
+func TestIncompleteDeviceScanRetainsPreviouslyNamedPV(t *testing.T) {
+	ctx := t.Context()
+	cl := test_utils.NewFakeClient(&v1alpha1.LVMVolumeGroup{})
+	lvg := bdRaceLVG()
+	lvg.Status.Nodes[0].Devices = append(lvg.Status.Nodes[0].Devices, v1alpha1.LVMVolumeGroupDevice{
+		Path: "/dev/sdd", BlockDevice: "bd-sdd", PVUuid: "pv-uuid-sdd",
+	})
+	require.NoError(t, cl.Create(ctx, lvg))
+	require.NoError(t, cl.Status().Update(ctx, lvg))
+	require.NoError(t, cl.Create(ctx, bdRaceBlockDevice(true)))
+	c := bdRaceCache(t)
+	c.StoreDeviceScan(nil, bytes.Buffer{}, true)
+	pvs, _ := c.GetPVs()
+	c.StorePVs(append(pvs, internal.PVData{PVName: "/dev/sdd", VGName: bdRaceVGName, VGUuid: bdRaceVGUUID, PVUuid: "pv-uuid-sdd"}), bytes.Buffer{})
+	d := bdRaceDiscoverer(t, cl, UncachedReader{Reader: cl}, c)
+	d.commands.(*mock_utils.MockCommands).EXPECT().GetLoopBackingFile(gomock.Any(), "/dev/sdd").
+		Return("losetup -O BACK-FILE", internal.LoopBackingFile{}, nil).AnyTimes()
+	d.LVMVolumeGroupDiscoverReconcile(ctx)
+	var got v1alpha1.LVMVolumeGroup
+	require.NoError(t, cl.Get(ctx, client.ObjectKey{Name: lvg.Name}, &got))
+	require.Equal(t, lvg.Status.Nodes, got.Status.Nodes)
+	require.Equal(t, internal.ReasonScanFailed, bdRaceVGReadyCondition(t, got).Reason)
+	c.StoreDevices(nil, bytes.Buffer{})
+	d.LVMVolumeGroupDiscoverReconcile(ctx)
+	require.NoError(t, cl.Get(ctx, client.ObjectKey{Name: lvg.Name}, &got))
+	require.Len(t, got.Status.Nodes[0].Devices, 1)
+	require.Equal(t, internal.ReasonBlockDeviceNotFound, bdRaceVGReadyCondition(t, got).Reason)
+}
+
 // One unnamed PV out of several is a different case: the node entry survives, so
 // there is no reason to hold back what is known. A Volume Group may legitimately
 // contain a PV that never gets a BlockDevice — one under the minimum size, or one a

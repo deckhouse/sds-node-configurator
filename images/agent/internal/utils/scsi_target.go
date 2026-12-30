@@ -66,7 +66,7 @@ var (
 // as one without a target: that would offer a LUN of a target a CSI driver owns
 // as an ordinary disk.
 func SCSITargetOf(kName string) (string, error) {
-	identities, err := scsiTargetsOf(strings.TrimPrefix(kName, "/dev/"), scsiTargetStackDepth)
+	identities, err := scsiTargetsOf(SysfsBlockName(kName), scsiTargetStackDepth)
 	if err != nil {
 		return "", err
 	}

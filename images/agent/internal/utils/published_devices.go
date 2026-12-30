@@ -135,7 +135,8 @@ func NewPublishedBlockDevices(kNames ...string) PublishedBlockDevices {
 		if kName == "" {
 			continue
 		}
-		out.add(path.Base(kName), "/dev/"+path.Base(kName))
+		kName = strings.TrimPrefix(kName, "/dev/")
+		out.add(kName, "/dev/"+kName)
 	}
 	out.finish()
 	return out
@@ -178,6 +179,9 @@ func (p PublishedBlockDevices) Has(name string) bool {
 		return false
 	}
 	if _, ok := p.paths[name]; ok {
+		return true
+	}
+	if _, ok := p.kNames[name]; ok {
 		return true
 	}
 	_, ok := p.kNames[path.Base(name)]
@@ -429,7 +433,7 @@ func kernelName(major, minor uint32) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return path.Base(target), nil
+	return BlockNameFromSysfs(path.Base(target)), nil
 }
 
 // deviceAliases lists the spellings under which the device list and the PV list
@@ -439,7 +443,7 @@ func kernelName(major, minor uint32) (string, error) {
 // ask with whatever spelling their listing used; the lvm filter itself needs one
 // of them only (RejectPaths).
 func deviceAliases(kName string) []string {
-	dir := filepath.Join(sysClassBlockPath, kName)
+	dir := filepath.Join(sysClassBlockPath, SysfsBlockName(kName))
 	out := []string{"/dev/" + kName}
 
 	if raw, err := os.ReadFile(filepath.Join(dir, "dev")); err == nil {
@@ -461,7 +465,7 @@ func deviceAliases(kName string) []string {
 // kpartx partition of a multipath map and a guest's Logical Volume still mapped
 // on the host both appear.
 func sysfsDescendants(kName string) []string {
-	dir := filepath.Join(sysClassBlockPath, kName)
+	dir := filepath.Join(sysClassBlockPath, SysfsBlockName(kName))
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
@@ -473,12 +477,12 @@ func sysfsDescendants(kName string) []string {
 			continue
 		}
 		if _, err := os.Stat(filepath.Join(dir, entry.Name(), "partition")); err == nil {
-			out = append(out, entry.Name())
+			out = append(out, BlockNameFromSysfs(entry.Name()))
 		}
 	}
 	if holders, err := os.ReadDir(filepath.Join(dir, "holders")); err == nil {
 		for _, holder := range holders {
-			out = append(out, holder.Name())
+			out = append(out, BlockNameFromSysfs(holder.Name()))
 		}
 	}
 	return out

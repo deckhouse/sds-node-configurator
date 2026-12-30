@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,18 +32,20 @@ import (
 	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/config"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/controller"
-	"github.com/deckhouse/sds-node-configurator/images/agent/internal/throttler"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/udev"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/udev/crawler"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
 type listenRun struct {
-	events  chan netlink.UEvent
-	quit    chan struct{}
-	done    chan error
-	fills   atomic.Int32
-	passes  atomic.Int32
-	skipped atomic.Int32
+	events        chan netlink.UEvent
+	errs          chan error
+	reconnected   chan struct{}
+	stopListening context.CancelFunc
+	done          chan error
+	fills         atomic.Int32
+	passes        atomic.Int32
+	skipped       atomic.Int32
 }
 
 func startListen(t *testing.T, rescan time.Duration, fill func(n int32) error) *listenRun {
@@ -52,23 +55,41 @@ func startListen(t *testing.T, rescan time.Duration, fill func(n int32) error) *
 
 func startListenWith(t *testing.T, s *scanner, cfg config.Config, fill func(n int32) error) *listenRun {
 	t.Helper()
+	return startListenWithLogger(t, s, cfg, logger.NewNop(), fill)
+}
+
+func startListenWithLogger(t *testing.T, s *scanner, cfg config.Config, log logger.Logger, fill func(n int32) error) *listenRun {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
 	r := &listenRun{
-		events: make(chan netlink.UEvent),
-		quit:   make(chan struct{}),
-		done:   make(chan error, 1),
+		events:        make(chan netlink.UEvent),
+		errs:          make(chan error),
+		reconnected:   make(chan struct{}, 1),
+		stopListening: cancel,
+		done:          make(chan error, 1),
 	}
 	s.debounce = 10 * time.Millisecond
 	s.onForeignLoopEvent = func() { r.skipped.Add(1) }
+	if s.crawl == nil {
+		s.crawl = func(context.Context) ([]crawler.Device, error) { return []crawler.Device{}, nil }
+	}
 	go func() {
+		var previous context.Context
 		r.done <- s.listen(
-			context.Background(),
-			logger.NewNop(),
+			ctx,
+			log,
 			cfg,
-			throttler.New(time.Hour),
-			r.events,
-			make(chan error),
-			r.quit,
-			func() chan struct{} { return r.quit },
+			&sync.Once{},
+			func(monitorCtx context.Context) (<-chan netlink.UEvent, <-chan error, error) {
+				if previous != nil {
+					<-previous.Done()
+					close(r.events)
+					r.events = make(chan netlink.UEvent)
+					r.reconnected <- struct{}{}
+				}
+				previous = monitorCtx
+				return r.events, r.errs, nil
+			},
 			func() error { return fill(r.fills.Add(1)) },
 			func(context.Context) (controller.Result, error) {
 				r.passes.Add(1)
@@ -81,10 +102,10 @@ func startListenWith(t *testing.T, s *scanner, cfg config.Config, fill func(n in
 
 func (r *listenRun) stop(t *testing.T) {
 	t.Helper()
-	close(r.quit)
+	r.stopListening()
 	select {
 	case err := <-r.done:
-		require.Error(t, err)
+		require.NoError(t, err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("listen did not return after quit")
 	}

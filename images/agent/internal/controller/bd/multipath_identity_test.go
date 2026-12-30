@@ -444,7 +444,7 @@ func TestMultipath3PARPartitions(t *testing.T) {
 					{PVName: devices[3].Name, PVUuid: "pv-b", VGName: "group", VGUuid: "vg", VGTags: tags},
 				}, bytes.Buffer{})
 			}
-			candidates, _, err := d.getBlockDeviceCandidates()
+			candidates, _, err := d.getBlockDeviceCandidates(devices)
 			require.NoError(t, err)
 			require.Len(t, candidates, 2)
 			require.NotEqual(t, candidates[0].Name, candidates[1].Name)

@@ -177,7 +177,8 @@ func (d *Discoverer) blockDeviceReconcile(ctx context.Context) (bool, error) {
 
 	log.Info("START reconcile of block devices")
 
-	candidates, unresolved, err := d.getBlockDeviceCandidates()
+	devices, _, incomplete := d.sdsCache.GetDeviceScan()
+	candidates, unresolved, err := d.getBlockDeviceCandidates(devices)
 	if err != nil {
 		d.log.Error("unable to get block device candidates", logger.Err(err))
 		return true, fmt.Errorf("getting block device candidates: %w", err)
@@ -210,7 +211,8 @@ func (d *Discoverer) blockDeviceReconcile(ctx context.Context) (bool, error) {
 	}
 
 	blockDevicesToDelete := make([]*v1alpha1.BlockDevice, 0, len(candidates))
-	withheld := d.resolveMultipathNames(ctx, candidates, apiBlockDevices, unresolved) || unresolved
+	// An unreadable device may own a legacy name that another map claims.
+	withheld := d.resolveMultipathNames(ctx, candidates, apiBlockDevices, unresolved || incomplete) || unresolved
 
 	// create new API devices
 	runBlockDeviceControllerLog := d.log
@@ -301,8 +303,13 @@ func (d *Discoverer) blockDeviceReconcile(ctx context.Context) (bool, error) {
 		delete(apiBlockDevices, name)
 		log.Info(fmt.Sprintf("device deleted, name: %s", name))
 	}
-	// delete api device if device no longer exists, but we still have its api resource
-	d.removeDeprecatedAPIDevices(ctx, candidates, apiBlockDevices)
+	// A disk without a readable identity may match any absent resource.
+	// This also defers Missing escalation and garbage collection.
+	if incomplete {
+		d.publishMissingBlockDevices(apiBlockDevices)
+	} else {
+		d.removeDeprecatedAPIDevices(ctx, candidates, apiBlockDevices)
+	}
 
 	log.Info("END reconcile of block devices")
 	d.metrics.ReconcileDuration(DiscovererName).Observe(d.metrics.GetEstimatedTimeInSeconds(reconcileStart))
@@ -420,11 +427,10 @@ func (d *Discoverer) markBlockDeviceMissing(ctx context.Context, device v1alpha1
 	return nil
 }
 
-func (d *Discoverer) getBlockDeviceCandidates() ([]internal.BlockDeviceCandidate, bool, error) {
+func (d *Discoverer) getBlockDeviceCandidates(devices []internal.Device) ([]internal.BlockDeviceCandidate, bool, error) {
 	log := d.log
 
 	var candidates []internal.BlockDeviceCandidate
-	devices, _ := d.sdsCache.GetDevices()
 	if len(devices) == 0 {
 		log.Debug("no devices found, returns empty candidates")
 		return candidates, false, nil
@@ -1162,10 +1168,11 @@ func readSerialBlockDevice(deviceName string, isMdRaid bool) (string, error) {
 	if len(deviceName) < 6 {
 		return "", fmt.Errorf("device name is too short")
 	}
-	strPath := fmt.Sprintf("/sys/block/%s/serial", deviceName[5:])
+	sysName := utils.SysfsBlockName(deviceName)
+	strPath := fmt.Sprintf("/sys/block/%s/serial", sysName)
 
 	if isMdRaid {
-		strPath = fmt.Sprintf("/sys/block/%s/md/uuid", deviceName[5:])
+		strPath = fmt.Sprintf("/sys/block/%s/md/uuid", sysName)
 	}
 
 	serial, err := os.ReadFile(strPath)

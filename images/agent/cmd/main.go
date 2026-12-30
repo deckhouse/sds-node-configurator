@@ -23,6 +23,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	goruntime "runtime"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -288,6 +289,10 @@ func run() int {
 		controller.DiscoveryPassName,
 		controller.DiscoverInOrder(rediscoverBlockDevices, rediscoverLVGs, lostVolumes.Discover),
 	)
+	onScan, onFilter := discover, discover
+	if cfgParams.Features.NetlinkBlockDeviceDiscovery {
+		onScan, onFilter = afterFirstScan(discover)
+	}
 
 	err = controller.AddReconciler(
 		mgr,
@@ -296,7 +301,7 @@ func run() int {
 			mgr.GetClient(),
 			log,
 			metrics,
-			discover,
+			onFilter,
 			bdf.ReconcilerConfig{
 				NodeName: cfgParams.NodeName,
 				Loglevel: cfgParams.Loglevel,
@@ -368,7 +373,7 @@ func run() int {
 			*cfgParams,
 			sdsCache,
 			metrics,
-			discover,
+			onScan,
 		); err != nil {
 			log.Error("unable to run scanner", logger.Err(err))
 			os.Exit(1)
@@ -436,6 +441,25 @@ func run() int {
 
 	log.Info("successfully starts the manager")
 	return 0
+}
+
+type discoveryPass func(context.Context) (controller.Result, error)
+
+// BlockDeviceFilter can fire on startup before the scanner has filled the
+// cache. The first scanner pass already reads all current filters.
+func afterFirstScan(discover discoveryPass) (onScan, onFilter discoveryPass) {
+	var ready atomic.Bool
+	onScan = func(ctx context.Context) (controller.Result, error) {
+		ready.Store(true)
+		return discover(ctx)
+	}
+	onFilter = func(ctx context.Context) (controller.Result, error) {
+		if !ready.Load() {
+			return controller.Result{}, nil
+		}
+		return discover(ctx)
+	}
+	return onScan, onFilter
 }
 
 // reattachFileDevicesAtStartup re-establishes the loop mappings of every managed

@@ -20,14 +20,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
-	"github.com/pilebones/go-udev/crawler"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/udev/crawler"
 )
 
 func newTestDeviceMap(sysfs *SysFSDataProvider) *DeviceMap {
@@ -206,6 +210,11 @@ func TestAll_EmptyMap(t *testing.T) {
 
 // ================== FillFromCrawler ==================
 
+func fillFromDevices(ctx context.Context, dm *DeviceMap, devices []crawler.Device) error {
+	_, err := dm.FillFromCrawler(ctx, func(context.Context) ([]crawler.Device, error) { return devices, nil })
+	return err
+}
+
 func TestFillFromCrawler_ReplacesAll(t *testing.T) {
 	dm := NewDeviceMap("/nonexistent")
 	require.NoError(t, dm.HandleEvent("add", makeEnv("8", "99", "old")))
@@ -214,7 +223,7 @@ func TestFillFromCrawler_ReplacesAll(t *testing.T) {
 		{KObj: "/devices/pci/block/sda", Env: makeEnv("8", "0", "sda")},
 		{KObj: "/devices/pci/block/sdb", Env: makeEnv("8", "16", "sdb")},
 	}
-	err := dm.FillFromCrawler(context.Background(), devices)
+	err := fillFromDevices(t.Context(), dm, devices)
 	assert.Equal(t, 2, dm.Len(), "old device replaced by crawler results")
 
 	_, hasOld := dm.All()["8:99"]
@@ -223,23 +232,89 @@ func TestFillFromCrawler_ReplacesAll(t *testing.T) {
 	assert.NoError(t, err, "missing udev DB files (ErrNotExist) are silently ignored")
 }
 
-func TestFillFromCrawler_SkipsBadDevices(t *testing.T) {
+func TestFillFromCrawler_MalformedDeviceDoesNotHideHealthyDisk(t *testing.T) {
 	dm := NewDeviceMap("/nonexistent")
+	require.NoError(t, dm.HandleEvent("add", makeEnv("8", "16", "bad")))
 	devices := []crawler.Device{
 		{KObj: "/devices/block/sda", Env: makeEnv("8", "0", "sda")},
 		{KObj: "/devices/block/bad", Env: map[string]string{"DEVNAME": "bad"}},
 	}
-	err := dm.FillFromCrawler(context.Background(), devices)
-	assert.Equal(t, 1, dm.Len())
-	assert.Error(t, err, "parse error for bad device expected")
+	require.NoError(t, fillFromDevices(t.Context(), dm, devices))
+	assert.Len(t, dm.All(), 2)
+	assert.Contains(t, dm.unknown["name:bad"], "MAJOR")
+	require.NoError(t, dm.HandleEvent("remove", makeEnv("8", "16", "bad")))
+	assert.Empty(t, dm.unknown)
+	assert.NotContains(t, dm.All(), "8:16")
 }
 
 func TestFillFromCrawler_NilReturnsError(t *testing.T) {
 	dm := NewDeviceMap("/nonexistent")
 	require.NoError(t, dm.HandleEvent("add", makeEnv("8", "0", "sda")))
-	err := dm.FillFromCrawler(context.Background(), nil)
+	err := fillFromDevices(t.Context(), dm, nil)
 	assert.Error(t, err, "nil devices must be rejected")
 	assert.Equal(t, 1, dm.Len(), "map must not be wiped on nil input")
+}
+
+func TestUnreadableDeviceDuringRefresh(t *testing.T) {
+	for _, action := range []string{"remove", "change", "crawl"} {
+		t.Run(action, func(t *testing.T) {
+			db := t.TempDir()
+			dm := NewDeviceMap(db)
+			old := makeEnv("8", "16", "sdb")
+			old["ID_SERIAL_SHORT"] = "previous"
+			require.NoError(t, dm.HandleEvent("add", old))
+			bad := filepath.Join(db, "b8:16")
+			require.NoError(t, os.Mkdir(bad, 0o755))
+			devices := []crawler.Device{
+				{KObj: "/devices/block/sdb", Env: makeEnv("8", "16", "sdb")},
+				{KObj: "/devices/block/sdc", Env: makeEnv("8", "32", "sdc")},
+			}
+			require.NoError(t, fillFromDevices(t.Context(), dm, devices))
+			require.Contains(t, dm.All(), "8:32")
+			require.Equal(t, "previous", dm.All()["8:16"].Serial)
+			require.Contains(t, dm.unknown["8:16"], "sdb")
+			switch action {
+			case "remove":
+				require.NoError(t, dm.HandleEvent("remove", old))
+				require.NotContains(t, dm.All(), "8:16")
+			case "change":
+				require.NoError(t, dm.HandleEvent("change", devices[0].Env))
+				require.Empty(t, dm.All()["8:16"].Serial)
+			case "crawl":
+				require.NoError(t, os.Remove(bad))
+				require.NoError(t, fillFromDevices(t.Context(), dm, devices))
+				require.Empty(t, dm.All()["8:16"].Serial)
+			}
+			require.Empty(t, dm.unknown)
+		})
+	}
+}
+
+func TestRemoveOfUnreadableDeviceWithoutPriorEntry(t *testing.T) {
+	for _, dev := range []crawler.Device{
+		{KObj: "/sys/class/block/sdb", Err: os.ErrPermission},
+		{KObj: "/sys/class/block/sdb", Env: makeEnv("8", "16", "sdb")},
+	} {
+		db := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(db, "b8:16"), 0o755))
+		dm := NewDeviceMap(db)
+		unreadable := []crawler.Device{dev}
+		require.NoError(t, fillFromDevices(t.Context(), dm, unreadable))
+		require.Empty(t, dm.All())
+		require.Len(t, dm.unknown, 1)
+		_, err := dm.FillFromCrawler(t.Context(), func(context.Context) ([]crawler.Device, error) {
+			return []crawler.Device{}, os.ErrPermission
+		})
+		require.ErrorIs(t, err, os.ErrPermission)
+		require.Len(t, dm.unknown, 1)
+		_, err = dm.FillFromCrawler(t.Context(), func(context.Context) ([]crawler.Device, error) {
+			require.NoError(t, dm.HandleEvent("remove", makeEnv("8", "16", "/dev/sdb")))
+			return unreadable, nil
+		})
+		require.NoError(t, err)
+		require.Empty(t, dm.unknown)
+		require.Empty(t, dm.All())
+	}
 }
 
 func TestFillFromCrawler_ParsesProperties(t *testing.T) {
@@ -249,7 +324,7 @@ func TestFillFromCrawler_ParsesProperties(t *testing.T) {
 		"DEVTYPE": "disk", "ID_MODEL": "CrawledDisk",
 	}
 	devices := []crawler.Device{{KObj: "/devices/block/sda", Env: env}}
-	_ = dm.FillFromCrawler(context.Background(), devices)
+	require.NoError(t, fillFromDevices(t.Context(), dm, devices))
 
 	all := dm.All()
 	assert.Equal(t, "CrawledDisk", all["8:0"].Model)
@@ -265,7 +340,7 @@ func TestFillFromCrawler_WithUdevDB(t *testing.T) {
 	env := makeEnv("8", "0", "sda")
 	env["ID_MODEL"] = "TestDisk"
 	devices := []crawler.Device{{KObj: "/devices/block/sda", Env: env}}
-	err := dm.FillFromCrawler(context.Background(), devices)
+	err := fillFromDevices(t.Context(), dm, devices)
 	assert.NoError(t, err)
 
 	all := dm.All()
@@ -283,9 +358,74 @@ func TestFillFromCrawler_CancelledContext(t *testing.T) {
 	devices := []crawler.Device{
 		{KObj: "/devices/block/sda", Env: makeEnv("8", "0", "sda")},
 	}
-	err := dm.FillFromCrawler(ctx, devices)
+	err := fillFromDevices(ctx, dm, devices)
 	assert.Error(t, err)
 	assert.ErrorIs(t, err, context.Canceled)
+}
+
+func TestFillFromCrawler_ExpiryDropsMarksWhileReadIsBlocked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dm := NewDeviceMap(t.TempDir())
+		marks := func() map[string]struct{} {
+			dm.mu.RLock()
+			defer dm.mu.RUnlock()
+			return maps.Clone(dm.touched)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		release := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			_, err := dm.FillFromCrawler(ctx, func(context.Context) ([]crawler.Device, error) {
+				<-release
+				return []crawler.Device{}, nil
+			})
+			done <- err
+		}()
+		synctest.Wait()
+		require.NoError(t, dm.HandleEvent("add", makeEnv("8", "0", "sda")))
+		require.Contains(t, marks(), "8:0")
+		<-ctx.Done()
+		synctest.Wait()
+		assert.Nil(t, marks())
+		require.NoError(t, dm.HandleEvent("remove", makeEnv("8", "16", "sdb")))
+		assert.Nil(t, marks())
+		assert.ErrorContains(t, fillFromDevices(t.Context(), dm, []crawler.Device{}), "already running")
+		close(release)
+		require.ErrorIs(t, <-done, context.DeadlineExceeded)
+		require.Contains(t, dm.All(), "8:0")
+		require.NoError(t, fillFromDevices(t.Context(), dm, []crawler.Device{}))
+		require.Empty(t, dm.All())
+	})
+}
+
+func TestFillFromCrawler_EventsWinOnlyDuringTheirWalk(t *testing.T) {
+	dm := NewDeviceMap(t.TempDir())
+	devices := []crawler.Device{
+		{Env: makeEnv("8", "0", "sda")},
+		{Env: makeEnv("8", "16", "sdb")},
+		{Env: makeEnv("8", "32", "sdc")},
+	}
+	require.NoError(t, fillFromDevices(t.Context(), dm, devices[:2]))
+	_, err := dm.FillFromCrawler(t.Context(), func(context.Context) ([]crawler.Device, error) {
+		changed := makeEnv("8", "0", "sda")
+		changed["ID_FS_TYPE"] = "ext4"
+		require.NoError(t, dm.HandleEvent("change", changed))
+		require.NoError(t, dm.HandleEvent("remove", devices[1].Env))
+		require.NoError(t, dm.HandleEvent("add", makeEnv("8", "16", "replacement")))
+		require.NoError(t, dm.HandleEvent("remove", devices[2].Env))
+		return devices, nil
+	})
+	require.NoError(t, err)
+	got := dm.All()
+	assert.Equal(t, "ext4", got["8:0"].FSType)
+	assert.Equal(t, "/dev/replacement", got["8:16"].DevName)
+	assert.NotContains(t, got, "8:32")
+	require.NoError(t, fillFromDevices(t.Context(), dm, devices))
+	got = dm.All()
+	assert.Empty(t, got["8:0"].FSType)
+	assert.Equal(t, "/dev/sdb", got["8:16"].DevName)
+	assert.Contains(t, got, "8:32")
 }
 
 // ================== Snapshot ==================
@@ -312,7 +452,8 @@ func TestSnapshot_BuildsDevices(t *testing.T) {
 	require.NoError(t, dm.HandleEvent("add", env))
 
 	mounts := map[string]string{"8:0": "/mnt/data"}
-	devices, errs := dm.Snapshot(mounts)
+	devices, errs, unknown := dm.Snapshot(mounts)
+	assert.Empty(t, unknown)
 	assert.Empty(t, errs)
 	require.Len(t, devices, 1)
 
@@ -333,14 +474,103 @@ func TestSnapshot_BuildsDevices(t *testing.T) {
 
 func TestSnapshot_SkipsDeviceWithNoSize(t *testing.T) {
 	f := newFakeSysfs(t)
+	path := filepath.Join(f.classBlockPath, "sda")
+	require.NoError(t, os.MkdirAll(path, 0o755))
 
 	dm := newTestDeviceMap(f.provider)
 	require.NoError(t, dm.HandleEvent("add", makeEnv("8", "0", "sda")))
 
-	devices, errs := dm.Snapshot(nil)
+	devices, _, unknown := dm.Snapshot(nil)
 	assert.Empty(t, devices)
-	assert.Len(t, errs, 1)
-	assert.Contains(t, errs[0].Error(), "skipping device")
+	assert.Contains(t, unknown["8:0"], "skipping device")
+
+	// No REMOVE event: the map still has sda when its sysfs entry disappears.
+	require.NoError(t, os.Remove(path))
+	devices, _, unknown = dm.Snapshot(nil)
+	assert.Empty(t, devices)
+	assert.Empty(t, unknown)
+
+	require.NoError(t, os.Remove(f.classBlockPath))
+	_, _, unknown = dm.Snapshot(nil)
+	assert.Contains(t, unknown, "8:0")
+}
+
+func TestSnapshot_EscapedBlockName(t *testing.T) {
+	f := newFakeSysfs(t)
+	const disk = "etherd!e0.0"
+	f.writeFile(t, disk, "uevent", "MAJOR=152\nMINOR=0\nDEVNAME=etherd/e0.0\nDEVTYPE=disk\n")
+	f.writeFile(t, disk, "size", "2097152\n")
+	f.writeFile(t, disk, "queue/rotational", "1\n")
+	f.writeBlockRemovable(t, disk, "1\n")
+	dm := NewDeviceMapWithSysfs(t.TempDir(), f.provider)
+	_, err := dm.FillFromCrawler(t.Context(), func(ctx context.Context) ([]crawler.Device, error) {
+		return crawler.BlockDevices(ctx, f.classBlockPath)
+	})
+	require.NoError(t, err)
+	require.Equal(t, "/dev/etherd/e0.0", dm.All()["152:0"].DevName)
+	devices, errs, unknown := dm.Snapshot(nil)
+	require.Empty(t, unknown)
+	require.Empty(t, errs)
+	require.Len(t, devices, 1)
+	assert.Equal(t, "/dev/etherd/e0.0", devices[0].Name)
+	assert.Equal(t, "/dev/etherd/e0.0", devices[0].KName)
+	assert.Equal(t, int64(2097152*512), devices[0].Size.Value())
+	assert.True(t, devices[0].Rota)
+	assert.True(t, devices[0].HotPlug)
+
+	path := filepath.Join(f.classBlockPath, disk)
+	require.NoError(t, os.Remove(filepath.Join(path, "size")))
+	devices, _, unknown = dm.Snapshot(nil)
+	require.Empty(t, devices)
+	require.Contains(t, unknown, "152:0")
+	require.NoError(t, os.RemoveAll(path))
+	devices, _, unknown = dm.Snapshot(nil)
+	require.Empty(t, devices)
+	require.Empty(t, unknown)
+}
+
+func TestSnapshot_EscapedParentsAndSlaves(t *testing.T) {
+	f := newFakeSysfs(t)
+	f.writeFile(t, "cciss!c0d0", "queue/rotational", "1\n")
+	f.writeFile(t, "cciss!c0d0", "device/type", "0\n")
+	f.createPartitionSymlink(t, "cciss!c0d0", "cciss!c0d0p1")
+	f.writeFile(t, "cciss!c0d0p1", "size", "1024\n")
+	f.addSysfsDevice(t, "dm-0")
+	f.addSlave(t, "dm-0", "cciss!c0d0p1")
+	dm := newTestDeviceMap(f.provider)
+	require.NoError(t, dm.HandleEvent("add", makeEnv("104", "1", "/dev/cciss/c0d0p1")))
+	require.NoError(t, dm.HandleEvent("add", makeEnv("253", "0", "dm-0")))
+	devices, errs, unknown := dm.Snapshot(nil)
+	require.Empty(t, unknown)
+	require.Empty(t, errs)
+	require.Len(t, devices, 2)
+	parents := make(map[string]string)
+	for _, dev := range devices {
+		parents[dev.KName] = dev.PkName
+		if dev.KName == "/dev/cciss/c0d0p1" {
+			assert.Equal(t, "part", dev.Type)
+			assert.True(t, dev.Rota)
+		}
+	}
+	assert.Equal(t, "/dev/cciss/c0d0", parents["/dev/cciss/c0d0p1"])
+	assert.Equal(t, "/dev/cciss/c0d0p1", parents["/dev/dm-0"])
+	kind, ok := f.provider.ReadScsiTypeFromSysfs("cciss/c0d0")
+	require.True(t, ok)
+	assert.Equal(t, "disk", kind)
+}
+
+func TestSnapshot_ZeroSizeWithoutMediaIsKnown(t *testing.T) {
+	f := newFakeSysfs(t)
+	f.writeFile(t, "sr0", "size", "0\n")
+	f.writeBlockRemovable(t, "sr0", "1\n")
+	dm := newTestDeviceMap(f.provider)
+	require.NoError(t, dm.HandleEvent("add", makeEnv("11", "0", "sr0")))
+	devices, _, unknown := dm.Snapshot(nil)
+	require.Empty(t, unknown)
+	require.Len(t, devices, 1)
+	assert.Equal(t, "/dev/sr0", devices[0].Name)
+	assert.Equal(t, "rom", devices[0].Type)
+	assert.True(t, devices[0].Size.IsZero())
 }
 
 func TestSnapshot_SkipsDeviceWithEmptyDevName(t *testing.T) {
@@ -348,12 +578,11 @@ func TestSnapshot_SkipsDeviceWithEmptyDevName(t *testing.T) {
 	env := map[string]string{
 		"MAJOR": "8", "MINOR": "0", "DEVNAME": "",
 	}
-	require.NoError(t, dm.HandleEvent("add", env))
-
-	devices, errs := dm.Snapshot(nil)
+	require.ErrorContains(t, dm.HandleEvent("add", env), "missing DEVNAME")
+	dm.devices["8:0"] = Properties{}
+	devices, _, unknown := dm.Snapshot(nil)
 	assert.Empty(t, devices)
-	assert.Len(t, errs, 1)
-	assert.Contains(t, errs[0].Error(), "no DEVNAME")
+	assert.Contains(t, unknown["8:0"], "no DEVNAME")
 }
 
 func TestSnapshot_DMDevice(t *testing.T) {
@@ -371,7 +600,8 @@ func TestSnapshot_DMDevice(t *testing.T) {
 	}
 	require.NoError(t, dm.HandleEvent("add", env))
 
-	devices, errs := dm.Snapshot(nil)
+	devices, errs, unknown := dm.Snapshot(nil)
+	assert.Empty(t, unknown)
 	assert.Empty(t, errs)
 	require.Len(t, devices, 1)
 
@@ -383,7 +613,8 @@ func TestSnapshot_DMDevice(t *testing.T) {
 
 func TestSnapshot_EmptyMap(t *testing.T) {
 	dm := NewDeviceMap("")
-	devices, errs := dm.Snapshot(nil)
+	devices, errs, unknown := dm.Snapshot(nil)
+	assert.Empty(t, unknown)
 	assert.Empty(t, devices)
 	assert.Empty(t, errs)
 }
@@ -398,7 +629,8 @@ func TestSnapshot_NoMountPoint(t *testing.T) {
 	dm := newTestDeviceMap(f.provider)
 	require.NoError(t, dm.HandleEvent("add", makeEnv("8", "0", "sda")))
 
-	devices, errs := dm.Snapshot(map[string]string{"999:999": "/mnt/other"})
+	devices, errs, unknown := dm.Snapshot(map[string]string{"999:999": "/mnt/other"})
+	assert.Empty(t, unknown)
 	for _, e := range errs {
 		assert.NotContains(t, e.Error(), "skipping")
 	}

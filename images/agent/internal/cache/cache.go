@@ -35,15 +35,16 @@ const (
 )
 
 type Cache struct {
-	m          sync.RWMutex
-	devices    []internal.Device
-	deviceErrs bytes.Buffer
-	pvs        []internal.PVData
-	pvsErrs    bytes.Buffer
-	vgs        []internal.VGData
-	vgsErrs    bytes.Buffer
-	lvs        map[string]*LVData
-	lvsErrs    bytes.Buffer
+	m                 sync.RWMutex
+	devices           []internal.Device
+	deviceErrs        bytes.Buffer
+	devicesIncomplete bool
+	pvs               []internal.PVData
+	pvsErrs           bytes.Buffer
+	vgs               []internal.VGData
+	vgsErrs           bytes.Buffer
+	lvs               map[string]*LVData
+	lvsErrs           bytes.Buffer
 	// managedVGs contains VG names from LVMVolumeGroup resources on this node
 	managedVGs map[string]struct{}
 }
@@ -62,21 +63,38 @@ func New() *Cache {
 }
 
 func (c *Cache) StoreDevices(devices []internal.Device, stdErr bytes.Buffer) {
+	c.StoreDeviceScan(devices, stdErr, false)
+}
+
+func (c *Cache) StoreDeviceScan(devices []internal.Device, stdErr bytes.Buffer, incomplete bool) {
 	c.m.Lock()
 	defer c.m.Unlock()
 
 	c.devices = devices
 	c.deviceErrs = stdErr
+	c.devicesIncomplete = incomplete
 }
 
 func (c *Cache) GetDevices() ([]internal.Device, bytes.Buffer) {
+	devices, errs, _ := c.GetDeviceScan()
+	return devices, errs
+}
+
+// GetDeviceScan returns the absence guard from the same scan as the devices.
+func (c *Cache) GetDeviceScan() ([]internal.Device, bytes.Buffer, bool) {
 	c.m.RLock()
 	defer c.m.RUnlock()
 
 	dst := make([]internal.Device, len(c.devices))
 	copy(dst, c.devices)
 
-	return dst, c.deviceErrs
+	return dst, c.deviceErrs, c.devicesIncomplete
+}
+
+func (c *Cache) DevicesIncomplete() bool {
+	c.m.RLock()
+	defer c.m.RUnlock()
+	return c.devicesIncomplete
 }
 
 func (c *Cache) StorePVs(pvs []internal.PVData, stdErr bytes.Buffer) {

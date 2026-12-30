@@ -233,6 +233,10 @@ func (d *Discoverer) collectMissingBlockDevices(
 		}
 	}
 
+	d.publishMissingBlockDevices(apiBlockDevices)
+}
+
+func (d *Discoverer) publishMissingBlockDevices(apiBlockDevices map[string]v1alpha1.BlockDevice) {
 	byReason := map[string]int{v1alpha1.ReasonDeviceNotFound: 0}
 	for _, device := range apiBlockDevices {
 		if device.Status.NodeName != d.cfg.NodeName {

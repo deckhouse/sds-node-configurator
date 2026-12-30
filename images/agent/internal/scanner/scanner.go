@@ -24,7 +24,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pilebones/go-udev/crawler"
 	"github.com/pilebones/go-udev/netlink"
 	"k8s.io/utils/clock"
 
@@ -36,6 +35,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/throttler"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/udev"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/udev/crawler"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
@@ -60,9 +60,11 @@ type Scanner interface {
 const defaultDebounce = time.Second
 
 type scanner struct {
-	commands  utils.Commands
-	deviceMap *udev.DeviceMap
-	debounce  time.Duration
+	commands       utils.Commands
+	deviceMap      *udev.DeviceMap
+	unknownDevices map[string]string
+	crawl          func(context.Context) ([]crawler.Device, error)
+	debounce       time.Duration
 	// hostMountInfo is the mountinfo both discovery paths take mount points
 	// from: utils.ProcHostMountInfo, a fake one in tests.
 	hostMountInfo string
@@ -95,66 +97,37 @@ func (s *scanner) Run(
 
 	t := throttler.New(cfg.ThrottleInterval)
 
-	conn := new(netlink.UEventConn)
-	if err := conn.Connect(netlink.UdevEvent); err != nil {
-		log.Error("Failed to connect to Netlink", logger.Err(err))
-		return err
-	}
-	log.Debug("system socket connection succeeded")
-
-	errChan := make(chan error)
-	eventChan := make(chan netlink.UEvent)
-	matcher := &netlink.RuleDefinitions{
-		Rules: []netlink.RuleDefinition{
-			{
-				Env: map[string]string{
-					"SUBSYSTEM": "block",
-				},
-			},
-		},
-	}
 	if cfg.Features.NetlinkBlockDeviceDiscovery {
 		s.deviceMap = udev.NewDeviceMap(udev.DefaultRunUdevDataPath)
-
-		crawlerDevs, crawlErr := s.collectCrawlerDevices(ctx, matcher)
-		if crawlErr != nil {
-			log.Error("Failed to collect crawler devices", logger.Err(crawlErr))
-		} else {
-			fillErr := s.deviceMap.FillFromCrawler(ctx, crawlerDevs)
-			if fillErr != nil {
-				log.Error("Failed to fill device map", logger.Err(fillErr))
-			}
+		s.crawl = func(ctx context.Context) ([]crawler.Device, error) {
+			return crawler.BlockDevices(ctx, udev.SysClassBlockPath)
 		}
-
-		log.Info(fmt.Sprintf("initial crawl found %d block devices", s.deviceMap.Len()))
-	}
-
-	quit := conn.Monitor(eventChan, errChan, matcher)
-
-	log.Info("start to listen to events")
-
-	remonitor := func() chan struct{} {
-		q := conn.Monitor(eventChan, errChan, matcher)
-		if cfg.Features.NetlinkBlockDeviceDiscovery {
-			devs, crErr := s.collectCrawlerDevices(ctx, matcher)
-			if crErr != nil {
-				log.Error("unable to collect crawler devices", logger.Err(crErr))
-			} else {
-				fillErr := s.deviceMap.FillFromCrawler(ctx, devs)
-				if fillErr != nil {
-					log.Error("Failed to fill device map", logger.Err(fillErr))
-				}
-			}
-			log.Info(fmt.Sprintf("re-crawl found %d block devices", s.deviceMap.Len()))
-		}
-		return q
 	}
 
 	fill := func() error {
 		return s.fillTheCache(ctx, log, sdsCache, cfg, metrics)
 	}
 
-	return s.listen(ctx, log, cfg, t, eventChan, errChan, quit, remonitor, fill, discover)
+	return s.listen(ctx, log, cfg, t, monitorBlockDevices, fill, discover)
+}
+
+// Each monitor compiles its matcher in place.
+func blockMatcher() netlink.Matcher {
+	return &netlink.RuleDefinitions{Rules: []netlink.RuleDefinition{{Env: map[string]string{"SUBSYSTEM": "block"}}}}
+}
+
+func monitorBlockDevices(ctx context.Context) (<-chan netlink.UEvent, <-chan error, error) {
+	conn := new(netlink.UEventConn)
+	if err := conn.Connect(netlink.UdevEvent); err != nil {
+		return nil, nil, fmt.Errorf("connect to netlink: %w", err)
+	}
+	events := make(chan netlink.UEvent)
+	errs := make(chan error)
+	go func() {
+		defer func() { _ = conn.Close() }()
+		conn.MonitorWithContext(ctx, events, errs, blockMatcher())
+	}()
+	return events, errs, nil
 }
 
 func (s *scanner) listen(
@@ -162,13 +135,30 @@ func (s *scanner) listen(
 	log logger.Logger,
 	cfg config.Config,
 	t throttler.Throttler,
-	eventChan chan netlink.UEvent,
-	errChan <-chan error,
-	quit chan struct{},
-	remonitor func() chan struct{},
+	monitor func(context.Context) (<-chan netlink.UEvent, <-chan error, error),
 	fill func() error,
 	discover func(context.Context) (controller.Result, error),
 ) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var eventChan <-chan netlink.UEvent
+	var errChan <-chan error
+	var stop context.CancelFunc
+	connect := func() error {
+		if stop != nil {
+			stop()
+		}
+		var monitorCtx context.Context
+		monitorCtx, stop = context.WithCancel(ctx)
+		var err error
+		eventChan, errChan, err = monitor(monitorCtx)
+		return err
+	}
+	if err := connect(); err != nil {
+		return err
+	}
+	log.Info("start to listen to events")
+
 	if s.volumes != nil {
 		reportCtx, cancel := context.WithCancel(ctx)
 		var worker sync.WaitGroup
@@ -194,10 +184,77 @@ func (s *scanner) listen(
 	rescan := time.NewTimer(rescanInterval)
 	defer rescan.Stop()
 
+	var refresh <-chan time.Time
+	var retryInitial <-chan time.Time
+	backoff := time.Second
+	var walks deviceCrawls
+	initial := cfg.Features.NetlinkBlockDeviceDiscovery
+	if initial {
+		// A partial map would make discovery delete existing BlockDevices.
+		// Keep draining events, but arm neither fill timer until a walk succeeds.
+		timer.Stop()
+		rescan.Stop()
+		// Independent of rescan: events on another disk can postpone that
+		// timer indefinitely.
+		ticker := time.NewTicker(deviceCrawlInterval)
+		defer ticker.Stop()
+		refresh = ticker.C
+		walks.start(ctx, s, 0)
+	}
+
 	for {
 		select {
+		case <-ctx.Done():
+			return nil
+		case <-retryInitial:
+			retryInitial = nil
+			walks.start(ctx, s, 0)
+		case <-refresh:
+			if initial {
+				continue
+			}
+			if walks.done == nil {
+				walks.start(ctx, s, cfg.CmdDeadlineDuration)
+			} else {
+				log.Warn("previous device crawl is still running; skipping the periodic crawl")
+			}
+		case result := <-walks.done:
+			walks.done = nil
+			if initial {
+				retry := walks.retry
+				walks.retry = false
+				if result.err != nil {
+					log.Error(fmt.Sprintf("initial device crawl failed; retrying in %s", backoff), logger.Err(result.err))
+					retryInitial = time.After(backoff)
+					backoff = min(2*backoff, 30*time.Second)
+					continue
+				}
+				if retry {
+					// The monitor lost events during the initial walk.
+					walks.start(ctx, s, 0)
+					continue
+				}
+				initial = false
+				log.Info(fmt.Sprintf("initial crawl found %d block devices", s.deviceMap.Len()))
+				rescan.Reset(rescanInterval)
+				timer.Reset(duration)
+				continue
+			}
+			if result.err != nil {
+				log.Error("device crawl failed; keeping the previous device map", logger.Err(result.err))
+			}
+			if result.changed {
+				timer.Reset(duration)
+			}
+			if walks.retry {
+				walks.retry = false
+				walks.start(ctx, s, cfg.CmdDeadlineDuration)
+			}
 		case device, open := <-eventChan:
 			if !open {
+				if ctx.Err() != nil {
+					return nil
+				}
 				err := errors.New("EventChan has been closed when monitor udev event")
 				log.Error("unable to read from the event channel", logger.Err(err))
 				return err
@@ -232,6 +289,9 @@ func (s *scanner) listen(
 				continue
 			}
 
+			if initial {
+				continue
+			}
 			timer.Reset(duration)
 			log.Debug(fmt.Sprintf("event triggered for device: %s", device.Env["DEVNAME"]))
 			log.Trace(fmt.Sprintf("device from the event: %s", device.String()))
@@ -244,9 +304,8 @@ func (s *scanner) listen(
 				err := fill()
 				if err != nil {
 					log.Error("unable to fill the cache. Retry", logger.Err(err))
-					go func() {
-						eventChan <- device
-					}()
+					// The debounce already retries the fill. Replaying the
+					// event could undo a later removal of the same disk.
 					return
 				}
 				log.Info("successfully filled the cache")
@@ -259,16 +318,29 @@ func (s *scanner) listen(
 				log.Info("successfully ran the controllers reconcile funcs")
 			})
 
-		case err := <-errChan:
-			log.Error("Monitor udev event error", logger.Err(err))
-			quit = remonitor()
-			timer.Reset(duration)
-			continue
-
-		case <-quit:
-			err := errors.New("receive quit signal when monitor udev event")
-			log.Error("unable to read from the event channel", logger.Err(err))
-			return err
+		case monitorErr, open := <-errChan:
+			if ctx.Err() != nil {
+				return nil
+			}
+			if !open {
+				return errors.New("udev monitor error channel closed unexpectedly")
+			}
+			log.Error("Monitor udev event error", logger.Err(monitorErr))
+			// go-udev closes its queue on a read error but keeps reading
+			// after a parse error. Neither queue nor socket can be reused.
+			if err := connect(); err != nil {
+				return err
+			}
+			if cfg.Features.NetlinkBlockDeviceDiscovery && retryInitial == nil {
+				if walks.done == nil {
+					walks.start(ctx, s, cfg.CmdDeadlineDuration)
+				} else {
+					walks.retry = true
+				}
+			}
+			if !initial {
+				timer.Reset(duration)
+			}
 
 		case <-timer.C:
 			rescan.Reset(rescanInterval)
@@ -429,7 +501,7 @@ func (s *scanner) fillTheCache(ctx context.Context, log logger.Logger, cache *ca
 	var devErr bytes.Buffer
 	var scanDevErr error
 	if cfg.Features.NetlinkBlockDeviceDiscovery {
-		devices, devErr, scanDevErr = s.scanDevicesNetlink()
+		devices, devErr, scanDevErr = s.scanDevicesNetlink(log)
 		log.Trace(fmt.Sprintf("device scan runs for: %s", realClock.Since(now).String()))
 	} else {
 		devices, devErr, scanDevErr = s.scanDevices(ctx, log, cfg)
@@ -514,7 +586,7 @@ func (s *scanner) fillTheCache(ctx context.Context, log logger.Logger, cache *ca
 
 	vgs, lvs = pruneToPresentPVs(log, pvs, vgs, lvs, rawPVCount)
 
-	cache.StoreDevices(devices, devErr)
+	cache.StoreDeviceScan(devices, devErr, len(s.unknownDevices) > 0)
 	cache.StorePVs(pvs, pvsErr)
 	cache.StoreVGs(vgs, vgsErr)
 	cache.StoreLVs(lvs, lvsErr)
@@ -560,13 +632,19 @@ func (s *scanner) scanDevices(ctx context.Context, log logger.Logger, cfg config
 	return devices, stdErr, nil
 }
 
-func (s *scanner) scanDevicesNetlink() ([]internal.Device, bytes.Buffer, error) {
+func (s *scanner) scanDevicesNetlink(log logger.Logger) ([]internal.Device, bytes.Buffer, error) {
 	var stderr bytes.Buffer
 	mounts, err := utils.ParseMountInfo(s.hostMountInfo)
 	if err != nil {
 		return []internal.Device{}, stderr, fmt.Errorf("[scanDevicesNetlink] failed to parse mountinfo: %v", err)
 	}
-	devices, errs := s.deviceMap.Snapshot(mounts)
+	devices, errs, unknown := s.deviceMap.Snapshot(mounts)
+	for key, reason := range unknown {
+		if s.unknownDevices[key] != reason {
+			log.Warn(fmt.Sprintf("cannot read block device %s; deferring removal of absent BlockDevices on this node", reason))
+		}
+	}
+	s.unknownDevices = unknown
 	for _, e := range errs {
 		stderr.WriteString(e.Error() + "\n")
 	}
@@ -617,44 +695,4 @@ func (s *scanner) scanLVs(ctx context.Context, log logger.Logger, cfg config.Con
 	}
 
 	return lvs, stdErr, nil
-}
-
-func (s *scanner) collectCrawlerDevices(ctx context.Context, matcher netlink.Matcher) ([]crawler.Device, error) {
-	queue := make(chan crawler.Device)
-	// The crawler reports a wrong matcher without looking at the quit channel, so
-	// that one error needs a place to go when nobody reads errs any more.
-	errs := make(chan error, 1)
-	quit := crawler.ExistingDevices(queue, errs, matcher)
-	defer close(quit)
-
-	result := make([]crawler.Device, 0)
-	var crawlErr error
-
-	for queue != nil {
-		select {
-		case <-ctx.Done():
-			if crawlErr != nil {
-				return result, errors.Join(crawlErr, ctx.Err())
-			}
-			return result, ctx.Err()
-		case dev, ok := <-queue:
-			if !ok {
-				queue = nil
-				continue
-			}
-			result = append(result, dev)
-		case err := <-errs:
-			crawlErr = errors.Join(crawlErr, err)
-		}
-	}
-
-	// The queue is closed after the last error is sent, which may still be in the
-	// buffer.
-	select {
-	case err := <-errs:
-		crawlErr = errors.Join(crawlErr, err)
-	default:
-	}
-
-	return result, crawlErr
 }

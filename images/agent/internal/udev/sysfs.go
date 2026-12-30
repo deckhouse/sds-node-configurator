@@ -23,6 +23,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
 const (
@@ -55,7 +57,16 @@ func NewSysFSDataProvider(sysClassBlockPath, sysBlockPath string) *SysFSDataProv
 }
 
 func (s *SysFSDataProvider) SysfsDevName(devPath string) string {
-	return strings.TrimPrefix(devPath, "/dev/")
+	return utils.SysfsBlockName(devPath)
+}
+
+// A missing size file or an unavailable block class cannot confirm removal.
+func (s *SysFSDataProvider) deviceGone(sysName string) bool {
+	if _, err := os.Lstat(filepath.Join(s.classBlockPath, sysName)); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	info, err := os.Stat(s.classBlockPath)
+	return err == nil && info.IsDir()
 }
 
 func (s *SysFSDataProvider) ReadSysfsSize(devName string) (int64, error) {
@@ -72,8 +83,7 @@ func (s *SysFSDataProvider) ReadSysfsSize(devName string) (int64, error) {
 }
 
 func (s *SysFSDataProvider) ReadSysfsRotational(devName string) (bool, error) {
-	devName = s.SysfsDevName(devName)
-	devName = s.resolveParentForPartition(devName)
+	devName = s.SysfsDevName(s.resolveParentForPartition(devName))
 	data, err := os.ReadFile(filepath.Join(s.classBlockPath, devName, "queue", "rotational"))
 	if err != nil {
 		return false, fmt.Errorf("reading rotational for %s: %w", devName, err)
@@ -130,13 +140,12 @@ func (s *SysFSDataProvider) ReadSysfsSlaves(devName string) ([]string, error) {
 	}
 	names := make([]string, 0, len(entries))
 	for _, e := range entries {
-		names = append(names, e.Name())
+		names = append(names, utils.BlockNameFromSysfs(e.Name()))
 	}
 	return names, nil
 }
 
 func (s *SysFSDataProvider) resolveParentForPartition(devName string) string {
-	devName = s.SysfsDevName(devName)
 	if !s.IsPartition(devName) {
 		return devName
 	}
@@ -162,7 +171,7 @@ func (s *SysFSDataProvider) ParentFromSysfs(devName string) string {
 	if parent == "." || parent == "/" || parent == "block" {
 		return ""
 	}
-	return parent
+	return utils.BlockNameFromSysfs(parent)
 }
 
 func (s *SysFSDataProvider) scsiTypeName(code int) string {
@@ -206,7 +215,7 @@ func (s *SysFSDataProvider) ReadScsiTypeFromSysfs(devShort string) (string, bool
 	if devShort == "" {
 		return "", false
 	}
-	data, err := os.ReadFile(filepath.Join(s.classBlockPath, devShort, "device", "type"))
+	data, err := os.ReadFile(filepath.Join(s.classBlockPath, s.SysfsDevName(devShort), "device", "type"))
 	if err != nil {
 		return "", false
 	}

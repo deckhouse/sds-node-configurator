@@ -43,7 +43,8 @@ func (f *fakeSysfs) addSlave(t *testing.T, holder, slave string) {
 
 func snapshotKNames(t *testing.T, dm *DeviceMap, owned []string) ([]string, []error) {
 	t.Helper()
-	devices, errs := dm.snapshot(nil, owned)
+	devices, errs, unknown := dm.snapshot(nil, owned)
+	require.Empty(t, unknown)
 	names := make([]string, 0, len(devices))
 	for i := range devices {
 		names = append(names, devices[i].KName)
@@ -116,7 +117,7 @@ func TestSnapshot_OwnershipIsReadAtSnapshotTime(t *testing.T) {
 	names, errs = snapshotKNames(t, dm, []string{"/dev/loop5"})
 	assert.Empty(t, errs)
 	assert.Equal(t, []string{"/dev/loop5"}, names)
-	devices, _ := dm.snapshot(nil, []string{"/dev/loop5"})
+	devices, _, _ := dm.snapshot(nil, []string{"/dev/loop5"})
 	require.Len(t, devices, 1)
 	assert.Equal(t, "loop", devices[0].Type)
 }
@@ -147,7 +148,8 @@ func TestSnapshot_KeepsMixedDeviceUnderItsNonLoopParent(t *testing.T) {
 	f.addSlave(t, "dm-4", "dm-3")
 	add(map[string]string{"MAJOR": "253", "MINOR": "4", "DEVNAME": "dm-4", "DEVTYPE": "disk", "DM_NAME": "on-mixed", "DM_UUID": "CRYPT-LUKS2-y"})
 
-	devices, errs := dm.snapshot(nil, nil)
+	devices, errs, unknown := dm.snapshot(nil, nil)
+	require.Empty(t, unknown)
 	assert.Empty(t, errs)
 
 	parents := make(map[string]string, len(devices))
@@ -191,7 +193,8 @@ func TestSnapshot_KeepsDeviceWhoseOtherLegIsOnlyIndirectlyOnAForeignLoop(t *test
 	f.addSlave(t, "dm-2", "dm-0")
 	add(map[string]string{"MAJOR": "253", "MINOR": "2", "DEVNAME": "dm-2", "DEVTYPE": "disk", "DM_NAME": "on-on-loop", "DM_UUID": "LVM-guest"})
 
-	devices, errs := dm.snapshot(nil, nil)
+	devices, errs, unknown := dm.snapshot(nil, nil)
+	require.Empty(t, unknown)
 	assert.Empty(t, errs)
 
 	parents := make(map[string]string, len(devices))

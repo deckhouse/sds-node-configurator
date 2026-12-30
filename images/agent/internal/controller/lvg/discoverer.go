@@ -269,6 +269,7 @@ func (d *Discoverer) LVMVolumeGroupDiscoverReconcile(ctx context.Context) bool {
 		log.Debug("no current LVMVolumeGroups found")
 	}
 
+	incomplete := d.sdsCache.DevicesIncomplete()
 	blockDevices, err := d.bdCl.GetAPIBlockDevices(ctx, DiscovererName, nil)
 	if err != nil {
 		d.log.Error("unable to GetAPIBlockDevices", logger.Err(err))
@@ -453,6 +454,18 @@ func (d *Discoverer) LVMVolumeGroupDiscoverReconcile(ctx context.Context) bool {
 		}
 
 		if len(candidate.UnnamedPVs) > 0 {
+			// A partial publication replaces status.nodes wholesale. Do not
+			// drop a previously named PV while the device scan is incomplete.
+			if lvg, ok := filteredLVGs[candidate.ActualVGNameOnTheNode]; ok &&
+				(incomplete || d.sdsCache.DevicesIncomplete()) && losesDevice(lvg, candidate) {
+				msg := fmt.Sprintf("Block device scan incomplete; keeping the previous status for VG %s with unidentified PVs: %s",
+					candidate.ActualVGNameOnTheNode, strings.Join(candidate.UnnamedPVs, ", "))
+				if err := d.lvgCl.UpdateLVGConditionIfNeeded(ctx, &lvg, metav1.ConditionFalse, internal.TypeVGReady, internal.ReasonScanFailed, msg); err != nil {
+					log.Error("unable to report incomplete device scan", logger.Err(err))
+					shouldRequeue = true
+				}
+				continue
+			}
 			publish, requeue := d.handleUnnamedPVs(ctx, candidate, filteredLVGs, previousUnnamedPVPasses, unnamedPVPassesThisPass)
 			if requeue {
 				shouldRequeue = true
@@ -694,6 +707,19 @@ func (d *Discoverer) publishLVGMetrics(ctx context.Context, lvgs map[string]v1al
 
 	backing := d.keepFileDevicesBacked(ctx, lvgs)
 	d.metrics.UpdateFileDeviceMetrics(lvgs, d.collectFileDeviceUsage(ctx, lvgs), backing)
+}
+
+func losesDevice(lvg v1alpha1.LVMVolumeGroup, candidate internal.LVMVolumeGroupCandidate) bool {
+	for _, node := range lvg.Status.Nodes {
+		for _, old := range node.Devices {
+			if !slices.ContainsFunc(candidate.Nodes[node.Name], func(dev internal.LVMVGDevice) bool {
+				return dev.BlockDevice == old.BlockDevice
+			}) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (d *Discoverer) GetAPILVMVolumeGroups(ctx context.Context) (map[string]v1alpha1.LVMVolumeGroup, error) {

@@ -73,7 +73,7 @@ func MultipathPathDevices() map[string]struct{} {
 			continue
 		}
 		for _, s := range slaves {
-			paths["/dev/"+s.Name()] = struct{}{}
+			paths["/dev/"+BlockNameFromSysfs(s.Name())] = struct{}{}
 		}
 	}
 

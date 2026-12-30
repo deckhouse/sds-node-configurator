@@ -665,9 +665,7 @@ func TestBlockDeviceCtrl(t *testing.T) {
 
 		d := setupDiscoverer()
 
-		d.sdsCache.StoreDevices(devices, bytes.Buffer{})
-
-		candidates, _, err := d.getBlockDeviceCandidates()
+		candidates, _, err := d.getBlockDeviceCandidates(devices)
 		assert.Equal(t, nil, err)
 		assert.Equal(t, 3, len(candidates))
 		for i := range candidates {
@@ -688,10 +686,9 @@ func TestBlockDeviceCtrl(t *testing.T) {
 		}
 
 		d := setupDiscoverer()
-		d.sdsCache.StoreDevices(devices, bytes.Buffer{})
 		d.sdsCache.StorePVs(pvs, bytes.Buffer{})
 
-		candidates, _, err := d.getBlockDeviceCandidates()
+		candidates, _, err := d.getBlockDeviceCandidates(devices)
 		assert.NoError(t, err)
 		byPath := make(map[string]internal.BlockDeviceCandidate, len(candidates))
 		for _, c := range candidates {

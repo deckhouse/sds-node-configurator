@@ -196,6 +196,22 @@ func TestPublishedDevices_PublishedDiskWithKernelPartitions(t *testing.T) {
 	assert.False(t, set.Has("/dev/mapper/mpathz"), "a device nobody published is not in the set")
 }
 
+func TestPublishedDevices_EscapedBlockNames(t *testing.T) {
+	n := newFakeNode(t)
+	n.device("etherd!e0.0", 152, 0, "")
+	n.partition("etherd!e0.0", "etherd!e0.0p1", 152, 1)
+	n.holder("etherd!e0.0p1", "dm-9", 253, 9, "guest")
+	n.publish("pvc-raw-disk", "pod-uid", 152, 0)
+	set, _ := RefreshPublishedDevices(testLog(t))
+	assert.Equal(t, []string{"/dev/dm-9", "/dev/etherd/e0.0", "/dev/etherd/e0.0p1"}, set.RejectPaths())
+	assert.Contains(t, internal.LVMGlobalFilterFor(nil, set.RejectPaths()), `"r|^/dev/etherd/e0[.]0$|"`)
+	assert.True(t, set.Has("/dev/etherd/e0.0"))
+	assert.True(t, set.Has("etherd/e0.0p1"))
+	assert.True(t, set.Has("/dev/block/152:1"))
+	assert.True(t, set.Has("/dev/mapper/guest"))
+	assert.False(t, set.Has("/dev/e0.0"))
+}
+
 func TestPublishedDevices_StagedVolumeCounts(t *testing.T) {
 	n := newFakeNode(t)
 

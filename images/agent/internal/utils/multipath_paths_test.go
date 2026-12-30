@@ -31,13 +31,14 @@ func TestMultipathPathDevices(t *testing.T) {
 	// A healthy map and a map with no paths left: the paths of the first are
 	// paths whatever udev says about them, the second has none to report.
 	fakeDM(t, root, "dm-1", "mpath-3600healthy", "mpathaa", 2)
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "dm-1", "slaves", "cciss!c0d0"), 0o755))
 	fakeDM(t, root, "dm-2", "mpath-3600dead", "mpathbb", 0)
 	// A dm-crypt mapping over a disk: the disk is not a multipath path.
 	fakeDM(t, root, "dm-3", "CRYPT-LUKS2-abc", "luks-abc", 0)
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "dm-3", "slaves", "sdz"), 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "sdz"), 0o755))
 
-	assert.Equal(t, map[string]struct{}{"/dev/sda": {}, "/dev/sdb": {}}, MultipathPathDevices())
+	assert.Equal(t, map[string]struct{}{"/dev/sda": {}, "/dev/sdb": {}, "/dev/cciss/c0d0": {}}, MultipathPathDevices())
 }
 
 func TestMultipathPathDevices_NoSysBlock(t *testing.T) {
