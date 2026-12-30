@@ -490,6 +490,16 @@ The scheduler extender does not offer a node for a new `sds-local-volume` volume
 
 New volumes in a thin pool that is not in `spec.thinPools` are rejected, see [What is rejected in a thin pool that is not in the LVMVolumeGroup spec?](#what-is-rejected-in-a-thin-pool-that-is-not-in-the-lvmvolumegroup-spec).
 
+## Does deleting a volume return its space to the disk or the storage array?
+
+By default, no. The agent does not turn on LVM's `devices/issue_discards`: deleting a thick volume frees its space in the Volume Group, but the disk or the array is not told about it. A LUN with thin provisioning therefore stays allocated on the array until the space is overwritten or discarded. Deleting a thin volume returns its space to the thin pool.
+
+The option is off on purpose. A Logical Volume removed by mistake can sometimes be brought back from the LVM metadata backup with `vgcfgrestore`, but after a discard its data is most likely gone. On some arrays a discard of a large volume is also slow and loads the array.
+
+To discard the blocks of a particular thick volume, set `volumeCleanup: Discard` in its [LVMLogicalVolume](./cr.html#lvmlogicalvolume) before deleting it. For the methods and their limits, see [Resources](./resources.html).
+
+An administrator who needs this for every deletion on a node can set `issue_discards = 1` in the `devices` section of `/etc/lvm/lvm.conf` there. The agent does not override this setting, so it applies to the volumes and thin pools the module deletes as well.
+
 ## What is rejected in a thin pool that is not in the LVMVolumeGroup spec?
 
 The module extends only the thin pools listed in `spec.thinPools` of the [LVMVolumeGroup](./cr.html#lvmvolumegroup). Any other thin pool on the node can run out of data or metadata space, so the module's webhook rejects the creation of:
