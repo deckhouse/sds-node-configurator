@@ -118,6 +118,7 @@ type commands struct {
 	metrics    *monitoring.Metrics
 	deadline   time.Duration
 	newCommand func(string, ...string) *exec.Cmd
+	warnings   *reportLogger
 }
 
 func NewCommands() Commands {
@@ -127,7 +128,12 @@ func NewCommands() Commands {
 // NewCommandsWithExecution configures the deadline and observations for detached
 // logical-volume commands. Whole-node scans keep their caller's deadlines.
 func NewCommandsWithExecution(log logger.Logger, metrics *monitoring.Metrics, deadline time.Duration) Commands {
-	return &commands{log: log, metrics: metrics, deadline: deadline}
+	return &commands{log: log, metrics: metrics, deadline: deadline, warnings: &reportLogger{}}
+}
+
+// NewCommandsWithReportCommand substitutes the process used for LVM reports.
+func NewCommandsWithReportCommand(build func(string, ...string) *exec.Cmd) Commands {
+	return &commands{log: logger.NewNop(), deadline: defaultChangeDeadline, newCommand: build, warnings: &reportLogger{}}
 }
 
 // lvmDidExec is the variable every lvm the agent runs is started with. The
@@ -220,15 +226,16 @@ func (c *commands) GetBlockDevices(ctx context.Context) ([]internal.Device, stri
 // anything. Silence is still a failure: `vgs` has no known no-op, so a non-zero
 // exit with nothing on stderr means nobody knows what happened. An empty or
 // truncated report is caught a line later by unmarshalVGs either way.
-func (commands) GetAllVGs(ctx context.Context) (data []internal.VGData, command string, stdErr bytes.Buffer, err error) {
+func (c commands) GetAllVGs(ctx context.Context) (data []internal.VGData, command string, stdErr bytes.Buffer, err error) {
 	args := []string{"vgs", "-o", "+uuid,tags,shared,vg_attr,vg_extent_size", "--units", "B", "--nosuffix", "--reportformat", "json"}
-	cmd := lvmCmd(args)
+	cmd := c.lvmCommand(args)
 
 	// Filtered after the run, not before it: taken before, stdErr is still empty
 	// and the returned buffer never carries anything.
 	outs, stdErr, runErr := runScanDetached(ctx, "vgs", cmd)
 	filteredStdErr := filterStdErr(cmd.String(), stdErr, benignAlwaysStdErr)
-	if err := errIfNotBenignFiltered(cmd.String(), runErr, stdErr, filteredStdErr, silentExitIsFailure); err != nil {
+	err = errIfNotBenignFiltered(cmd.String(), runErr, stdErr, filteredStdErr, silentExitIsFailure)
+	if err = c.reportLog(ctx, "vgs", commandLog(outs.Bytes()), err); err != nil {
 		return nil, cmd.String(), filteredStdErr, err
 	}
 
@@ -247,6 +254,7 @@ func (c commands) GetVG(vgName string) (vgData internal.VGData, command string, 
 	args := []string{"vgs", "-o", "+uuid,tags,shared,vg_attr,vg_extent_size", "--units", "B", "--nosuffix", "--reportformat", "json", vgName}
 	cmd := c.lvmCommand(args)
 	outs, stdErr, err := c.runLVMCommand(context.Background(), "vgs:"+vgName, cmd)
+	err = c.reportLog(context.Background(), "vgs", commandLog(outs.Bytes()), err)
 	filteredStdErr := filterStdErr(cmd.String(), stdErr, benignAlwaysStdErr)
 	if err != nil {
 		return vgData, cmd.String(), filteredStdErr, fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, filteredStdErr.String())
@@ -268,11 +276,12 @@ func allLVsArgs() []string {
 	return []string{"lvs", "-o", "+lv_name,vg_name,lv_attr,lv_size,pool_lv,vg_uuid,tags,thin_id,metadata_lv,lv_dm_path,chunk_size,data_percent,metadata_percent,discards,lv_uuid,vg_attr,data_lv,lv_parent,origin_uuid", "--units", "B", "--nosuffix", "--all", "--reportformat", "json"}
 }
 
-func (commands) GetAllLVs(ctx context.Context) (data []internal.LVData, command string, stdErr bytes.Buffer, err error) {
-	cmd := lvmCmd(allLVsArgs())
+func (c commands) GetAllLVs(ctx context.Context) (data []internal.LVData, command string, stdErr bytes.Buffer, err error) {
+	cmd := c.lvmCommand(allLVsArgs())
 
 	var outs bytes.Buffer
 	outs, stdErr, err = runScanDetached(ctx, "lvs", cmd)
+	err = c.reportLog(ctx, "lvs", commandLog(outs.Bytes()), err)
 	filteredStdErr := filterStdErr(cmd.String(), stdErr, benignAlwaysStdErr)
 	if err != nil {
 		return nil, cmd.String(), filteredStdErr, fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, filteredStdErr.String())
@@ -294,9 +303,16 @@ func (c commands) GetLV(ctx context.Context, vgName, lvName string) (lvData inte
 	args := []string{"lvs", "-o", "+vg_uuid,tags,thin_id,metadata_lv,lv_dm_path,chunk_size,lv_uuid,vg_attr,origin_uuid", "--units", "B", "--nosuffix", "--reportformat", "json", lvPath}
 	cmd := c.lvmCommand(args)
 	outs, stdErr, err := c.runLVMCommand(ctx, "lvs:"+vgName+"/"+lvName, cmd)
+	entries := commandLog(outs.Bytes())
+	err = c.reportLog(ctx, "lvs", entries, err)
 	filteredStdErr := filterStdErr(cmd.String(), stdErr, benignAlwaysStdErr)
 	if err != nil {
-		return lvData, cmd.String(), filteredStdErr, fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), classifyGetLVError(vgName, lvName, err, filteredStdErr.String(), outs.Bytes()), filteredStdErr.String())
+		// A report repaired by reportJSON can supply diagnostics, but only
+		// valid JSON from lvs itself can establish absence for deletion.
+		if len(entries) != 0 && !json.Valid(outs.Bytes()) {
+			entries = nil
+		}
+		return lvData, cmd.String(), filteredStdErr, fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), classifyGetLVError(vgName, lvName, err, filteredStdErr.String(), entries), filteredStdErr.String())
 	}
 
 	lv, err := unmarshalLVs(outs.Bytes())
@@ -315,11 +331,12 @@ func vgLVsArgs(vgName string) []string {
 	return []string{"lvs", "-o", "+vg_uuid,tags,vg_attr,lv_uuid,origin_uuid", "--units", "B", "--nosuffix", "--all", "--reportformat", "json", vgName}
 }
 
-func (commands) ScanVGLVs(ctx context.Context, vgName string) (data []internal.LVData, command string, stdErr bytes.Buffer, err error) {
-	cmd := lvmCmd(vgLVsArgs(vgName))
+func (c commands) ScanVGLVs(ctx context.Context, vgName string) (data []internal.LVData, command string, stdErr bytes.Buffer, err error) {
+	cmd := c.lvmCommand(vgLVsArgs(vgName))
 
 	var outs bytes.Buffer
 	outs, stdErr, err = runScanDetached(ctx, "lvs "+vgName, cmd)
+	err = c.reportLog(ctx, "lvs", commandLog(outs.Bytes()), err)
 	filteredStdErr := filterStdErr(cmd.String(), stdErr, benignAlwaysStdErr)
 	if err != nil {
 		return nil, cmd.String(), filteredStdErr, fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, filteredStdErr.String())
@@ -333,13 +350,14 @@ func (commands) ScanVGLVs(ctx context.Context, vgName string) (data []internal.L
 	return lvs, cmd.String(), filteredStdErr, nil
 }
 
-func (commands) GetVGLVs(vgName string) (data []internal.LVData, command string, stdErr bytes.Buffer, err error) {
+func (c commands) GetVGLVs(vgName string) (data []internal.LVData, command string, stdErr bytes.Buffer, err error) {
 	var outs bytes.Buffer
-	cmd := lvmCmd(vgLVsArgs(vgName))
+	cmd := c.lvmCommand(vgLVsArgs(vgName))
 	cmd.Stdout = &outs
 	cmd.Stderr = &stdErr
 
 	err = cmd.Run()
+	err = c.reportLog(context.Background(), "lvs", commandLog(outs.Bytes()), err)
 	filteredStdErr := filterStdErr(cmd.String(), stdErr, benignAlwaysStdErr)
 	if err != nil {
 		return nil, cmd.String(), filteredStdErr, fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, filteredStdErr.String())
@@ -361,13 +379,14 @@ func (commands) GetVGLVs(vgName string) (data []internal.LVData, command string,
 // the LVMVolumeGroup in Terminating with its finalizer, and makes
 // rollbackProvisionedFileDevices and pvView fall back or do nothing. See
 // silentExitPolicy for why silence still counts as a failure here.
-func (commands) GetAllPVs(ctx context.Context) (data []internal.PVData, command string, stdErr bytes.Buffer, err error) {
+func (c commands) GetAllPVs(ctx context.Context) (data []internal.PVData, command string, stdErr bytes.Buffer, err error) {
 	args := []string{"pvs", "-o", "+pv_used,pv_uuid,vg_tags,vg_uuid,vg_systemid", "--units", "B", "--nosuffix", "--reportformat", "json"}
-	cmd := lvmCmd(args)
+	cmd := c.lvmCommand(args)
 
 	outs, stdErr, runErr := runScanDetached(ctx, "pvs", cmd)
 	filteredStdErr := filterStdErr(cmd.String(), stdErr, benignAlwaysStdErr)
-	if err := errIfNotBenignFiltered(cmd.String(), runErr, stdErr, filteredStdErr, silentExitIsFailure); err != nil {
+	err = errIfNotBenignFiltered(cmd.String(), runErr, stdErr, filteredStdErr, silentExitIsFailure)
+	if err = c.reportLog(ctx, "pvs", commandLog(outs.Bytes()), err); err != nil {
 		return nil, cmd.String(), filteredStdErr, err
 	}
 
@@ -379,15 +398,16 @@ func (commands) GetAllPVs(ctx context.Context) (data []internal.PVData, command 
 	return data, cmd.String(), filteredStdErr, nil
 }
 
-func (commands) GetPV(pvName string) (pvData internal.PVData, command string, stdErr bytes.Buffer, err error) {
+func (c commands) GetPV(pvName string) (pvData internal.PVData, command string, stdErr bytes.Buffer, err error) {
 	var outs bytes.Buffer
 	pvData = internal.PVData{}
 	args := []string{"pvs", "-o", "+pv_used,pv_uuid,vg_tags,vg_uuid,vg_systemid", "--units", "B", "--nosuffix", "--reportformat", "json", pvName}
-	cmd := lvmCmd(args)
+	cmd := c.lvmCommand(args)
 	cmd.Stdout = &outs
 	cmd.Stderr = &stdErr
 
 	err = cmd.Run()
+	err = c.reportLog(context.Background(), "pvs", commandLog(outs.Bytes()), err)
 	filteredStdErr := filterStdErr(cmd.String(), stdErr, benignAlwaysStdErr)
 	if err != nil {
 		return pvData, cmd.String(), filteredStdErr, fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, filteredStdErr.String())
@@ -769,10 +789,10 @@ func (c commands) ExtendLVFullVGSpace(vgName, lvName string) (string, error) {
 // GetThinPoolUsage reads vgName/poolName afresh — sizes, how full the data and
 // the metadata are, the chunk size and lv_when_full — for the on-demand growth
 // of file devices, which cannot wait for the next scan.
-func (commands) GetThinPoolUsage(ctx context.Context, vgName, poolName string) (internal.ThinPoolUsage, error) {
+func (c commands) GetThinPoolUsage(ctx context.Context, vgName, poolName string) (internal.ThinPoolUsage, error) {
 	args := []string{"lvs", "--reportformat", "json", "--units", "B", "--nosuffix",
 		"-o", "lv_size,data_percent,lv_metadata_size,metadata_percent,chunk_size,lv_when_full,vg_free,vg_extent_size", vgName + "/" + poolName}
-	out, err := runLVMOutput(ctx, args)
+	out, err := c.runLVMOutput(ctx, args)
 	if err != nil {
 		return internal.ThinPoolUsage{}, err
 	}
@@ -782,7 +802,7 @@ func (commands) GetThinPoolUsage(ctx context.Context, vgName, poolName string) (
 	}
 	// The volumes in the pool and the spare metadata volume: all LVs of the
 	// Volume Group, hidden ones included.
-	out, err = runLVMOutput(ctx, []string{"lvs", "-a", "--reportformat", "json", "--units", "B", "--nosuffix",
+	out, err = c.runLVMOutput(ctx, []string{"lvs", "-a", "--reportformat", "json", "--units", "B", "--nosuffix",
 		"-o", "vg_name,vg_uuid,lv_name,lv_uuid,lv_size,pool_lv,lv_attr,data_percent,metadata_percent,metadata_lv,chunk_size", vgName})
 	if err != nil {
 		return u, err
@@ -791,12 +811,13 @@ func (commands) GetThinPoolUsage(ctx context.Context, vgName, poolName string) (
 	return u, err
 }
 
-func runLVMOutput(ctx context.Context, args []string) ([]byte, error) {
+func (c commands) runLVMOutput(ctx context.Context, args []string) ([]byte, error) {
 	cmd := lvmCmdContext(ctx, args)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	err := cmd.Run()
+	if err = c.reportLog(ctx, args[0], commandLog(stdout.Bytes()), err); err != nil {
 		return nil, lvmCommandError(cmd.String(), err, stderr)
 	}
 	return stdout.Bytes(), nil

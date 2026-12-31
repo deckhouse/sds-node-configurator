@@ -25,6 +25,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"log"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -629,6 +630,106 @@ func TestVGActivateZero(t *testing.T) {
 	}
 }
 
+func TestLVMReportDiagnostics(t *testing.T) {
+	// lvs --reportformat json -o lv_name nosuchvg, LVM 2.03.42, exit 5.
+	const missingVG = `{
+      "report": [{"lv": []}],
+      "log": [
+          {"log_seq_num":"1", "log_type":"error", "log_context":"processing", "log_object_type":"vg", "log_object_name":"nosuchvg", "log_object_id":"", "log_object_group":"", "log_object_group_id":"", "log_message":"Volume group \"nosuchvg\" not found", "log_errno":"-1", "log_ret_code":"0"},
+          {"log_seq_num":"2", "log_type":"error", "log_context":"processing", "log_object_type":"vg", "log_object_name":"nosuchvg", "log_object_id":"", "log_object_group":"", "log_object_group_id":"", "log_message":"Cannot process volume group nosuchvg", "log_errno":"-1", "log_ret_code":"0"},
+          {"log_seq_num":"3", "log_type":"status", "log_context":"processing", "log_object_type":"vg", "log_object_name":"nosuchvg", "log_object_id":"", "log_object_group":"", "log_object_group_id":"", "log_message":"failure", "log_errno":"-1", "log_ret_code":"5"}
+      ]
+	}`
+	cmd := NewCommandsWithReportCommand(func(string, ...string) *exec.Cmd {
+		cmd := exec.Command("sh", "-c", "cat; exit 5")
+		cmd.Stdin = strings.NewReader(missingVG)
+		return cmd
+	})
+	_, _, stderr, err := cmd.GetLV(t.Context(), "nosuchvg", "lv")
+	var missing *VGNotFoundError
+	require.ErrorAs(t, err, &missing)
+	require.ErrorContains(t, missing.Unwrap(), "Volume group \"nosuchvg\" not found\nCannot process volume group nosuchvg")
+	require.NotContains(t, missing.Unwrap().Error(), "failure")
+	require.Empty(t, stderr.String())
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit)
+	require.Equal(t, 5, exit.ExitCode())
+
+	const mixed = `{"report":[{"vg":[]}],
+	Consider pruning vg-1 VG archive with more than 1024 MiB in 1000 files.
+	"log":[
+		{"log_type":"print","log_message":"Clear pvid and info for filtered dev /dev/nbd1."},
+		{"log_type":"warn","log_message":"one\nRegex version mismatch, expected: a actual: b\ntwo"},
+		{"log_type":"info","log_message":"info"},
+		{"log_type":"status","log_message":"success"},
+		{"log_type":"error","log_message":"three"}
+	]}`
+	cmd = NewCommandsWithReportCommand(func(string, ...string) *exec.Cmd {
+		return exec.Command("sh", "-c", `printf "%s" "$1"; printf "stderr" >&2`, "vgs", mixed)
+	})
+	var logged bytes.Buffer
+	writer := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(writer) })
+	for range 2 {
+		var lines []string
+		ctx := WithReportLog(t.Context(), func(line string) { lines = append(lines, line) })
+		_, _, stderr, err := cmd.GetAllVGs(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "stderr\n", stderr.String())
+		require.Equal(t, []string{"one", "two", "three"}, lines)
+	}
+	require.Equal(t, 1, strings.Count(logged.String(), "LVM vgs warn: one"))
+	require.Equal(t, 1, strings.Count(logged.String(), "LVM vgs error: three"))
+	for _, out := range []string{`{"report":[]}`, `{"report":[],"log":[`, `{"log":[{"log_type":"status","log_message":"failure"}]}`} {
+		c := commands{warnings: &reportLogger{}}
+		ctx := WithReportLog(t.Context(), func(line string) { t.Fatalf("unexpected diagnostic: %s", line) })
+		require.NoError(t, c.reportLog(ctx, "pvs", commandLog([]byte(out)), nil))
+	}
+}
+
+func TestVGLogicalVolumesReportLog(t *testing.T) {
+	const report = `{"report":[{"lv":[{"lv_name":"tp","vg_name":"vg"}]}],"log":[{"log_type":"warn","log_message":"Failed to set up async io, using sync io."}]}`
+	for _, code := range []string{"0", "5"} {
+		t.Run(code, func(t *testing.T) {
+			cmd := NewCommandsWithReportCommand(func(string, ...string) *exec.Cmd {
+				cmd := exec.Command("sh", "-c", `cat; echo diagnostic >&2; exit "$1"`, "lvs", code)
+				cmd.Stdin = strings.NewReader(report)
+				return cmd
+			})
+			var lines []string
+			ctx := WithReportLog(t.Context(), func(line string) { lines = append(lines, line) })
+			lvs, _, stderr, err := cmd.GetVGLogicalVolumes(ctx, "vg")
+			require.Equal(t, "diagnostic\n", stderr.String())
+			require.Equal(t, []string{"Failed to set up async io, using sync io."}, lines)
+			if code == "5" {
+				require.ErrorContains(t, err, lines[0])
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, lvs, 1)
+			require.Equal(t, "tp", lvs[0].LVName)
+		})
+	}
+}
+
+func TestReportLogMissingPV(t *testing.T) {
+	// Command log from a partial VG with a missing disk, LVM 2.03.42.
+	const out = `{"log":[
+          {"log_seq_num":"1", "log_type":"warn", "log_context":"processing", "log_object_type":"vg", "log_object_name":"rv", "log_object_id":"0Lj56d-7B9C-74aw-P8Tl-1JIF-aPjL-j2QdlK", "log_object_group":"", "log_object_group_id":"", "log_message":"WARNING: Couldn't find device with uuid bxQWEl-En43-uVRq-jOuf-pSsb-ZJ11-5QBYp7.", "log_errno":"0", "log_ret_code":"0"},
+          {"log_seq_num":"2", "log_type":"warn", "log_context":"processing", "log_object_type":"vg", "log_object_name":"rv", "log_object_id":"0Lj56d-7B9C-74aw-P8Tl-1JIF-aPjL-j2QdlK", "log_object_group":"", "log_object_group_id":"", "log_message":"WARNING: VG rv is missing PV bxQWEl-En43-uVRq-jOuf-pSsb-ZJ11-5QBYp7 (last written to /dev/sdh).", "log_errno":"0", "log_ret_code":"0"}
+	]}`
+	var groups []string
+	ctx := WithReportLog(t.Context(), func(line string) {
+		uuid, vg := ReportPV(line)
+		require.Equal(t, "bxQWEl-En43-uVRq-jOuf-pSsb-ZJ11-5QBYp7", uuid)
+		groups = append(groups, vg)
+	})
+	c := commands{warnings: &reportLogger{}}
+	require.NoError(t, c.reportLog(ctx, "lvs", commandLog([]byte(out)), nil))
+	require.Equal(t, []string{"", "rv"}, groups)
+}
+
 func TestVGActivatePartial(t *testing.T) {
 	const (
 		refusal = "  WARNING: Couldn't find device with uuid abc-123.\n  WARNING: VG vg is missing PV abc-123 (last written to /dev/sdc).\n  Refusing activation of partial LV vg/bad.  Use '--activationmode partial' to override.\n"
@@ -638,12 +739,17 @@ func TestVGActivatePartial(t *testing.T) {
 		]}]}`
 	)
 	withExtra := strings.Replace(report, `]}]}`, `,{"vg_name":"vg","vg_uuid":"id","vg_attr":"wz-pn-","lv_name":"extra","lv_uuid":"e","lv_attr":"-wi-------"}]}]}`, 1)
+	withLog := func(log string) string { return strings.TrimSuffix(report, "}") + `,"log":[` + log + `]}` }
 	for _, tc := range []struct {
 		name, diagnostic, output string
 		code, scanCode           int
 		shared, wantOK           bool
 	}{
 		{"confirmed", refusal, report, 5, 0, false, true},
+		{"missing disk in JSON", refusal, withLog(`{"log_type":"warn","log_message":"WARNING: VG vg is missing PV abc-123."}`), 5, 0, false, true},
+		{"other VG in JSON", refusal, withLog(`{"log_type":"warn","log_message":"WARNING: VG vg2 is missing PV other."}`), 5, 0, false, true},
+		{"unattributed JSON error", refusal, withLog(`{"log_type":"error","log_message":"Failed to read metadata."}`), 5, 0, false, true},
+		{"async fallback", refusal, withLog(`{"log_type":"warn","log_message":"Failed to set up async io, using sync io."}`), 5, 0, false, true},
 		{"startup", refusal, report, 5, 0, false, true},
 		{"deleted one of two", refusal, report, 5, 0, false, true},
 		{"created inactive", refusal, withExtra, 5, 0, false, true},

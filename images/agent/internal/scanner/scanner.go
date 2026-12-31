@@ -574,7 +574,9 @@ func (s *scanner) fillTheCache(ctx context.Context, log logger.Logger, cache *ca
 	now := time.Now()
 	lvsReadAt := s.clock.Now()
 	started := now
-	lvs, lvsErr, err := s.scanLVs(ctx, log, cfg)
+	var reportLog []string
+	scanCtx := utils.WithReportLog(ctx, func(line string) { reportLog = append(reportLog, line) })
+	lvs, lvsErr, err := s.scanLVs(scanCtx, log, cfg)
 	log.Trace(fmt.Sprintf("LVS command runs for: %s", realClock.Since(now).String()))
 	if err != nil {
 		countAbandonedScan(metrics, "lvs", err)
@@ -583,7 +585,7 @@ func (s *scanner) fillTheCache(ctx context.Context, log logger.Logger, cache *ca
 
 	now = time.Now()
 	vgsReadAt := s.clock.Now()
-	vgs, vgsErr, err := s.scanVGs(ctx, log, cfg)
+	vgs, vgsErr, err := s.scanVGs(scanCtx, log, cfg)
 	log.Trace(fmt.Sprintf("VGS command runs for: %s", realClock.Since(now).String()))
 	if err != nil {
 		countAbandonedScan(metrics, "vgs", err)
@@ -591,7 +593,7 @@ func (s *scanner) fillTheCache(ctx context.Context, log logger.Logger, cache *ca
 	}
 
 	now = time.Now()
-	pvs, pvsErr, err := s.scanPVs(ctx, log, cfg)
+	pvs, pvsErr, err := s.scanPVs(scanCtx, log, cfg)
 	log.Trace(fmt.Sprintf("PVS command runs for: %s", realClock.Since(now).String()))
 	if err != nil {
 		countAbandonedScan(metrics, "pvs", err)
@@ -607,7 +609,7 @@ func (s *scanner) fillTheCache(ctx context.Context, log logger.Logger, cache *ca
 		log.Info("a PV references a VG absent from the VG list, re-scanning VGs")
 		now = time.Now()
 		vgsReadAt = s.clock.Now()
-		vgs, vgsErr, err = s.scanVGs(ctx, log, cfg)
+		vgs, vgsErr, err = s.scanVGs(scanCtx, log, cfg)
 		log.Trace(fmt.Sprintf("VGS re-scan for late VG runs for: %s", realClock.Since(now).String()))
 		if err != nil {
 			return err
@@ -660,14 +662,14 @@ func (s *scanner) fillTheCache(ctx context.Context, log logger.Logger, cache *ca
 		log.Info("re-scanning LVs and VGs after activation attempt")
 		now = time.Now()
 		lvsReadAt = s.clock.Now()
-		lvs, lvsErr, err = s.scanLVs(ctx, log, cfg)
+		lvs, lvsErr, err = s.scanLVs(scanCtx, log, cfg)
 		log.Trace(fmt.Sprintf("LVS re-scan runs for: %s", realClock.Since(now).String()))
 		if err != nil {
 			return err
 		}
 		now = time.Now()
 		vgsReadAt = s.clock.Now()
-		vgs, vgsErr, err = s.scanVGs(ctx, log, cfg)
+		vgs, vgsErr, err = s.scanVGs(scanCtx, log, cfg)
 		log.Trace(fmt.Sprintf("VGS re-scan runs for: %s", realClock.Since(now).String()))
 		if err != nil {
 			return err
@@ -738,6 +740,7 @@ func (s *scanner) fillTheCache(ctx context.Context, log logger.Logger, cache *ca
 	if s.volumes != nil {
 		scan := s.volumes.newScan(vgs, lvs)
 		scan.pvs = pvs
+		scan.reportLog = reportLog
 		scan.diagnostics = []bytes.Buffer{lvsErr, vgsErr, pvsErr}
 		s.volumes.submit(scan)
 	}

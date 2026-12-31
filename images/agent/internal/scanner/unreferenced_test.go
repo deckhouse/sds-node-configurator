@@ -231,6 +231,20 @@ func TestVolumeScanDiagnostics(t *testing.T) {
 	}
 	require.True(t, scan.checkDiagnostics())
 	require.Equal(t, map[string]bool{"ab": true, "b": true, "data": true}, scan.busy)
+	scan.busy = map[string]bool{}
+	scan.pvs = []internal.PVData{{PVName: "/dev/sdi", PVUuid: "dup", VGName: "ab"}, {PVName: "[unknown]", PVUuid: "lost", VGName: "b"}}
+	scan.diagnostics = nil
+	scan.reportLog = []string{
+		"WARNING: Not using device /dev/mapper/e2edup for PV dup.",
+		"WARNING: PV dup prefers device /dev/sdi because device is used by LV.",
+		"WARNING: Couldn't find device with uuid lost.",
+		"WARNING: VG b is missing PV lost (last written to /dev/sdh).",
+		"WARNING: incomplete scan",
+		"WARNING: PV /dev/sda in VG a is using an old PV header, modify the VG to update.",
+		"WARNING: PV guest prefers device /dev/sda because device was seen first.",
+	}
+	require.True(t, scan.checkDiagnostics())
+	require.Equal(t, map[string]bool{"ab": true, "b": true}, scan.busy)
 	scan.diagnostics = []bytes.Buffer{*bytes.NewBufferString("WARNING: incomplete scan\n")}
 	require.False(t, scan.checkDiagnostics())
 }

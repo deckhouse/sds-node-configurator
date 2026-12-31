@@ -132,6 +132,7 @@ func (c commands) GrowThinPool(ctx context.Context, vgName, poolName string, siz
 func (c commands) GetVGLogicalVolumes(ctx context.Context, vgName string) ([]internal.LVData, string, bytes.Buffer, error) {
 	cmd := c.lvmCommand([]string{"lvs", "-a", "-o", "+lv_name,vg_name,lv_attr,lv_size,pool_lv,vg_uuid,tags,thin_id,metadata_lv,lv_dm_path,chunk_size,data_percent,metadata_percent,lv_uuid,vg_attr,data_lv,lv_parent,discards,origin_uuid", "--units", "B", "--nosuffix", "--reportformat", "json", vgName})
 	out, stderr, err := c.runLVMCommand(ctx, "lvs:"+vgName, cmd)
+	err = c.reportLog(ctx, "lvs", commandLog(out.Bytes()), err)
 	if err != nil {
 		return nil, cmd.String(), stderr, fmt.Errorf("unable to read volume group logical volumes: %w, stderr: %s", err, reportedStdErr(cmd.String(), stderr))
 	}

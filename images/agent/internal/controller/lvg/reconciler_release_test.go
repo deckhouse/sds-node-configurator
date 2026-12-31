@@ -19,9 +19,12 @@ package lvg
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os/exec"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,6 +45,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
 const (
@@ -68,6 +72,7 @@ type releaseFixture struct {
 	now     time.Time
 	// beforePVs runs before every read of the Physical Volumes.
 	beforePVs func()
+	pvsReader utils.Commands
 }
 
 func newReleaseFixture(t *testing.T, enabled bool) *releaseFixture {
@@ -133,6 +138,9 @@ func newReleaseFixture(t *testing.T, enabled bool) *releaseFixture {
 			dated(ctx, "pvs")
 			if f.beforePVs != nil {
 				f.beforePVs()
+			}
+			if f.pvsReader != nil {
+				return f.pvsReader.GetAllPVs(ctx)
 			}
 			// A copy: LVM does not change an answer it has given.
 			return slices.Clone(f.pvs), "pvs", bytes.Buffer{}, f.pvsErr
@@ -221,6 +229,63 @@ func (f *releaseFixture) staysBlocked(t *testing.T, want string) {
 		assert.Contains(t, message, want)
 		assert.Positive(t, requeue)
 	}
+}
+
+func TestReleaseDuplicatePVInJSON(t *testing.T) {
+	// LVM 2.03.42, pvs with a second path through a dm-linear map. Only
+	// the preferred path has a BlockDevice. Adapt the PVID to the fixture.
+	const report = `{"report":[{"pv":[]}],"log":[
+          {"log_seq_num":"1", "log_type":"warn", "log_context":"processing", "log_object_type":"pv", "log_object_name":"", "log_object_id":"", "log_object_group":"", "log_object_group_id":"", "log_message":"WARNING: Not using device /dev/mapper/e2edup for PV bxQWEl-En43-uVRq-jOuf-pSsb-ZJ11-5QBYp7.", "log_errno":"0", "log_ret_code":"0"},
+          {"log_seq_num":"2", "log_type":"warn", "log_context":"processing", "log_object_type":"pv", "log_object_name":"", "log_object_id":"", "log_object_group":"", "log_object_group_id":"", "log_message":"WARNING: PV bxQWEl-En43-uVRq-jOuf-pSsb-ZJ11-5QBYp7 prefers device /dev/sdi because device is used by LV.", "log_errno":"0", "log_ret_code":"0"}
+	]}`
+	duplicate := func(f *releaseFixture, uuid string) {
+		out := strings.ReplaceAll(report, "bxQWEl-En43-uVRq-jOuf-pSsb-ZJ11-5QBYp7", uuid)
+		f.pvsReader = utils.NewCommandsWithReportCommand(func(string, ...string) *exec.Cmd {
+			rows, err := json.Marshal(f.pvs)
+			if err != nil {
+				panic(err)
+			}
+			return exec.Command("printf", "%s", strings.Replace(out, `"pv":[]`, `"pv":`+string(rows), 1))
+		})
+	}
+	t.Run("before vgreduce", func(t *testing.T) {
+		f := newReleaseFixture(t, true)
+		f.pass()
+		f.later()
+		duplicate(f, "pv-2")
+		message, _ := f.pass()
+		require.Contains(t, message, duplicatePVReason)
+		require.Empty(t, f.releasing(t))
+		f.staysBlocked(t, duplicatePVReason)
+	})
+	t.Run("before pvremove", func(t *testing.T) {
+		f := newReleaseFixture(t, true)
+		f.takeOut()
+		duplicate(f, "pv-2")
+		err := f.r.wipeReleasedPV(t.Context(), releaseVGName, f.pvs[1])
+		require.ErrorContains(t, err, duplicatePVReason)
+	})
+	t.Run("duplicate after vgreduce ends the release", func(t *testing.T) {
+		f := newReleaseFixture(t, true)
+		f.pass()
+		f.later()
+		f.mc.EXPECT().ReduceVG(gomock.Any(), releaseVGName, "/dev/sdb").DoAndReturn(func(context.Context, string, string) (string, error) {
+			f.takeOut()
+			duplicate(f, "pv-2")
+			return "vgreduce", nil
+		})
+		message, _ := f.pass()
+		require.Contains(t, message, duplicatePVReason)
+		require.Empty(t, f.releasing(t))
+		f.pvsReader = nil
+		f.restart()
+		require.False(t, f.r.finishReleases(t.Context(), f.lvg))
+	})
+	t.Run("unrelated PVID", func(t *testing.T) {
+		f := newReleaseFixture(t, true)
+		duplicate(f, "pv-20")
+		f.releasedAfterTwoPasses(t)
+	})
 }
 
 func TestReleaseLostBlockDevices_NothingLost(t *testing.T) {

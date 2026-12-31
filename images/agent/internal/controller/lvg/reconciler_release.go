@@ -63,7 +63,7 @@ type lvmView struct {
 const duplicatePVReason = "LVM reports duplicate devices for this Physical Volume UUID"
 
 // Without -a pvs only lists the preferred device. LVM 2.03.42 reports
-// the other copies on stderr in lvmcache.c:_warn_unused_duplicates.
+// the other copies in the command log (lvmcache.c:_warn_unused_duplicates).
 func (view lvmView) duplicatePV(uuid string) bool {
 	for line := range strings.SplitSeq(view.pvWarnings, "\n") {
 		line = strings.TrimSpace(line)
@@ -305,9 +305,15 @@ func (r *Reconciler) reducePV(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup,
 
 func (r *Reconciler) readPVs(ctx context.Context) (lvmView, error) {
 	view, err := utils.RunWithTimeout(ctx, r.cfg.CmdDeadlineDuration, func(ctx context.Context) (lvmView, error) {
+		var warnings strings.Builder
+		ctx = utils.WithReportLog(ctx, func(line string) {
+			warnings.WriteString(line)
+			warnings.WriteByte('\n')
+		})
 		pvs, command, stderr, err := r.commands.GetAllPVs(ctx)
 		r.log.Debug(command)
-		return lvmView{pvs: pvs, pvWarnings: stderr.String()}, err
+		warnings.Write(stderr.Bytes())
+		return lvmView{pvs: pvs, pvWarnings: warnings.String()}, err
 	})
 	if err != nil {
 		return lvmView{}, fmt.Errorf("unable to list the Physical Volumes: %w", err)
@@ -421,6 +427,9 @@ func (r *Reconciler) assessLostBlockDevice(ctx context.Context, lvg *v1alpha1.LV
 	view, err := readLVM()
 	if err != nil {
 		return retryRelease("LVMReadFailed", "%s: %s, nothing is removed", bdName, err.Error())
+	}
+	if view.duplicatePV(pvUUID) {
+		return blockedRelease("DuplicatePV", "%s: %s (%s), nothing is removed", bdName, duplicatePVReason, pvUUID)
 	}
 
 	var pv *internal.PVData

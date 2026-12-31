@@ -17,7 +17,6 @@ limitations under the License.
 package utils
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -71,9 +70,9 @@ func AbsenceNotConfirmed(lvName, nodeName string, noGroup *VGNotFoundError) erro
 // was not found. Where lvm says it depends on the output format: with the
 // default format the message is a line of stderr; with `--reportformat json`
 // stderr stays empty and the message is an entry of type "error" in the "log"
-// section of the report on stdout. Both are read; report is the stdout of the
-// command, and anything in it that is not such a report is ignored.
-func classifyGetLVError(vgName, lvName string, err error, stderr string, report []byte) error {
+// section of the report on stdout. Check the original entries before splitting
+// their messages into lines: only a complete error establishes absence.
+func classifyGetLVError(vgName, lvName string, err error, stderr string, entries []commandLogEntry) error {
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 5 || vgName == "" || lvName == "" {
 		return err
@@ -88,16 +87,7 @@ func classifyGetLVError(vgName, lvName string, err error, stderr string, report 
 			return &VGNotFoundError{VGName: vgName, cause: err}
 		}
 	}
-	var parsed struct {
-		Log []struct {
-			Type    string `json:"log_type"`
-			Message string `json:"log_message"`
-		} `json:"log"`
-	}
-	if json.Unmarshal(report, &parsed) != nil {
-		return err
-	}
-	for _, entry := range parsed.Log {
+	for _, entry := range entries {
 		if entry.Type != "error" {
 			continue
 		}

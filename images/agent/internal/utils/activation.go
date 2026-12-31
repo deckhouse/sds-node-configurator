@@ -50,8 +50,8 @@ func IsVGPartial(attr string) bool {
 }
 
 var (
-	missingDeviceWarning = regexp.MustCompile(`^WARNING: Couldn't find device with uuid [A-Za-z0-9-]+\.$`)
-	missingPVWarning     = regexp.MustCompile(`^WARNING: VG ([^ ]+) is missing PV [A-Za-z0-9-]+( \(last written to [^)]+\))?\.$`)
+	missingDeviceWarning = regexp.MustCompile(`^WARNING: Couldn't find device with uuid ([A-Za-z0-9-]+)\.$`)
+	missingPVWarning     = regexp.MustCompile(`^WARNING: VG ([^ ]+) is missing PV ([A-Za-z0-9-]+)( \(last written to [^)]+\))?\.$`)
 	partialLVRefusal     = regexp.MustCompile(`^Refusing activation of partial LV ([^/]+)/([^/ ]+)\. +(Use '--activationmode partial' to override|Try '--activationmode degraded')\.$`)
 )
 

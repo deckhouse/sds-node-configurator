@@ -65,6 +65,7 @@ func TestLVsAskForTheColumnsOfTheMeasurement(t *testing.T) {
 	if _, cmd, _, err := c.GetVGLogicalVolumes(context.Background(), "vg"); err != nil {
 		t.Logf("%s: %v", cmd, err)
 	}
+	c.newCommand = nil
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, scan, _, err := c.GetAllLVs(cancelled)

@@ -844,7 +844,7 @@ func TestGetLVAbsence(t *testing.T) {
 				return exec.Command("sh", "-c", `printf '%s' "$1" >&2; printf '%s' '{"report":[{"lv":[]}]}'; exit "$2"`, "sh", tc.stderr, fmt.Sprint(code))
 			}}
 			_, _, _, actualErr := c.GetLV(context.Background(), "probe20261016", "nolv")
-			err := classifyGetLVError("probe20261016", "nolv", tc.err, tc.stderr, []byte(`{"report":[{"lv":[]}]}`))
+			err := classifyGetLVError("probe20261016", "nolv", tc.err, tc.stderr, nil)
 			var absent *LVNotFoundError
 			assert.Equal(t, tc.absent, errors.As(err, &absent))
 			if tc.name != "deadline" {
@@ -902,6 +902,9 @@ func TestGetLVAbsenceInJSONReport(t *testing.T) {
 		{"different VG", lvsReport("other", lv, fmt.Sprintf(`Failed to find logical volume "other/%s"`, lv)), 5, false},
 		{"missing VG", lvsReport(vg, lv, fmt.Sprintf(`Volume group "%s" not found`, vg)), 5, false},
 		{"embedded message", lvsReport(vg, lv, "prefix "+absentMessage), 5, false},
+		{"one line of a longer message", lvsReport(vg, lv, "other error\n"+absentMessage), 5, false},
+		{"warning only", strings.Replace(lvsReport(vg, lv, absentMessage), `"log_type":"error"`, `"log_type":"warn"`, 1), 5, false},
+		{"invalid JSON with an advisory", "Consider pruning vg archives.\n" + lvsReport(vg, lv, absentMessage), 5, false},
 		{"different exit", lvsReport(vg, lv, absentMessage), 3, false},
 		{"no log", `{"report":[{"lv":[]}]}`, 5, false},
 		{"not JSON", absentMessage, 5, false},
@@ -938,7 +941,7 @@ func TestGetLVMissingGroup(t *testing.T) {
 		{"missing volume", `  Failed to find logical volume "vg/lv"`, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := classifyGetLVError("vg", "lv", exit5, tc.stderr, []byte(tc.report))
+			err := classifyGetLVError("vg", "lv", exit5, tc.stderr, commandLog([]byte(tc.report)))
 			var missing *VGNotFoundError
 			require.Equal(t, tc.missing, errors.As(err, &missing), "%v", err)
 			var absent *LVNotFoundError

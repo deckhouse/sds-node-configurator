@@ -34,6 +34,7 @@ type volumeScan struct {
 	lvs         []internal.LVData
 	pvs         []internal.PVData
 	diagnostics []bytes.Buffer
+	reportLog   []string
 	changes     *utils.LVMChangeSnapshot
 	busy        map[string]bool
 }
@@ -97,9 +98,24 @@ func (r *VolumeReporter) run(ctx context.Context, log logger.Logger, timeout tim
 var diagnosticVG = regexp.MustCompile(`(?i)\b(?:VG|volume group)\s+["']?([a-z0-9_+.-]+)["']?(?:\s|:|$)`)
 var diagnosticLV = regexp.MustCompile(`(?i)\b(?:LV|logical volume|thin pool)\s+["']?(?:/dev/)?([a-z0-9_+.-]+)/[a-z0-9_+.-]+`)
 
-// A diagnostic from a node-wide listing can name a single VG, or a PV in
-// that VG. Never infer that the other groups are safe from an unknown line.
 func (s *volumeScan) checkDiagnostics() bool {
+	// LVM's JSON log includes routine scan messages. Only a duplicate
+	// or missing PV can defer reporting, and only for its own VG.
+	for _, line := range s.reportLog {
+		uuid, vg := utils.ReportPV(line)
+		if uuid == "" {
+			continue
+		}
+		if vg != "" {
+			s.busy[vg] = true
+		}
+		for _, pv := range s.pvs {
+			if pv.PVUuid == uuid && pv.VGName != "" {
+				s.busy[pv.VGName] = true
+			}
+		}
+	}
+	// An unattributed line on real stderr still invalidates the scan.
 	for _, stderr := range s.diagnostics {
 		if stderr.Len() == 0 {
 			continue
