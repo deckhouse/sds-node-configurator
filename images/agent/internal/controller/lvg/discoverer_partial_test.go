@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -32,6 +33,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
 	mock_utils "github.com/deckhouse/sds-node-configurator/images/agent/internal/mock_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 )
 
 func partialVGFixture(t *testing.T, extra string) (*Discoverer, []internal.LVData) {
@@ -65,7 +67,7 @@ func TestPartialVGPublishesPoolHealthOnly(t *testing.T) {
 	warning := "  WARNING: VG " + bdRaceVGName + " is missing PV abc-123 (last written to /dev/sdd).\n"
 	d.sdsCache.StoreLVs(rows, *bytes.NewBufferString(warning))
 	for _, row := range []internal.LVData{rows[0], rows[3]} {
-		d.commands.(*mock_utils.MockCommands).EXPECT().GetLV(bdRaceVGName, row.LVName).
+		d.commands.(*mock_utils.MockCommands).EXPECT().GetLV(gomock.Any(), bdRaceVGName, row.LVName).
 			Return(row, "lvs", *bytes.NewBufferString(warning), nil).AnyTimes()
 	}
 	lvg := bdRaceLVG()
@@ -77,9 +79,14 @@ func TestPartialVGPublishesPoolHealthOnly(t *testing.T) {
 	require.NoError(t, d.cl.Create(ctx, lvg))
 	require.NoError(t, d.cl.Status().Update(ctx, lvg))
 	require.NoError(t, d.cl.Create(ctx, bdRaceBlockDevice(true)))
+	publish := func() {
+		p := FiguresPublisher{Client: d.cl, Node: bdRaceNode, Log: d.log, Source: NewPoolStatusSource(d.sdsCache, &thinpoolusage.Store{})}
+		require.NoError(t, p.Publish(ctx, thinpoolusage.Pass{}))
+	}
 	var version string
 	for range 2 {
 		d.LVMVolumeGroupDiscoverReconcile(ctx)
+		publish()
 		var got v1alpha1.LVMVolumeGroup
 		require.NoError(t, d.cl.Get(ctx, client.ObjectKeyFromObject(lvg), &got))
 		cond := bdRaceVGReadyCondition(t, got)
@@ -117,6 +124,7 @@ func TestPartialVGPublishesPoolHealthOnly(t *testing.T) {
 	}
 	d.sdsCache.StoreLVs(rows, bytes.Buffer{})
 	d.LVMVolumeGroupDiscoverReconcile(ctx)
+	publish()
 	var restored v1alpha1.LVMVolumeGroup
 	require.NoError(t, d.cl.Get(ctx, client.ObjectKeyFromObject(lvg), &restored))
 	ready := bdRaceVGReadyCondition(t, restored)
@@ -162,7 +170,7 @@ func TestPartialVGChecksComponents(t *testing.T) {
 			require.Len(t, candidates, 1)
 			ready := make(map[string]bool)
 			for _, pool := range candidates[0].StatusThinPools {
-				ready[pool.Name] = pool.Ready
+				ready[pool.LV.LVName] = pool.Ready
 			}
 			assert.Equal(t, map[string]bool{"intact": true, "affected": false}, ready)
 		})
@@ -174,7 +182,7 @@ func TestPartialVGKeepsUnrelatedErrors(t *testing.T) {
 	const diagnostic = "WARNING: Couldn't find device with uuid abc-123.\nFailed to read metadata.\n"
 	d.sdsCache.StoreLVs(rows, *bytes.NewBufferString(diagnostic))
 	for _, row := range []internal.LVData{rows[0], rows[3]} {
-		d.commands.(*mock_utils.MockCommands).EXPECT().GetLV(bdRaceVGName, row.LVName).
+		d.commands.(*mock_utils.MockCommands).EXPECT().GetLV(gomock.Any(), bdRaceVGName, row.LVName).
 			Return(row, "lvs", *bytes.NewBufferString(diagnostic), nil)
 	}
 	candidates, err := d.GetLVMVolumeGroupCandidates(context.Background(), nil)
@@ -198,7 +206,7 @@ func TestPartialVGHealthyNestedPool(t *testing.T) {
 	require.Len(t, candidates, 1)
 	require.Len(t, candidates[0].StatusThinPools, 2)
 	for _, pool := range candidates[0].StatusThinPools {
-		assert.True(t, pool.Ready, "%s: %s", pool.Name, pool.Message)
+		assert.True(t, pool.Ready, "%s: %s", pool.LV.LVName, pool.Message)
 	}
 }
 
@@ -249,7 +257,7 @@ func TestPartialVGBackingPools(t *testing.T) {
 			require.Len(t, candidates, 1)
 			ready := make(map[string]bool)
 			for _, pool := range candidates[0].StatusThinPools {
-				ready[pool.Name] = pool.Ready
+				ready[pool.LV.LVName] = pool.Ready
 			}
 			assert.Equal(t, map[string]bool{"intact": tc.cacheReady, "affected": tc.vdoReady}, ready)
 		})

@@ -139,6 +139,12 @@ func getAvailableSpace(
 		if tp == nil {
 			return LVGSpaceInfo{}, fmt.Errorf("thin pool %s not found in LVG %s", key.ThinPoolName, key.LVGName)
 		}
+		// A pool the agent could not read keeps the figures it last wrote, which no longer
+		// describe it, and a volume placed in it may not be creatable: the pool is offered to
+		// no one, Pods and the replicas of sds-replicated-volume alike.
+		if !tp.Ready {
+			return LVGSpaceInfo{}, fmt.Errorf("thin pool %s in LVMVolumeGroup %s is not ready: %s", key.ThinPoolName, key.LVGName, tp.Message)
+		}
 		totalCapacity = tp.AllocatedSize.Value() + tp.AvailableSpace.Value()
 		reportedFree = tp.AvailableSpace.Value()
 	}
@@ -170,22 +176,9 @@ type poolClaim struct {
 	pvc  string
 	key  cache.StoragePoolKey
 	size int64
-}
-
-// checkPoolHasSpace checks if a storage pool has enough space for the requested size.
-func checkPoolHasSpace(
-	ctx context.Context,
-	cl client.Client,
-	reservationCache *cache.Cache,
-	key cache.StoragePoolKey,
-	requestedSize int64,
-	ownReservationIDs ...string,
-) (bool, error) {
-	spaceInfo, err := getAvailableSpace(ctx, cl, reservationCache, key, ownReservationIDs...)
-	if err != nil {
-		return false, err
-	}
-	return spaceInfo.AvailableSpace >= requestedSize, nil
+	// sourceInAnotherNamespace is a claim of a PVC whose data source lies in another
+	// namespace: the reasons on its pool do not describe the pool (see checkPodClaims).
+	sourceInAnotherNamespace bool
 }
 
 // storagePoolKeyFromSCLVG creates a StoragePoolKey from an SCLVMVolumeGroup and device type.

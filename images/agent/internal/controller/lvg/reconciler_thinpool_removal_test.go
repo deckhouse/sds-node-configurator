@@ -17,6 +17,7 @@ limitations under the License.
 package lvg
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/mock_utils"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
 const thinPoolTestVG = "data-vg"
@@ -40,7 +42,7 @@ func thinPoolLVG(pools ...string) *v1alpha1.LVMVolumeGroup {
 			ActualVGNameOnTheNode: thinPoolTestVG,
 			Local:                 v1alpha1.LVMVolumeGroupLocalSpec{NodeName: "test_node"},
 		},
-		Status: v1alpha1.LVMVolumeGroupStatus{VGSize: resource.MustParse("10Gi")},
+		Status: v1alpha1.LVMVolumeGroupStatus{VGSize: resource.MustParse("10Gi"), VGFree: resource.MustParse("10Gi")},
 	}
 	for _, p := range pools {
 		lvg.Spec.ThinPools = append(lvg.Spec.ThinPools, v1alpha1.LVMVolumeGroupThinPoolSpec{Name: p, Size: "1Gi"})
@@ -49,7 +51,7 @@ func thinPoolLVG(pools ...string) *v1alpha1.LVMVolumeGroup {
 }
 
 func thinPoolLV(vg, name, tags string) internal.LVData {
-	return internal.LVData{VGName: vg, LVName: name, LVAttr: "twi-aotz--", LVSize: resource.MustParse("1Gi"), LvTags: tags}
+	return internal.LVData{VGName: vg, LVName: name, LVAttr: "twi-aotz--", LVSize: resource.MustParse("1Gi"), ChunkSize: resource.MustParse("64Ki"), LvTags: tags}
 }
 
 func thinLV(vg, name, pool string) internal.LVData {
@@ -103,8 +105,9 @@ func TestRemoveThinPoolsDroppedFromSpecReportsAPoolLVMKept(t *testing.T) {
 	assert.Contains(t, kept, "thin pool dropped")
 }
 
-// Every pool the spec declares gets the mark, the ones created now and the ones
-// that were there already; a pool of the same name in another Volume Group is
+// Every pool the spec declares gets the mark: the ones created now from the
+// lvcreate that creates them, with no lvchange after it, and the ones that were
+// there already by lvchange; a pool of the same name in another Volume Group is
 // not taken for this one's.
 func TestReconcileThinPoolsTagsTheDeclaredPools(t *testing.T) {
 	ctx := context.Background()
@@ -115,7 +118,7 @@ func TestReconcileThinPoolsTagsTheDeclaredPools(t *testing.T) {
 	lvg := thinPoolLVG("existing", "tagged", "new")
 	require.NoError(t, r.cl.Create(ctx, lvg))
 	tag := declaredThinPoolTag(lvg.Name)
-	vg := internal.VGData{VGName: thinPoolTestVG, VGSize: resource.MustParse("10Gi")}
+	vg := internal.VGData{VGName: thinPoolTestVG, VGSize: resource.MustParse("10Gi"), VGFree: resource.MustParse("10Gi")}
 	lvs := []internal.LVData{
 		thinPoolLV(thinPoolTestVG, "existing", ""),
 		thinPoolLV(thinPoolTestVG, "tagged", tag),
@@ -123,7 +126,33 @@ func TestReconcileThinPoolsTagsTheDeclaredPools(t *testing.T) {
 	}
 
 	mc.EXPECT().LVChangeAddTag(gomock.Any(), thinPoolTestVG, "existing", tag).Return("lvchange", nil)
-	mc.EXPECT().CreateThinPool("new", thinPoolTestVG, gomock.Any(), tag).Return("lvcreate", nil)
+	mc.EXPECT().CreateThinPool(gomock.Any(), "new", thinPoolTestVG, lvg.Name, gomock.Any()).Return("lvcreate", nil)
 
+	created := createdThinPool(thinPoolTestVG, "new")
+	created[0].LvTags = tag
+	mc.EXPECT().GetVGLogicalVolumes(gomock.Any(), thinPoolTestVG).Return(append(lvs, created...), "lvs", bytes.Buffer{}, nil)
+	mc.EXPECT().GetAllVGs(gomock.Any()).Return([]internal.VGData{vg}, "vgs", bytes.Buffer{}, nil)
 	require.NoError(t, r.reconcileThinPoolsIfNeeded(ctx, lvg, vg, lvs))
+}
+
+// An unfinished remove has an unknown outcome and must not report a command failure.
+func TestDroppedThinPoolRemovalRetriesUnfinishedCommand(t *testing.T) {
+	for _, pending := range []error{context.DeadlineExceeded, context.Canceled, utils.ErrCommandStillRunning} {
+		t.Run(pending.Error(), func(t *testing.T) {
+			ctx := context.Background()
+			r, mc, group, vg, _ := creationBudgetFixture(t, 10<<30, 10<<30, 0)
+			vg.VGTags = declaredThinPoolTag(group.Name)
+			require.NoError(t, r.cl.Create(ctx, group))
+			r.sdsCache.StoreVGs([]internal.VGData{vg}, bytes.Buffer{})
+			r.sdsCache.StoreLVs([]internal.LVData{thinPoolLV("vg", "dropped", declaredThinPoolTag(group.Name))}, bytes.Buffer{})
+			mc.EXPECT().GetVGLogicalVolumes(gomock.Any(), "vg").Return(r.lvsOfVG("vg"), "lvs", bytes.Buffer{}, nil)
+			mc.EXPECT().RemoveEmptyThinPool(gomock.Any(), "vg", "dropped").Return(false, "lvremove", pending)
+			retry, err := r.reconcileLVGUpdateFunc(ctx, group, nil)
+			require.NoError(t, err)
+			require.Positive(t, retry)
+			for _, condition := range group.Status.Conditions {
+				require.NotEqual(t, internal.ReasonThinPoolReconcileFailed, condition.Reason)
+			}
+		})
+	}
 }

@@ -29,7 +29,7 @@
 
           What to do depends on the reason:
 
-          - `Unconfirmed`: nothing confirms that the Logical Volume is gone. Most often its Volume Group is not found on the node because the disk is disconnected or has failed. Connect the disk again, and the deletion goes on by itself. **Only if the disk is lost for good**, delete its LVMVolumeGroup (`d8 k delete lvmvolumegroup {{ $labels.lvm_volume_group }}`) and the BlockDevices the condition names after that. For any other message, follow what it says.
+          - `Unconfirmed`: the agent cannot confirm that the Logical Volume is gone. Reconnect missing disks. If a disk is permanently lost, [check dependent snapshots and the conditions for release](https://deckhouse.io/modules/sds-node-configurator/stable/faq.html#deleting-volumes-on-a-lost-node) before deleting its LVMVolumeGroup.
           - `ForeignFinalizers`: another controller, usually a CSI driver, still holds the volume. Find out why on its side. Do not remove its finalizer by hand: the agent would then delete a Logical Volume that may be in use.
           - `Failed`: the agent cannot remove the Logical Volume. The condition has the error; the agent may have stopped retrying.
           - `NotReported`: the agent has not handled the deletion. Check that its Pod on the node is running: `d8 k -n d8-sds-node-configurator get pods -o wide`.

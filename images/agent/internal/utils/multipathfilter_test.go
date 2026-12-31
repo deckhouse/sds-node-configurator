@@ -17,13 +17,18 @@ limitations under the License.
 package utils
 
 import (
+	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -227,6 +232,28 @@ func TestRefreshUnreadableMultipathDevices_AnnouncesTheSetOnceAndOnChange(t *tes
 	assert.Equal(t, 2, CountUnreadableMultipathMaps(UnreadableMultipathDevices()), "one count per map, not per spelling")
 }
 
+// While the status report is held back by one left running, the log says so
+// once, and says once more when the report is read again; the passes in
+// between are quiet.
+func TestRefreshUnreadableMultipathDevices_SaysOnceThatTheReportIsHeldBack(t *testing.T) {
+	withFakeSysBlock(t)
+	withMultipathStatus(t, "", errMultipathStatusStillRunning)
+	log, out := capturingLog(t)
+	const held = "dmsetup status of an earlier lvm scan pass is still running"
+
+	RefreshUnreadableMultipathDevices(log)
+	assert.Equal(t, 1, strings.Count(out.String(), held), "the report held back is said")
+	RefreshUnreadableMultipathDevices(log)
+	assert.Equal(t, 1, strings.Count(out.String(), held), "and not again on the next pass")
+
+	multipathStatus = func() ([]byte, error) { return nil, nil }
+	RefreshUnreadableMultipathDevices(log)
+	assert.Contains(t, out.String(), "the multipath status report is read again")
+	out.Reset()
+	RefreshUnreadableMultipathDevices(log)
+	assert.NotContains(t, out.String(), "read again", "the report read again is said once")
+}
+
 func TestUnreadableMultipathDevices_NoSysfs(t *testing.T) {
 	root := withFakeSysBlock(t)
 	require.NoError(t, os.RemoveAll(root))
@@ -309,4 +336,129 @@ func TestMultipathStatusArgs_DoNotFlushThinPools(t *testing.T) {
 	require.NotEqual(t, -1, status, "the command is a dmsetup status: %v", args)
 	assert.Contains(t, args[status+1:], "--noflush", "the status request must not flush other targets: %v", args)
 	assert.Contains(t, args[status+1:], "multipath", "the report is filtered to the multipath target: %v", args)
+}
+
+// The status report must end at its deadline even when the process it started
+// cannot be stopped: the deadline kills nsenter, but a dmsetup in
+// uninterruptible sleep stays and keeps the output pipe open, and without a
+// bound on that wait the scan pass waited for it. Here a grandchild holds the
+// pipe the same way.
+func TestMultipathStatusOutput_EndsAtTheDeadline(t *testing.T) {
+	waitForMultipathStatusExit(t)
+	shortenMultipathStatusWaitDelay(t)
+	cmd, _ := reportOutlivedByAGrandchild(t)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := multipathStatusOutput(cmd)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.Error(t, err, "output cut short by the deadline is not a report")
+		require.NotNil(t, cmd.Process, "the report is started")
+	case <-time.After(2 * time.Second):
+		t.Fatal("the status report waited for a process that outlived its deadline")
+	}
+}
+
+// waitForMultipathStatusExit waits for a report left behind by an earlier test
+// to exit, now and at the end of the test, so that no test sees the report of
+// another as still running.
+func waitForMultipathStatusExit(t *testing.T) {
+	t.Helper()
+	exited := func() bool { return !multipathStatusRunning.Load() }
+	require.Eventually(t, exited, 10*time.Second, 10*time.Millisecond)
+	t.Cleanup(func() { require.Eventually(t, exited, 10*time.Second, 10*time.Millisecond) })
+}
+
+// shortenMultipathStatusWaitDelay cuts the wait for the output pipe after the
+// deadline from the second of the agent to 20 milliseconds for the test:
+// the package's tests run many times, and the length of the wait is not what
+// they check, only that the report ends while its grandchild still lives.
+func shortenMultipathStatusWaitDelay(t *testing.T) {
+	t.Helper()
+	saved := multipathStatusWaitDelay
+	multipathStatusWaitDelay = 20 * time.Millisecond
+	t.Cleanup(func() { multipathStatusWaitDelay = saved })
+}
+
+// reportOutlivedByAGrandchild returns a status report whose process starts a
+// grandchild that holds the output pipe, as a dmsetup stuck in the kernel
+// does, and lives far longer than any wait of the test. The deadline of the
+// report comes as soon as the grandchild is started: the command reacts to the
+// end of its context the same way, deadline or cancellation, so the context is
+// cancelled then, and the deadline always finds the grandchild alive, however
+// slowly the shell starts.
+// The returned function kills the grandchild — the moment the process left
+// behind exits; the end of the test kills it too.
+func reportOutlivedByAGrandchild(t *testing.T) (*exec.Cmd, func()) {
+	t.Helper()
+	started := filepath.Join(t.TempDir(), "started")
+	ctx, cancel := context.WithCancel(context.Background())
+	// The shell leads a process group of its own and writes its pid, the id of
+	// the group, once the grandchild is forked.
+	cmd := exec.CommandContext(ctx, "/usr/bin/env", "sh", "-c", "sleep 30 & echo $$ > "+started+".tmp && mv "+started+".tmp "+started+"; wait")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	group := func() int {
+		data, err := os.ReadFile(started)
+		if err != nil {
+			return 0
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil {
+			return 0
+		}
+		return pid
+	}
+	go func() {
+		tick := time.NewTicker(5 * time.Millisecond)
+		defer tick.Stop()
+		for group() == 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+		cancel()
+	}()
+	kill := func() {
+		if pid := group(); pid > 0 {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}
+	}
+	t.Cleanup(func() {
+		cancel()
+		kill()
+	})
+	return cmd, kill
+}
+
+// A status report abandoned at its deadline leaves its dmsetup behind, stuck
+// in the kernel. The next scan pass must not start another one while it
+// lives: a pass comes every few seconds, and each would leave one more
+// process stuck on the same lock. The pass goes without the report, as when
+// the report fails, and the report is asked for again once the process left
+// behind has exited. Here a grandchild outlives the deadline the same way.
+func TestMultipathStatusOutput_DoesNotStartWhileThePreviousOneLives(t *testing.T) {
+	waitForMultipathStatusExit(t)
+	shortenMultipathStatusWaitDelay(t)
+	first, exitLeftBehind := reportOutlivedByAGrandchild(t)
+	_, err := multipathStatusOutput(first)
+	require.Error(t, err, "output cut short by the deadline is not a report")
+	require.NotNil(t, first.Process, "the first report is started")
+
+	marker := filepath.Join(t.TempDir(), "started")
+	second := exec.Command("/usr/bin/env", "sh", "-c", "echo started > "+marker)
+	_, err = multipathStatusOutput(second)
+	require.Error(t, err, "a pass while the previous report lives goes without one")
+	require.Nil(t, second.Process, "no second report is started while the previous one lives")
+	require.NoFileExists(t, marker, "no second report is started while the previous one lives")
+
+	exitLeftBehind()
+	require.Eventually(t, func() bool {
+		out, err := multipathStatusOutput(exec.Command("/usr/bin/env", "echo", "report"))
+		return err == nil && string(out) == "report\n"
+	}, 10*time.Second, 10*time.Millisecond, "the report is asked for again once the process left behind has exited")
 }

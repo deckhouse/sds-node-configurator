@@ -23,7 +23,7 @@ import (
 
 // TestLVMGlobalFilter_NoBlanketAccept verifies that LVMGlobalFilter does not
 // contain a blanket "a|.*|" accept rule. Adding such a rule overrides LVM's
-// built-in device filter and forces lvm.static to scan non-standard paths
+// built-in device filter and forces the agent's lvm to scan non-standard paths
 // (e.g. /dev/disk/by-diskseq/*), which may surface duplicate VG names when the
 // same PV is visible through multiple device aliases. Duplicate VG names break
 // lvremove and other commands that address LVs by VG name.
@@ -60,10 +60,11 @@ func TestLVMGlobalFilter_NoBlanketAccept(t *testing.T) {
 // updated together, which is the point.
 func TestConditionReasonsCrossingTheModuleBoundary(t *testing.T) {
 	for name, pair := range map[string]struct{ got, want string }{
-		"ReasonBlockDeviceNotFound": {ReasonBlockDeviceNotFound, "BlockDeviceNotFound"},
-		"ReasonNodeNotDescribed":    {ReasonNodeNotDescribed, "NodeNotDescribed"},
-		"ReasonVGCheckFailed":       {ReasonVGCheckFailed, "VGCheckFailed"},
-		"ReasonCacheStale":          {ReasonCacheStale, "CacheStale"},
+		"ReasonBlockDeviceNotFound":  {ReasonBlockDeviceNotFound, "BlockDeviceNotFound"},
+		"ReasonNodeNotDescribed":     {ReasonNodeNotDescribed, "NodeNotDescribed"},
+		"ReasonVGCheckFailed":        {ReasonVGCheckFailed, "VGCheckFailed"},
+		"ReasonThinPoolAddressLimit": {ReasonThinPoolAddressLimit, "ThinPoolAddressLimit"},
+		"ReasonCacheStale":           {ReasonCacheStale, "CacheStale"},
 	} {
 		if pair.got != pair.want {
 			t.Errorf("%s is %q, but the controller matches it as %q; change both or neither",

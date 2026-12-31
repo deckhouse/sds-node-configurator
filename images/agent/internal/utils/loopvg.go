@@ -18,7 +18,7 @@ limitations under the License.
 // Group be treated as the module's own storage?
 //
 // It exists because spec.fileDevices removed `loop` from LVMGlobalFilter. Before
-// that, lvm.static run by the agent could not see a single Volume Group on a loop
+// that, the lvm run by the agent could not see a single Volume Group on a loop
 // device, so "is this ours?" never had to be asked — the answer was structurally
 // yes. Now every loop-backed Volume Group on the node is visible, including ones
 // that belong to something else entirely: a nested cluster on a rawfile-backed
@@ -48,7 +48,7 @@ import (
 //
 // The check is by name, exactly as the LVMGlobalFilter reject rule it replaces
 // was (`r|^/dev/loop|`), and it inherits that rule's blind spot: a loop PV that
-// lvm.static reports under a /dev/disk/by-id or /dev/block/MAJ:MIN alias is not
+// the agent's lvm reports under a /dev/disk/by-id or /dev/block/MAJ:MIN alias is not
 // recognised here. That is deliberate. Resolving every alias-form PV would cost
 // one nsenter per PV on every scan, and misreading an alias-reported *block*
 // device as a loop would classify a perfectly ordinary Volume Group as foreign

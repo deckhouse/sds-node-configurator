@@ -21,7 +21,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/resource"
 
-	"github.com/deckhouse/sds-common-lib/logger"
+	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
 )
 
@@ -41,11 +41,15 @@ func TestStatusThinPoolsCountTheVolumesOfTheirOwnVG(t *testing.T) {
 
 	want := map[string]string{"vg-a": "7Gi", "vg-b": "0"}
 	for _, vg := range vgs {
-		tps := getStatusThinPools(logger.NewNop(), thinPools, byPool, vg, nil)
+		tps := poolInputs(thinPools, byPool, vg, nil)
+		rows, err := thinPoolStatuses(v1alpha1.LVMVolumeGroup{}, tps)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if len(tps) != 1 {
 			t.Fatalf("%s: %d thin pools, want 1", vg.VGName, len(tps))
 		}
-		if got := tps[0].AllocatedSize; got.Cmp(resource.MustParse(want[vg.VGName])) != 0 {
+		if got := rows[0].AllocatedSize; got.Cmp(resource.MustParse(want[vg.VGName])) != 0 {
 			t.Errorf("%s: the pool data has %s allocated, want %s", vg.VGName, got.String(), want[vg.VGName])
 		}
 	}

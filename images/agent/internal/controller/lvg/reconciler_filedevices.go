@@ -496,7 +496,7 @@ func (r *Reconciler) extendFileDevicesIfNeeded(
 	// LVMVolumeGroup looks healthy at a size the operator never asked for.
 	//
 	// loopVGMembership resolves alias-form PV names on the way, which a literal
-	// name match cannot: lvm.static has no udev integration and frequently reports
+	// name match cannot: the agent's lvm has no udev integration and frequently reports
 	// a managed loop PV under a /dev/disk/by-id or /dev/block/MAJ:MIN alias (the
 	// same aliasing the discoverer resolves). Missing that would hand a loop that
 	// is already in the VG to vgextend again.
@@ -699,8 +699,8 @@ func (v *pvView) contains(path string) bool {
 // vgcreate and vgextend both accept a device that is already a PV, so skipping
 // the redundant pvcreate changes nothing about the outcome.
 //
-// A loop device is additionally checked by alias, because lvm.static without udev
-// integration reports a loop PV under /dev/disk/by-id or /dev/block/MAJ:MIN often
+// A loop device is additionally checked by alias, because the agent's lvm, without
+// udev integration, reports a loop PV under /dev/disk/by-id or /dev/block/MAJ:MIN often
 // enough that a literal name match misses it. An alias that could not be resolved
 // (pvLoopStateUnknown) is treated like a match: running pvcreate over a device
 // that may already be a PV fails and wedges VGConfigurationApplied, while skipping
@@ -1414,7 +1414,7 @@ func (r *Reconciler) rollbackProvisionedFileDevices(ctx context.Context, provisi
 		if p.loopDev != "" {
 			_, isPV := pvNames[p.loopDev]
 			if !isPV {
-				// lvm.static without udev may report the loop PV under a
+				// The agent's lvm, without udev, may report the loop PV under a
 				// /dev/disk or /dev/block alias instead of /dev/loopN. Anything
 				// short of a confirmed "not a PV" keeps the device: this is a
 				// destructive teardown, and an unresolvable alias cannot be ruled

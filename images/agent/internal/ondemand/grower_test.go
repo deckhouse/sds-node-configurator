@@ -34,7 +34,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/mock_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
-	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolalloc"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoollock"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
@@ -102,7 +102,7 @@ func newFixture(t *testing.T, lvg *v1alpha1.LVMVolumeGroup, fs internal.Filesyst
 	c.StoreVGs([]internal.VGData{{VGName: tVG, VGUUID: tUUID, VGTags: internal.LVMTags[0] + "," + internal.LVMVolumeGroupTag + "=" + tLVG}}, bytes.Buffer{})
 
 	cond := &conditionLog{}
-	g := NewGrower(cl, logger.NewNop(), monitoring.GetMetrics(tNode), mc, c, &thinpoolalloc.Locks{}, cond, Config{
+	g := NewGrower(cl, logger.NewNop(), monitoring.GetMetrics(tNode), mc, c, &thinpoollock.Locks{}, cond, Config{
 		NodeName: tNode, InitialBytes: 4 * gib, ThresholdPercent: 70,
 		StepPercent: 25, StepMinBytes: 2 * gib, MinFreeSpacePercent: 15,
 	})
@@ -158,7 +158,7 @@ func (f fixture) expectGrowth(step, metaAdd int64) {
 		}),
 	}
 	if metaAdd > 0 {
-		calls = append(calls, f.mc.EXPECT().ExtendThinPoolMetadata(gomock.Any(), tVG, tPool, metaAdd).DoAndReturn(func(context.Context, string, string, int64) (string, error) {
+		calls = append(calls, f.mc.EXPECT().AddThinPoolMetadata(gomock.Any(), tVG, tPool, metaAdd).DoAndReturn(func(context.Context, string, string, int64) (string, error) {
 			f.usage.MetadataBytes += metaAdd
 			f.usage.SpareBytes = f.usage.MetadataBytes
 			f.usage.VGFreeBytes -= 2 * metaAdd
@@ -173,12 +173,50 @@ func (f fixture) expectGrowth(step, metaAdd int64) {
 	gomock.InOrder(calls...)
 }
 
+func TestGrowerFirstPotential(t *testing.T) {
+	f := newFixture(t, tLVGObject("100Gi"), bigFS(), internal.ThinPoolUsage{DataBytes: 3 * gib, MetadataBytes: fullMeta(100 * gib)})
+	vgs, _ := f.g.cache.GetVGs()
+	f.g.cache.StoreVGs(nil, bytes.Buffer{})
+	f.g.Pass(t.Context())
+	_, known, pending := f.g.PotentialForStatus(tVG, tPool, tUUID)
+	require.False(t, known)
+	require.True(t, pending, "no scan yet")
+	f.g.cache.StoreVGs(vgs, bytes.Buffer{})
+	f.mc.EXPECT().FindLoopDeviceByFile(gomock.Any(), tFile).Return("losetup -j", tLoop, nil)
+	f.mc.EXPECT().SetLoopCapacity(gomock.Any(), tLoop).Return("losetup -c", nil)
+	f.mc.EXPECT().ResizePV(gomock.Any(), gomock.Any(), tLoop).Return("pvresize", nil)
+	f.g.Pass(t.Context())
+	size, known, pending := f.g.PotentialForStatus(tVG, tPool, tUUID)
+	require.True(t, known)
+	require.False(t, pending)
+	exact, ok := f.g.PotentialDataBytes(tVG, tPool, tUUID)
+	require.True(t, ok)
+	require.Equal(t, exact, size)
+	for _, uuid := range []string{"replacement", ""} {
+		_, ok = f.g.PotentialDataBytes(tVG, tPool, uuid)
+		require.False(t, ok)
+	}
+	_, known, pending = f.g.PotentialForStatus(tVG, tPool, "replacement")
+	require.False(t, known)
+	require.False(t, pending)
+}
+
+func TestGrowerFirstCalculationFailureEndsStartup(t *testing.T) {
+	f := newFixture(t, tLVGObject("invalid"), bigFS(), internal.ThinPoolUsage{})
+	f.g.Pass(t.Context())
+	_, known, pending := f.g.PotentialForStatus(tVG, tPool, tUUID)
+	require.False(t, known)
+	require.False(t, pending)
+	_, ok := f.g.PotentialDataBytes(tVG, tPool, tUUID)
+	require.False(t, ok)
+}
+
 func TestGrowerGrowsDataAboveTheThreshold(t *testing.T) {
 	f := newFixture(t, tLVGObject("100Gi"), bigFS(), internal.ThinPoolUsage{DataBytes: 3 * gib, DataPercent: 80, MetadataBytes: fullMeta(100 * gib), MetadataPercent: 5, AllocatedBytes: 3 * gib})
 	f.expectGrowth(2*gib, 0)
 	f.g.Pass(context.Background())
 
-	p, ok := f.g.PotentialDataBytes(tVG, tPool)
+	p, ok := f.g.PotentialDataBytes(tVG, tPool, tUUID)
 	require.True(t, ok)
 	assert.Greater(t, p, 3*gib, "the potential includes the filesystem share")
 	_, blocked := f.g.GrowthIssue(tLVG)
@@ -233,7 +271,7 @@ func TestGrowerKeepsTheFreeExtentsWhenMetadataFails(t *testing.T) {
 		f.usage.VGFreeBytes = step - tExt
 		return "pvresize", nil
 	})
-	f.mc.EXPECT().ExtendThinPoolMetadata(gomock.Any(), tVG, tPool, add).Return("lvextend", errors.New("boom"))
+	f.mc.EXPECT().AddThinPoolMetadata(gomock.Any(), tVG, tPool, add).Return("lvextend", errors.New("boom"))
 	// No ExtendThinPoolToFreeSpace: the extents stay for the metadata.
 	f.g.Pass(context.Background())
 	issue, ok := f.g.GrowthIssue(tLVG)
@@ -242,7 +280,7 @@ func TestGrowerKeepsTheFreeExtentsWhenMetadataFails(t *testing.T) {
 
 	// The next pass gives the free extents to the metadata, without growing the
 	// file again.
-	f.mc.EXPECT().ExtendThinPoolMetadata(gomock.Any(), tVG, tPool, add).DoAndReturn(func(context.Context, string, string, int64) (string, error) {
+	f.mc.EXPECT().AddThinPoolMetadata(gomock.Any(), tVG, tPool, add).DoAndReturn(func(context.Context, string, string, int64) (string, error) {
 		f.usage.MetadataBytes += add
 		f.usage.SpareBytes = f.usage.MetadataBytes
 		f.usage.VGFreeBytes -= 2 * add
@@ -258,7 +296,7 @@ func TestGrowerBringsTheSpareBackUp(t *testing.T) {
 	meta := fullMeta(100 * gib)
 	f := newFixture(t, tLVGObject("100Gi"), bigFS(), internal.ThinPoolUsage{DataBytes: 3 * gib, DataPercent: 10, MetadataBytes: meta, SpareBytes: meta - 8*mib, VGFreeBytes: gib})
 	// One extent more metadata, and the spare follows it up.
-	f.mc.EXPECT().ExtendThinPoolMetadata(gomock.Any(), tVG, tPool, tExt).DoAndReturn(func(context.Context, string, string, int64) (string, error) {
+	f.mc.EXPECT().AddThinPoolMetadata(gomock.Any(), tVG, tPool, tExt).DoAndReturn(func(context.Context, string, string, int64) (string, error) {
 		f.usage.MetadataBytes += tExt
 		f.usage.SpareBytes = f.usage.MetadataBytes
 		f.usage.VGFreeBytes -= 3*tExt + 8*mib
@@ -271,7 +309,7 @@ func TestGrowerBringsTheSpareBackUp(t *testing.T) {
 func TestGrowerReportsASpareThatDidNotFollow(t *testing.T) {
 	meta := fullMeta(100 * gib)
 	f := newFixture(t, tLVGObject("100Gi"), bigFS(), internal.ThinPoolUsage{DataBytes: 3 * gib, DataPercent: 10, MetadataBytes: meta, SpareBytes: meta - 8*mib, VGFreeBytes: gib})
-	f.mc.EXPECT().ExtendThinPoolMetadata(gomock.Any(), tVG, tPool, tExt).DoAndReturn(func(context.Context, string, string, int64) (string, error) {
+	f.mc.EXPECT().AddThinPoolMetadata(gomock.Any(), tVG, tPool, tExt).DoAndReturn(func(context.Context, string, string, int64) (string, error) {
 		f.usage.MetadataBytes += tExt // lvextend succeeds; the spare stays behind
 		return "lvextend", nil
 	})
@@ -306,8 +344,8 @@ func TestGrowerKeepsTheReserveEvenForPromisedData(t *testing.T) {
 	f.expectGrowth(2*gib, 0)
 	f.g.Pass(context.Background())
 
-	p, _ := f.g.PotentialDataBytes(tVG, tPool)
-	assert.Equal(t, 20*gib, p, "the promise stays in the potential size")
+	p, _ := f.g.PotentialDataBytes(tVG, tPool, tUUID)
+	assert.Equal(t, 6*gib, p, "only the funded part of the promise can be used")
 }
 
 func TestGrowerStopsAtSizeLimit(t *testing.T) {
@@ -413,21 +451,21 @@ func TestGrowerIgnoresVolumeGroupsItDoesNotOwn(t *testing.T) {
 	lvg.Spec.Local.NodeName = "another-node"
 	f := newFixture(t, lvg, bigFS(), internal.ThinPoolUsage{})
 	f.g.Pass(context.Background())
-	_, ok := f.g.PotentialDataBytes(tVG, tPool)
+	_, ok := f.g.PotentialDataBytes(tVG, tPool, tUUID)
 	assert.False(t, ok)
 
 	lvg = tLVGObject("100Gi")
 	lvg.Spec.FileDevices[0].Allocation = "Preallocated"
 	f = newFixture(t, lvg, bigFS(), internal.ThinPoolUsage{})
 	f.g.Pass(context.Background())
-	_, ok = f.g.PotentialDataBytes(tVG, tPool)
+	_, ok = f.g.PotentialDataBytes(tVG, tPool, tUUID)
 	assert.False(t, ok)
 
 	lvg = tLVGObject("100Gi")
 	lvg.Status.VGUuid = "someone-else"
 	f = newFixture(t, lvg, bigFS(), internal.ThinPoolUsage{})
 	f.g.Pass(context.Background())
-	_, ok = f.g.PotentialDataBytes(tVG, tPool)
+	_, ok = f.g.PotentialDataBytes(tVG, tPool, tUUID)
 	assert.False(t, ok)
 }
 
@@ -438,7 +476,7 @@ func TestGrowerCreatesAMissingSpare(t *testing.T) {
 	meta := fullMeta(100 * gib)
 	f := newFixture(t, tLVGObject("100Gi"), bigFS(), internal.ThinPoolUsage{DataBytes: 3 * gib, DataPercent: 10, MetadataBytes: meta, VGFreeBytes: gib})
 	f.usage.SpareBytes = 0
-	f.mc.EXPECT().ExtendThinPoolMetadata(gomock.Any(), tVG, tPool, tExt).DoAndReturn(func(context.Context, string, string, int64) (string, error) {
+	f.mc.EXPECT().AddThinPoolMetadata(gomock.Any(), tVG, tPool, tExt).DoAndReturn(func(context.Context, string, string, int64) (string, error) {
 		f.usage.MetadataBytes += tExt
 		f.usage.SpareBytes = f.usage.MetadataBytes
 		f.usage.VGFreeBytes -= 2*tExt + meta
@@ -455,7 +493,7 @@ func TestGrowerGivesUpOnASpareLVMWillNotCreate(t *testing.T) {
 	meta := fullMeta(100 * gib)
 	f := newFixture(t, tLVGObject("100Gi"), bigFS(), internal.ThinPoolUsage{DataBytes: 3 * gib, DataPercent: 10, MetadataBytes: meta, VGFreeBytes: gib})
 	f.usage.SpareBytes = 0
-	f.mc.EXPECT().ExtendThinPoolMetadata(gomock.Any(), tVG, tPool, tExt).DoAndReturn(func(context.Context, string, string, int64) (string, error) {
+	f.mc.EXPECT().AddThinPoolMetadata(gomock.Any(), tVG, tPool, tExt).DoAndReturn(func(context.Context, string, string, int64) (string, error) {
 		f.usage.MetadataBytes += tExt
 		f.usage.VGFreeBytes -= tExt
 		return "lvextend", nil
@@ -489,7 +527,7 @@ func TestGrowerGrowsTheFileByTheMetadataDeficitOnly(t *testing.T) {
 		f.usage.VGFreeBytes += 4 * mib
 		return "pvresize", nil
 	})
-	f.mc.EXPECT().ExtendThinPoolMetadata(gomock.Any(), tVG, tPool, 12*mib).DoAndReturn(func(context.Context, string, string, int64) (string, error) {
+	f.mc.EXPECT().AddThinPoolMetadata(gomock.Any(), tVG, tPool, 12*mib).DoAndReturn(func(context.Context, string, string, int64) (string, error) {
 		f.usage.MetadataBytes += 12 * mib
 		f.usage.SpareBytes = f.usage.MetadataBytes
 		f.usage.MetadataPercent = 40
@@ -542,7 +580,7 @@ func TestGrowerRemembersTheSpareThroughAFailedRead(t *testing.T) {
 	require.NoError(t, cl.Create(context.Background(), tLVGObject("100Gi")))
 	c := cache.New()
 	c.StoreVGs([]internal.VGData{{VGName: tVG, VGUUID: tUUID, VGTags: internal.LVMTags[0] + "," + internal.LVMVolumeGroupTag + "=" + tLVG}}, bytes.Buffer{})
-	g := NewGrower(cl, logger.NewNop(), monitoring.GetMetrics(tNode), mc, c, &thinpoolalloc.Locks{}, &conditionLog{}, Config{
+	g := NewGrower(cl, logger.NewNop(), monitoring.GetMetrics(tNode), mc, c, &thinpoollock.Locks{}, &conditionLog{}, Config{
 		NodeName: tNode, ThresholdPercent: 70, StepPercent: 25, StepMinBytes: 2 * gib, MinFreeSpacePercent: 15,
 	})
 	g.settled[tVG+"/"+tPool] = true
@@ -557,7 +595,7 @@ func TestGrowerRemembersTheSpareThroughAFailedRead(t *testing.T) {
 		}
 		return usage, nil
 	}).AnyTimes()
-	mc.EXPECT().ExtendThinPoolMetadata(gomock.Any(), tVG, tPool, tExt).DoAndReturn(func(context.Context, string, string, int64) (string, error) {
+	mc.EXPECT().AddThinPoolMetadata(gomock.Any(), tVG, tPool, tExt).DoAndReturn(func(context.Context, string, string, int64) (string, error) {
 		usage.MetadataBytes += tExt
 		usage.VGFreeBytes -= tExt
 		return "lvextend", nil
@@ -573,17 +611,15 @@ func TestGrowerRemembersTheSpareThroughAFailedRead(t *testing.T) {
 	g.Pass(context.Background())
 	readFails = false
 	usage.VGFreeBytes = gib
-	g.Pass(context.Background()) // no second ExtendThinPoolMetadata
+	g.Pass(context.Background()) // no second AddThinPoolMetadata
 }
 
 func TestGrowerDoesNotOwnAVGTakenBackFromTheModule(t *testing.T) {
-	c := cache.New()
-	g := &Grower{cache: c}
 	lvg := &v1alpha1.LVMVolumeGroup{Spec: v1alpha1.LVMVolumeGroupSpec{ActualVGNameOnTheNode: tVG}, Status: v1alpha1.LVMVolumeGroupStatus{VGUuid: tUUID}}
 	lvg.Name = tLVG
 	name := internal.LVMVolumeGroupTag + "=" + tLVG
-	c.StoreVGs([]internal.VGData{{VGName: tVG, VGUUID: tUUID, VGTags: internal.LVMTags[0] + "," + name}}, bytes.Buffer{})
-	assert.True(t, g.ownsVG(lvg))
-	c.StoreVGs([]internal.VGData{{VGName: tVG, VGUUID: tUUID, VGTags: name}}, bytes.Buffer{})
-	assert.False(t, g.ownsVG(lvg))
+	vgs := []internal.VGData{{VGName: tVG, VGUUID: tUUID, VGTags: internal.LVMTags[0] + "," + name}}
+	assert.True(t, ownsVG(lvg, vgs))
+	vgs[0].VGTags = name
+	assert.False(t, ownsVG(lvg, vgs))
 }

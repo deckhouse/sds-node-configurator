@@ -36,6 +36,7 @@ import (
 	mock_utils "github.com/deckhouse/sds-node-configurator/images/agent/internal/mock_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
@@ -255,7 +256,7 @@ func TestLVMVolumeGroupDiscoverReconcile_StillReImportsAFileBackedVolumeGroupUnd
 		NodeName:                node,
 		VolumeGroupScanInterval: time.Second,
 		FileDevicesDirectory:    "/opt/deckhouse/sds/file-devices",
-	})
+	}, NewPoolStatusSource(sdsCache, &thinpoolusage.Store{}))
 
 	assert.False(t, d.LVMVolumeGroupDiscoverReconcile(context.Background()))
 

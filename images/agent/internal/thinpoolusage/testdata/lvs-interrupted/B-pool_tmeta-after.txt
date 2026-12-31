@@ -1,0 +1,13 @@
+=== show: after SIGKILL (22:53:40)
+  LV              Attr       Data%  Meta%  Suspended 
+  [lvol0_pmspare] ewi-------                  unknown
+  pool            twi---tz-- 34.18  11.43     unknown
+  [pool_tdata]    Twi-ao----                         
+  [pool_tmeta]    ewi-so----                suspended
+  s1              Vwi-a-tz-k 26.04                   
+  s2              Vwi---tz-k                  unknown
+  s3              Vwi---tz-k                  unknown
+  s4              Vwi---tz-k                  unknown
+  s5              Vwi---tz-k                  unknown
+  thin            Vwi-s-tz-- 29.95          suspended
+LVS_EXIT=0

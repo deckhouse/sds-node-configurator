@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	golog "log"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,14 +38,16 @@ import (
 	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 )
 
 type Commands interface {
+	LVMVersion(ctx context.Context) (string, string, error)
 	GetBlockDevices(ctx context.Context) ([]internal.Device, string, bytes.Buffer, error)
 	GetAllVGs(ctx context.Context) (data []internal.VGData, command string, stdErr bytes.Buffer, err error)
 	GetVG(vgName string) (vgData internal.VGData, command string, stdErr bytes.Buffer, err error)
 	GetAllLVs(ctx context.Context) (data []internal.LVData, command string, stdErr bytes.Buffer, err error)
-	GetLV(vgName, lvName string) (lvData internal.LVData, command string, stdErr bytes.Buffer, err error)
+	GetLV(ctx context.Context, vgName, lvName string) (lvData internal.LVData, command string, stdErr bytes.Buffer, err error)
 	GetVGLVs(vgName string) (data []internal.LVData, command string, stdErr bytes.Buffer, err error)
 	// ScanVGLVs is GetVGLVs that ctx abandons, as it does the scans of the whole node.
 	ScanVGLVs(ctx context.Context, vgName string) (data []internal.LVData, command string, stdErr bytes.Buffer, err error)
@@ -53,20 +56,24 @@ type Commands interface {
 	CreatePV(ctx context.Context, vgName, path string) (string, error)
 	CreateVGLocal(vgName, lvmVolumeGroupName string, pvNames []string) (string, error)
 	CreateVGShared(vgName, lvmVolumeGroupName string, pvNames []string) (string, error)
-	CreateThinPool(thinPoolName, vgName string, size int64, tag string) (string, error)
-	CreateThinPoolFullVGSpace(thinPoolName, vgName, tag string) (string, error)
-	CreateThinLogicalVolumeFromSource(name string, sourceVgName string, sourceName string, tags []string) (string, error)
-	CreateThinLogicalVolumeSnapshot(name string, sourceVgName string, sourceName string, tags []string) (string, error)
+	CreateThinPool(ctx context.Context, thinPoolName, vgName, lvmVolumeGroupName string, size int64) (string, error)
+	CreateThinPoolFullVGSpace(ctx context.Context, thinPoolName, vgName, lvmVolumeGroupName string) (string, error)
+	CreateThinLogicalVolumeFromSource(ctx context.Context, name string, sourceVgName string, sourceName string, tags []string) (string, error)
+	CreateThinLogicalVolumeSnapshot(ctx context.Context, name string, sourceVgName string, sourceName string, tags []string) (string, error)
 	CreateThinLogicalVolume(vgName, tpName, lvName string, size int64, tags []string) (string, error)
 	CreateThickLogicalVolume(vgName, lvName string, size int64, contiguous bool, tags []string) (string, error)
 	ExtendVG(vgName string, paths []string) (string, error)
 	ExtendLV(size int64, vgName, lvName string) (string, error)
+	ExtendThinPoolMetadata(ctx context.Context, vgName, poolName string, size uint64) (string, error)
+	GrowThinPool(ctx context.Context, vgName, poolName string, size int64, full bool) (string, error)
+	GetVGLogicalVolumes(ctx context.Context, vgName string) ([]internal.LVData, string, bytes.Buffer, error)
 	ExtendLVFullVGSpace(vgName, lvName string) (string, error)
 	ResizePV(ctx context.Context, vgName, pvName string) (string, error)
 	RemoveVG(vgName string) (string, error)
 	ReduceVG(ctx context.Context, vgName, pvName string) (string, error)
 	RemovePV(vgName string, pvNames []string) (string, error)
-	RemoveLV(vgName, lvName string) (string, error)
+	RemoveLV(ctx context.Context, vgName, lvName string) (string, error)
+	RemoveLVIfUnchanged(ctx context.Context, lv internal.LVData) (string, error)
 	VGChangeAddTag(ctx context.Context, vGName, tag string) (string, error)
 	VGChangeReplaceTag(ctx context.Context, vGName, oldTag, newTag string) (string, error)
 	LVChangeDelTag(ctx context.Context, lv internal.LVData, tag string) (string, error)
@@ -101,33 +108,103 @@ type Commands interface {
 	GetFilesystemInfo(ctx context.Context, directory string) (internal.FilesystemInfo, error)
 	GetThinPoolUsage(ctx context.Context, vgName, poolName string) (internal.ThinPoolUsage, error)
 	CreateOnDemandThinPool(ctx context.Context, vgName, poolName string, chunkBytes, metadataBytes int64, tag string) (string, error)
-	ExtendThinPoolMetadata(ctx context.Context, vgName, poolName string, addBytes int64) (string, error)
+	AddThinPoolMetadata(ctx context.Context, vgName, poolName string, addBytes int64) (string, error)
 	ExtendThinPoolToFreeSpace(ctx context.Context, vgName, poolName string) (string, error)
 	SetThinPoolQueueWhenFull(ctx context.Context, vgName, poolName string) (string, error)
 }
 
 type commands struct {
-	changeDeadline time.Duration
+	log        logger.Logger
+	metrics    *monitoring.Metrics
+	deadline   time.Duration
+	newCommand func(string, ...string) *exec.Cmd
 }
 
 func NewCommands() Commands {
-	return NewCommandsWithDeadline(defaultChangeDeadline)
+	return NewCommandsWithExecution(logger.NewNop(), nil, 30*time.Second)
 }
 
-// NewCommandsWithDeadline sets how long a command that changes LVM is waited for.
+// NewCommandsWithExecution configures the deadline and observations for detached
+// logical-volume commands. Whole-node scans keep their caller's deadlines.
+func NewCommandsWithExecution(log logger.Logger, metrics *monitoring.Metrics, deadline time.Duration) Commands {
+	return &commands{log: log, metrics: metrics, deadline: deadline}
+}
+
+// lvmDidExec is the variable every lvm the agent runs is started with. The
+// agent's lvm (internal.LVMCmd) is the statically linked binary of LVM2, and on
+// start a static lvm whose name is not lvm.static re-executes the node's own
+// /usr/sbin/lvm when the node has one, unless LVM_DID_EXEC is set: the check is
+// in lvm2_main of tools/lvmcmdline.c of LVM2 2.03.42, and LVM2 reads the
+// variable nowhere else. Without it the agent ran the LVM the node had
+// installed, of whatever version, on every node that had one. The static
+// dmsetup the agent ships has no such check: it never hands over to the
+// node's dmsetup, and gets no variable.
+const lvmDidExec = "LVM_DID_EXEC=1"
+
+// newLVMCommand builds every lvm command the agent runs: construct makes the
+// process of nsenter with the arguments of lvmStaticExtendedArgs, and the
+// environment the process got from construct — the agent's own when construct
+// left it empty — is extended with lvmDidExec. nsenter passes that
+// environment to lvm unchanged.
+// TestLVMRunsOnlyThroughNewLVMCommand keeps the other ways to start lvm out of
+// the agent.
+func newLVMCommand(construct func(string, ...string) *exec.Cmd, args []string) *exec.Cmd {
+	cmd := construct(internal.NSENTERCmd, lvmStaticExtendedArgs(args)...)
+	if cmd.Env == nil {
+		cmd.Env = os.Environ()
+	}
+	cmd.Env = append(cmd.Env, lvmDidExec)
+	return cmd
+}
+
+// lvmCmd is the lvm command that no context kills: the one the detached
+// executor runs (runCommandDetached), or one of a caller with no context.
+func lvmCmd(args []string) *exec.Cmd {
+	return newLVMCommand(exec.Command, args)
+}
+
+// lvmCmdContext is the lvm command that ctx kills when it ends.
+func lvmCmdContext(ctx context.Context, args []string) *exec.Cmd {
+	return newLVMCommand(func(name string, arg ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, name, arg...)
+	}, args)
+}
+
+func (c commands) lvmCommand(args []string) *exec.Cmd {
+	construct := exec.Command
+	if c.newCommand != nil {
+		construct = c.newCommand
+	}
+	return newLVMCommand(construct, args)
+}
+
+func (c commands) runLVMCommand(ctx context.Context, key string, cmd *exec.Cmd) (bytes.Buffer, bytes.Buffer, error) {
+	if c.deadline > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.deadline)
+		defer cancel()
+	}
+	for {
+		out, stderr, err := runCommandDetached(ctx, key, cmd, c.log, c.metrics)
+		if !strings.HasPrefix(key, "vgs:") || !errors.Is(err, ErrCommandStillRunning) {
+			return out, stderr, err
+		}
+		// Discovery and metadata growth can read the same VG concurrently.
+		// Each needs a fresh report; waiting and reading share one deadline.
+		if done := CommandDone(key); done != nil {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return out, stderr, ctx.Err()
+			}
+		}
+	}
+}
+
 func NewCommandsWithDeadline(deadline time.Duration) Commands {
-	return &commands{changeDeadline: deadline}
+	return NewCommandsWithExecution(logger.NewNop(), nil, deadline)
 }
 
-// GetBlockDevices lists the node's block devices for the cache: everything but
-// loop devices, plus the agent's own loop devices with what is stacked on them.
-// See blockdevices_loops.go for why the listing is split.
-//
-// The owned set is read from the package registry rather than passed in, like
-// the LVM filter in lvmStaticExtendedArgs: the registry is maintained inside this
-// implementation (SetupLoopDevice, DetachLoopDevice) and refreshed by the scanner
-// right before it calls this, and a parameter would only give every caller and
-// the generated mock one more thing to get wrong.
 func (c *commands) GetBlockDevices(ctx context.Context) ([]internal.Device, string, bytes.Buffer, error) {
 	return listBlockDevices(ctx, runLsblk, c.UnmarshalDevices, OwnedLoops())
 }
@@ -145,7 +222,7 @@ func (c *commands) GetBlockDevices(ctx context.Context) ([]internal.Device, stri
 // truncated report is caught a line later by unmarshalVGs either way.
 func (commands) GetAllVGs(ctx context.Context) (data []internal.VGData, command string, stdErr bytes.Buffer, err error) {
 	args := []string{"vgs", "-o", "+uuid,tags,shared,vg_attr,vg_extent_size", "--units", "B", "--nosuffix", "--reportformat", "json"}
-	cmd := lvmCommand(args)
+	cmd := lvmCmd(args)
 
 	// Filtered after the run, not before it: taken before, stdErr is still empty
 	// and the returned buffer never carries anything.
@@ -163,15 +240,13 @@ func (commands) GetAllVGs(ctx context.Context) (data []internal.VGData, command 
 	return data, cmd.String(), filteredStdErr, nil
 }
 
-func (commands) GetVG(vgName string) (vgData internal.VGData, command string, stdErr bytes.Buffer, err error) {
-	var outs bytes.Buffer
-	vgData = internal.VGData{}
+func (c commands) GetVG(vgName string) (vgData internal.VGData, command string, stdErr bytes.Buffer, err error) {
+	if c.deadline <= 0 {
+		c.deadline = defaultChangeDeadline
+	}
 	args := []string{"vgs", "-o", "+uuid,tags,shared,vg_attr,vg_extent_size", "--units", "B", "--nosuffix", "--reportformat", "json", vgName}
-	cmd := lvmCommand(args)
-	cmd.Stdout = &outs
-	cmd.Stderr = &stdErr
-
-	err = cmd.Run()
+	cmd := c.lvmCommand(args)
+	outs, stdErr, err := c.runLVMCommand(context.Background(), "vgs:"+vgName, cmd)
 	filteredStdErr := filterStdErr(cmd.String(), stdErr, benignAlwaysStdErr)
 	if err != nil {
 		return vgData, cmd.String(), filteredStdErr, fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, filteredStdErr.String())
@@ -190,11 +265,11 @@ func (commands) GetVG(vgName string) (vgData internal.VGData, command string, st
 }
 
 func allLVsArgs() []string {
-	return []string{"lvs", "-o", "+vg_uuid,tags,thin_id,metadata_lv,lv_dm_path,discards,lv_uuid,vg_attr,data_lv,lv_parent", "--units", "B", "--nosuffix", "--all", "--reportformat", "json"}
+	return []string{"lvs", "-o", "+lv_name,vg_name,lv_attr,lv_size,pool_lv,vg_uuid,tags,thin_id,metadata_lv,lv_dm_path,chunk_size,data_percent,metadata_percent,discards,lv_uuid,vg_attr,data_lv,lv_parent,origin_uuid", "--units", "B", "--nosuffix", "--all", "--reportformat", "json"}
 }
 
 func (commands) GetAllLVs(ctx context.Context) (data []internal.LVData, command string, stdErr bytes.Buffer, err error) {
-	cmd := lvmCommand(allLVsArgs())
+	cmd := lvmCmd(allLVsArgs())
 
 	var outs bytes.Buffer
 	outs, stdErr, err = runScanDetached(ctx, "lvs", cmd)
@@ -211,19 +286,17 @@ func (commands) GetAllLVs(ctx context.Context) (data []internal.LVData, command 
 	return lvs, cmd.String(), filteredStdErr, nil
 }
 
-func (commands) GetLV(vgName, lvName string) (lvData internal.LVData, command string, stdErr bytes.Buffer, err error) {
-	var outs bytes.Buffer
+func (c commands) GetLV(ctx context.Context, vgName, lvName string) (lvData internal.LVData, command string, stdErr bytes.Buffer, err error) {
 	lvData = internal.LVData{}
 	lvPath := filepath.Join("/dev", vgName, lvName)
-	args := []string{"lvs", "-o", "+vg_uuid,tags,lv_uuid", "--units", "B", "--nosuffix", "--reportformat", "json", lvPath}
-	cmd := lvmCommand(args)
-	cmd.Stdout = &outs
-	cmd.Stderr = &stdErr
-
-	err = cmd.Run()
+	// Consumers use the same LV metadata as discovery, including the current
+	// thin device ID needed to clean a volume before removing it.
+	args := []string{"lvs", "-o", "+vg_uuid,tags,thin_id,metadata_lv,lv_dm_path,chunk_size,lv_uuid,vg_attr,origin_uuid", "--units", "B", "--nosuffix", "--reportformat", "json", lvPath}
+	cmd := c.lvmCommand(args)
+	outs, stdErr, err := c.runLVMCommand(ctx, "lvs:"+vgName+"/"+lvName, cmd)
 	filteredStdErr := filterStdErr(cmd.String(), stdErr, benignAlwaysStdErr)
 	if err != nil {
-		return lvData, cmd.String(), filteredStdErr, fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, filteredStdErr.String())
+		return lvData, cmd.String(), filteredStdErr, fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), classifyGetLVError(vgName, lvName, err, filteredStdErr.String(), outs.Bytes()), filteredStdErr.String())
 	}
 
 	lv, err := unmarshalLVs(outs.Bytes())
@@ -239,11 +312,11 @@ func (commands) GetLV(vgName, lvName string) (lvData internal.LVData, command st
 }
 
 func vgLVsArgs(vgName string) []string {
-	return []string{"lvs", "-o", "+vg_uuid,tags,vg_attr", "--units", "B", "--nosuffix", "--all", "--reportformat", "json", vgName}
+	return []string{"lvs", "-o", "+vg_uuid,tags,vg_attr,lv_uuid,origin_uuid", "--units", "B", "--nosuffix", "--all", "--reportformat", "json", vgName}
 }
 
 func (commands) ScanVGLVs(ctx context.Context, vgName string) (data []internal.LVData, command string, stdErr bytes.Buffer, err error) {
-	cmd := lvmCommand(vgLVsArgs(vgName))
+	cmd := lvmCmd(vgLVsArgs(vgName))
 
 	var outs bytes.Buffer
 	outs, stdErr, err = runScanDetached(ctx, "lvs "+vgName, cmd)
@@ -262,7 +335,7 @@ func (commands) ScanVGLVs(ctx context.Context, vgName string) (data []internal.L
 
 func (commands) GetVGLVs(vgName string) (data []internal.LVData, command string, stdErr bytes.Buffer, err error) {
 	var outs bytes.Buffer
-	cmd := lvmCommand(vgLVsArgs(vgName))
+	cmd := lvmCmd(vgLVsArgs(vgName))
 	cmd.Stdout = &outs
 	cmd.Stderr = &stdErr
 
@@ -290,7 +363,7 @@ func (commands) GetVGLVs(vgName string) (data []internal.LVData, command string,
 // silentExitPolicy for why silence still counts as a failure here.
 func (commands) GetAllPVs(ctx context.Context) (data []internal.PVData, command string, stdErr bytes.Buffer, err error) {
 	args := []string{"pvs", "-o", "+pv_used,pv_uuid,vg_tags,vg_uuid,vg_systemid", "--units", "B", "--nosuffix", "--reportformat", "json"}
-	cmd := lvmCommand(args)
+	cmd := lvmCmd(args)
 
 	outs, stdErr, runErr := runScanDetached(ctx, "pvs", cmd)
 	filteredStdErr := filterStdErr(cmd.String(), stdErr, benignAlwaysStdErr)
@@ -310,7 +383,7 @@ func (commands) GetPV(pvName string) (pvData internal.PVData, command string, st
 	var outs bytes.Buffer
 	pvData = internal.PVData{}
 	args := []string{"pvs", "-o", "+pv_used,pv_uuid,vg_tags,vg_uuid,vg_systemid", "--units", "B", "--nosuffix", "--reportformat", "json", pvName}
-	cmd := lvmCommand(args)
+	cmd := lvmCmd(args)
 	cmd.Stdout = &outs
 	cmd.Stderr = &stdErr
 
@@ -406,7 +479,7 @@ func errIfNotBenignFiltered(cmdStr string, err error, stderr, filtered bytes.Buf
 	}
 
 	failed := func() error {
-		return fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmdStr, err, stderr.String())
+		return lvmCommandError(cmdStr, err, stderr)
 	}
 
 	var exitErr *exec.ExitError
@@ -444,6 +517,15 @@ var ErrFileDeviceAbsent = errors.New("backing file does not exist")
 // stated on its own because GetFileAllocatedBytes needs it for the opposite
 // purpose: there, only a command that ran is allowed to conclude anything about
 // the filesystem.
+func reportedStdErr(command string, stderr bytes.Buffer) string {
+	filtered := filterStdErr(command, stderr, benignAlwaysStdErr)
+	return filtered.String()
+}
+
+func lvmCommandError(command string, err error, stderr bytes.Buffer) error {
+	return fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", command, err, reportedStdErr(command, stderr))
+}
+
 func ranAndFailed(err error) bool {
 	var exitErr *exec.ExitError
 	// ExitCode reports -1 when the process was terminated by a signal, which is
@@ -464,7 +546,7 @@ func ranAndFailed(err error) bool {
 // running, that group waits as well.
 func (c commands) CreatePV(ctx context.Context, vgName, path string) (string, error) {
 	args := []string{"pvcreate", path}
-	cmd := lvmCommand(args)
+	cmd := lvmCmd(args)
 
 	// A benign non-zero exit must not be reported as a failure: pvcreate has
 	// already written the PV label by the time lvm.static complains about a
@@ -514,7 +596,7 @@ func vgCreateArgs(vgName, lvmVolumeGroupName string, shared bool, pvNames []stri
 // failed state over a Volume Group that exists. Silence stays a failure: vgcreate
 // has no known no-op.
 func (c commands) CreateVGLocal(vgName, lvmVolumeGroupName string, pvNames []string) (string, error) {
-	cmd := lvmCommand(vgCreateArgs(vgName, lvmVolumeGroupName, false, pvNames))
+	cmd := lvmCmd(vgCreateArgs(vgName, lvmVolumeGroupName, false, pvNames))
 
 	_, stderr, runErr := c.runChange(context.Background(), cmd, append([]string{vgName}, pvNames...)...)
 	if err := errIfNotBenign(cmd.String(), runErr, stderr, benignAlwaysStdErr, silentExitIsFailure); err != nil {
@@ -527,7 +609,7 @@ func (c commands) CreateVGLocal(vgName, lvmVolumeGroupName string, pvNames []str
 // CreateVGShared is CreateVGLocal for a shared (clustered) Volume Group. Same
 // benign-stderr treatment, for the same reason.
 func (c commands) CreateVGShared(vgName, lvmVolumeGroupName string, pvNames []string) (string, error) {
-	cmd := lvmCommand(vgCreateArgs(vgName, lvmVolumeGroupName, true, pvNames))
+	cmd := lvmCmd(vgCreateArgs(vgName, lvmVolumeGroupName, true, pvNames))
 
 	_, stderr, runErr := c.runChange(context.Background(), cmd, append([]string{vgName}, pvNames...)...)
 	if err := errIfNotBenign(cmd.String(), runErr, stderr, benignAlwaysStdErr, silentExitIsFailure); err != nil {
@@ -544,34 +626,22 @@ func createThinPoolArgs(vgName, poolName, tag string, options ...string) []strin
 	return append(args, "-T", vgName+"/"+poolName)
 }
 
-func (c commands) CreateThinPool(thinPoolName, vgName string, size int64, tag string) (string, error) {
-	args := createThinPoolArgs(vgName, thinPoolName, tag, "-L", fmt.Sprintf("%dk", size/1024))
-	cmd := lvmCommand(args)
-
-	_, stderr, err := c.runChange(context.Background(), cmd, vgName)
-	if err != nil {
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, stderr.String())
-	}
-	return cmd.String(), nil
+func (c commands) CreateThinPool(ctx context.Context, thinPoolName, vgName, lvmVolumeGroupName string, size int64) (string, error) {
+	return c.createThinPool(ctx, thinPoolName, vgName, thinPoolCreateArgs(thinPoolName, vgName, lvmVolumeGroupName, size, false))
 }
 
-func (c commands) CreateThinPoolFullVGSpace(thinPoolName, vgName, tag string) (string, error) {
-	args := createThinPoolArgs(vgName, thinPoolName, tag, "-l", "100%FREE")
-	cmd := lvmCommand(args)
-
-	_, stderr, err := c.runChange(context.Background(), cmd, vgName)
-	if err != nil {
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, stderr.String())
-	}
-	return cmd.String(), nil
+func (c commands) CreateThinPoolFullVGSpace(ctx context.Context, thinPoolName, vgName, lvmVolumeGroupName string) (string, error) {
+	return c.createThinPool(ctx, thinPoolName, vgName, thinPoolCreateArgs(thinPoolName, vgName, lvmVolumeGroupName, 0, true))
 }
 
-func (c commands) CreateThinLogicalVolumeFromSource(name string, sourceVgName string, sourceName string, tags []string) (string, error) {
-	return c.createSnapshotVolume(name, sourceVgName, sourceName, tags)
+func (c commands) CreateThinLogicalVolumeFromSource(ctx context.Context, name string, sourceVgName string, sourceName string, tags []string) (string, error) {
+	args := append(thinSnapshotArgs(name, sourceVgName, sourceName, tags), "--permission", "rw")
+	return c.createSnapshotVolume(ctx, name, sourceVgName, args)
 }
 
-func (c commands) CreateThinLogicalVolumeSnapshot(name string, sourceVgName string, sourceName string, tags []string) (string, error) {
-	return c.createSnapshotVolume(name, sourceVgName, sourceName, tags)
+func (c commands) CreateThinLogicalVolumeSnapshot(ctx context.Context, name string, sourceVgName string, sourceName string, tags []string) (string, error) {
+	args := append(thinSnapshotArgs(name, sourceVgName, sourceName, tags), "--permission", "r")
+	return c.createSnapshotVolume(ctx, name, sourceVgName, args)
 }
 
 // thinSnapshotArgs builds the lvcreate argv for a thin snapshot of a thin LV.
@@ -599,14 +669,12 @@ func addTagArgs(tags []string) []string {
 	return args
 }
 
-func (c commands) createSnapshotVolume(name string, sourceVgName string, sourceName string, tags []string) (string, error) {
-	cmd := lvmCommand(thinSnapshotArgs(name, sourceVgName, sourceName, tags))
-
-	_, stderr, err := c.runChange(context.Background(), cmd, sourceVgName)
+func (c commands) createSnapshotVolume(ctx context.Context, name, vgName string, args []string) (string, error) {
+	cmd := c.lvmCommand(args)
+	_, stderr, err := c.runLVMCommand(ctx, "lvcreate:"+vgName+"/"+name, cmd)
 	if err != nil {
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, stderr.String())
+		return cmd.String(), lvmCommandError(cmd.String(), err, stderr)
 	}
-
 	return cmd.String(), nil
 }
 
@@ -616,11 +684,11 @@ func thinVolumeArgs(vgName, tpName, lvName string, size int64, tags []string) []
 }
 
 func (c commands) CreateThinLogicalVolume(vgName, tpName, lvName string, size int64, tags []string) (string, error) {
-	cmd := lvmCommand(thinVolumeArgs(vgName, tpName, lvName, size, tags))
+	cmd := c.lvmCommand(thinVolumeArgs(vgName, tpName, lvName, size, tags))
 
-	_, stderr, err := c.runChange(context.Background(), cmd, vgName)
+	_, stderr, err := c.runLVMCommand(context.Background(), "lvcreate:"+vgName+"/"+lvName, cmd)
 	if err != nil {
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, stderr.String())
+		return cmd.String(), lvmCommandError(cmd.String(), err, stderr)
 	}
 
 	return cmd.String(), nil
@@ -635,11 +703,11 @@ func thickVolumeArgs(vgName, lvName string, size int64, contiguous bool, tags []
 }
 
 func (c commands) CreateThickLogicalVolume(vgName, lvName string, size int64, contiguous bool, tags []string) (string, error) {
-	cmd := lvmCommand(thickVolumeArgs(vgName, lvName, size, contiguous, tags))
+	cmd := lvmCmd(thickVolumeArgs(vgName, lvName, size, contiguous, tags))
 
 	_, stderr, err := c.runChange(context.Background(), cmd, vgName)
 	if err != nil {
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, stderr.String())
+		return cmd.String(), lvmCommandError(cmd.String(), err, stderr)
 	}
 
 	return cmd.String(), nil
@@ -659,7 +727,7 @@ func (c commands) CreateThickLogicalVolume(vgName, lvName string, size int64, co
 func (c commands) ExtendVG(vgName string, paths []string) (string, error) {
 	args := []string{"vgextend", vgName}
 	args = append(args, paths...)
-	cmd := lvmCommand(args)
+	cmd := lvmCmd(args)
 
 	_, stderr, runErr := c.runChange(context.Background(), cmd, append([]string{vgName}, paths...)...)
 	if err := errIfNotBenign(cmd.String(), runErr, stderr, benignAlwaysStdErr, silentExitIsFailure); err != nil {
@@ -671,7 +739,7 @@ func (c commands) ExtendVG(vgName string, paths []string) (string, error) {
 
 func (c commands) ExtendLV(size int64, vgName, lvName string) (string, error) {
 	args := []string{"lvextend", "-L", fmt.Sprintf("%dk", size/1024), filepath.Join("/dev", vgName, lvName)}
-	cmd := lvmCommand(args)
+	cmd := lvmCmd(args)
 
 	// A resize that changes nothing is the normal state of a thin pool sized as
 	// a percentage of the VG, and not every LVM version explains itself when it
@@ -686,7 +754,7 @@ func (c commands) ExtendLV(size int64, vgName, lvName string) (string, error) {
 
 func (c commands) ExtendLVFullVGSpace(vgName, lvName string) (string, error) {
 	args := []string{"lvextend", "-l", "100%VG", filepath.Join("/dev", vgName, lvName)}
-	cmd := lvmCommand(args)
+	cmd := lvmCmd(args)
 
 	// The no-op case this tolerates is the rule rather than the exception here:
 	// a 100% thin pool always already fills the VG. See silentExitPolicy.
@@ -715,7 +783,7 @@ func (commands) GetThinPoolUsage(ctx context.Context, vgName, poolName string) (
 	// The volumes in the pool and the spare metadata volume: all LVs of the
 	// Volume Group, hidden ones included.
 	out, err = runLVMOutput(ctx, []string{"lvs", "-a", "--reportformat", "json", "--units", "B", "--nosuffix",
-		"-o", "lv_name,lv_size,pool_lv", vgName})
+		"-o", "vg_name,vg_uuid,lv_name,lv_uuid,lv_size,pool_lv,lv_attr,data_percent,metadata_percent,metadata_lv,chunk_size", vgName})
 	if err != nil {
 		return u, err
 	}
@@ -724,40 +792,43 @@ func (commands) GetThinPoolUsage(ctx context.Context, vgName, poolName string) (
 }
 
 func runLVMOutput(ctx context.Context, args []string) ([]byte, error) {
-	cmd := lvmCommandContext(ctx, args)
+	cmd := lvmCmdContext(ctx, args)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("unable to run cmd: %s, err: %w, stdErr: %s", cmd.String(), err, stderr.String())
+		return nil, lvmCommandError(cmd.String(), err, stderr)
 	}
 	return stdout.Bytes(), nil
 }
 
-// parsePoolVolumes sums the sizes of the LVs in poolName and finds the size of
-// the spare metadata volume in the output of `lvs -a -o lv_name,lv_size,pool_lv`.
+// Use the same lvs report for pool health, snapshot usage and allocation.
 func parsePoolVolumes(out []byte, poolName string) (allocated, spare int64, err error) {
-	var report struct {
-		Report []struct {
-			LV []map[string]string `json:"lv"`
-		} `json:"report"`
+	lvs, err := unmarshalLVs(out)
+	if err != nil {
+		return 0, 0, err
 	}
-	if err := json.Unmarshal(out, &report); err != nil {
-		return 0, 0, fmt.Errorf("unable to parse lvs output: %w", err)
+	if len(lvs) == 0 {
+		return 0, 0, fmt.Errorf("missing lvs report for pool %s", poolName)
 	}
-	for _, r := range report.Report {
-		for _, lv := range r.LV {
-			size, err := strconv.ParseInt(strings.TrimSpace(lv["lv_size"]), 10, 64)
+	key := thinpoolusage.PoolKey{VG: lvs[0].VGName, Pool: poolName}
+	pass := thinpoolusage.Pass{Pools: thinpoolusage.Classify(lvs, map[string]struct{}{key.VG: {}}, &key)}
+	for _, lv := range lvs {
+		if lv.VGUuid != lvs[0].VGUuid || lv.VGName != key.VG {
+			return 0, 0, fmt.Errorf("ambiguous volume group for pool %s", poolName)
+		}
+		switch {
+		case lv.PoolName == poolName:
+			charge, err := ThinVolumeCharge(pass, lv)
 			if err != nil {
-				return 0, 0, fmt.Errorf("lv_size of %s: %w", lv["lv_name"], err)
+				return 0, 0, err
 			}
-			name := strings.Trim(lv["lv_name"], "[]")
-			switch {
-			case strings.TrimSpace(lv["pool_lv"]) == poolName:
-				allocated += size
-			case strings.HasSuffix(name, "_pmspare"):
-				spare = size
+			if charge > uint64(math.MaxInt64-allocated) {
+				return 0, 0, fmt.Errorf("allocation overflow in pool %s", poolName)
 			}
+			allocated += int64(charge)
+		case strings.HasSuffix(strings.Trim(lv.LVName, "[]"), "_pmspare"):
+			spare = lv.LVSize.Value()
 		}
 	}
 	return allocated, spare, nil
@@ -831,9 +902,9 @@ func (c commands) CreateOnDemandThinPool(ctx context.Context, vgName, poolName s
 	return c.runLVM(ctx, vgName, args)
 }
 
-// ExtendThinPoolMetadata adds addBytes to the metadata of vgName/poolName (and
+// AddThinPoolMetadata adds addBytes to the metadata of vgName/poolName (and
 // to the pool's spare metadata volume, which LVM keeps the same size).
-func (c commands) ExtendThinPoolMetadata(ctx context.Context, vgName, poolName string, addBytes int64) (string, error) {
+func (c commands) AddThinPoolMetadata(ctx context.Context, vgName, poolName string, addBytes int64) (string, error) {
 	return c.runLVM(ctx, vgName, []string{"lvextend", "--poolmetadatasize", fmt.Sprintf("+%dk", addBytes/1024), vgName + "/" + poolName})
 }
 
@@ -841,7 +912,7 @@ func (c commands) ExtendThinPoolMetadata(ctx context.Context, vgName, poolName s
 // data of vgName/poolName. Nothing to give is not an error.
 func (c commands) ExtendThinPoolToFreeSpace(ctx context.Context, vgName, poolName string) (string, error) {
 	args := []string{"lvextend", "-l", "+100%FREE", vgName + "/" + poolName}
-	cmd := lvmCommand(args)
+	cmd := lvmCmd(args)
 	_, stderr, runErr := c.runChange(ctx, cmd, vgName)
 	if err := errIfNotBenign(cmd.String(), runErr, stderr, benignResizeStdErr, silentExitIsBenign); err != nil {
 		return cmd.String(), err
@@ -856,10 +927,10 @@ func (c commands) SetThinPoolQueueWhenFull(ctx context.Context, vgName, poolName
 }
 
 func (c commands) runLVM(ctx context.Context, vgName string, args []string) (string, error) {
-	cmd := lvmCommand(args)
+	cmd := lvmCmd(args)
 	_, stderr, err := c.runChange(ctx, cmd, vgName)
 	if err != nil {
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stdErr: %s", cmd.String(), err, stderr.String())
+		return cmd.String(), lvmCommandError(cmd.String(), err, stderr)
 	}
 	return cmd.String(), nil
 }
@@ -869,7 +940,7 @@ func (c commands) runLVM(ctx context.Context, vgName string, args []string) (str
 // of the in-place growth sequence, whose other two steps already are.
 func (c commands) ResizePV(ctx context.Context, vgName, pvName string) (string, error) {
 	args := []string{"pvresize", pvName}
-	cmd := lvmCommand(args)
+	cmd := lvmCmd(args)
 
 	// pvresize is filtered like CreatePV and ExtendLV: under nsenter lvm.static
 	// prints "File descriptor N leaked on lvm.static invocation" and exits
@@ -888,11 +959,11 @@ func (c commands) ResizePV(ctx context.Context, vgName, pvName string) (string, 
 
 func (c commands) RemoveVG(vgName string) (string, error) {
 	args := []string{"vgremove", vgName}
-	cmd := lvmCommand(args)
+	cmd := lvmCmd(args)
 
 	_, stderr, err := c.runChange(context.Background(), cmd, vgName)
 	if err != nil {
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, stderr.String())
+		return cmd.String(), lvmCommandError(cmd.String(), err, stderr)
 	}
 
 	return cmd.String(), nil
@@ -900,7 +971,7 @@ func (c commands) RemoveVG(vgName string) (string, error) {
 
 func (c commands) ReduceVG(ctx context.Context, vgName, pvName string) (string, error) {
 	args := []string{"vgreduce", vgName, pvName}
-	cmd := lvmCommand(args)
+	cmd := lvmCmd(args)
 
 	_, stderr, runErr := c.runChange(ctx, cmd, vgName, pvName)
 	if err := errIfNotBenign(cmd.String(), runErr, stderr, benignAlwaysStdErr, silentExitIsFailure); err != nil {
@@ -915,33 +986,50 @@ func (c commands) ReduceVG(ctx context.Context, vgName, pvName string) (string, 
 func (c commands) RemovePV(vgName string, pvNames []string) (string, error) {
 	args := []string{"pvremove"}
 	args = append(args, pvNames...)
-	cmd := lvmCommand(args)
+	cmd := lvmCmd(args)
 
 	_, stderr, err := c.runChange(context.Background(), cmd, append([]string{vgName}, pvNames...)...)
 	if err != nil {
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stderr, %s", cmd.String(), err, stderr.String())
+		return cmd.String(), lvmCommandError(cmd.String(), err, stderr)
 	}
 	return cmd.String(), nil
 }
 
-func (c commands) RemoveLV(vgName, lvName string) (string, error) {
-	args := []string{"lvremove", filepath.Join("/dev", vgName, lvName), "-y"}
-	cmd := lvmCommand(args)
-
-	_, stderr, err := c.runChange(context.Background(), cmd, vgName)
+func (c commands) RemoveLVIfUnchanged(ctx context.Context, lv internal.LVData) (string, error) {
+	if lv.VGName == "" || lv.LVName == "" || lv.LVUuid == "" {
+		return "", fmt.Errorf("cannot remove LV without its VG, name and UUID")
+	}
+	// Select under the VG lock. As with RemoveEmptyThinPool, an empty
+	// selection can exit successfully without removing anything.
+	cmd := c.lvmCommand([]string{"lvremove", "-y", "-S", unchangedLVSelection(lv), lv.VGName})
+	out, stderr, err := c.runLVMCommand(ctx, "lvremove:"+lv.VGName+"/"+lv.LVName, cmd)
 	if err != nil {
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, stderr.String())
+		return cmd.String(), lvmCommandError(cmd.String(), err, stderr)
+	}
+	if !strings.Contains(out.String(), fmt.Sprintf("Logical volume %q successfully removed", lv.LVName)) {
+		return cmd.String(), fmt.Errorf("lvremove did not confirm removal of %s/%s (UUID %s)", lv.VGName, lv.LVName, lv.LVUuid)
+	}
+	return cmd.String(), nil
+}
+
+func (c commands) RemoveLV(ctx context.Context, vgName, lvName string) (string, error) {
+	args := []string{"lvremove", filepath.Join("/dev", vgName, lvName), "-y"}
+	cmd := c.lvmCommand(args)
+
+	_, stderr, err := c.runLVMCommand(ctx, "lvremove:"+vgName+"/"+lvName, cmd)
+	if err != nil {
+		return cmd.String(), lvmCommandError(cmd.String(), err, stderr)
 	}
 	return cmd.String(), nil
 }
 
 func (c commands) VGChangeAddTag(ctx context.Context, vGName, tag string) (string, error) {
 	args := []string{"vgchange", vGName, "--addtag", tag}
-	cmd := lvmCommand(args)
+	cmd := lvmCmd(args)
 
 	_, stdErr, err := c.runChange(ctx, cmd, vGName)
 	if err != nil {
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stdErr: %s", cmd.String(), err, stdErr.String())
+		return cmd.String(), lvmCommandError(cmd.String(), err, stdErr)
 	}
 	return cmd.String(), nil
 }
@@ -950,35 +1038,37 @@ func (c commands) VGChangeAddTag(ctx context.Context, vGName, tag string) (strin
 // second one may never run, and the Volume Group is left with neither tag.
 func (c commands) VGChangeReplaceTag(ctx context.Context, vGName, oldTag, newTag string) (string, error) {
 	args := []string{"vgchange", vGName, "--deltag", oldTag, "--addtag", newTag}
-	cmd := lvmCommand(args)
+	cmd := lvmCmd(args)
 
 	_, stdErr, err := c.runChange(ctx, cmd, vGName)
 	if err != nil {
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stdErr: %s", cmd.String(), err, stdErr.String())
+		return cmd.String(), lvmCommandError(cmd.String(), err, stdErr)
 	}
 	return cmd.String(), nil
 }
 
 func (c commands) LVChangeAddTag(ctx context.Context, vgName, lvName, tag string) (string, error) {
 	args := []string{"lvchange", filepath.Join("/dev", vgName, lvName), "--addtag", tag}
-	cmd := lvmCommand(args)
-
-	_, stdErr, err := c.runChange(ctx, cmd, vgName)
+	cmd := c.lvmCommand(args)
+	_, stderr, err := c.runLVMCommand(ctx, "lvchange:"+vgName+"/"+lvName, cmd)
 	if err != nil {
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stdErr: %s", cmd.String(), err, stdErr.String())
+		return cmd.String(), lvmCommandError(cmd.String(), err, stderr)
 	}
 	return cmd.String(), nil
 }
 
-func lvChangeAddTagIfUnchangedArgs(lv internal.LVData, tag string) []string {
+func unchangedLVSelection(lv internal.LVData) string {
 	// A string list has no regular expressions in a selection. ["a" && "b"] matches
 	// exactly these tags, in any order, and "" matches none at all.
 	tags := `""`
 	if lv.LvTags != "" {
 		tags = `["` + strings.Join(strings.Split(lv.LvTags, ","), `" && "`) + `"]`
 	}
-	selection := fmt.Sprintf(`lv_name="%s" && lv_uuid="%s" && lv_tags=%s`, lv.LVName, lv.LVUuid, tags)
-	return []string{"lvchange", "--addtag", tag, "-S", selection, lv.VGName}
+	return fmt.Sprintf(`lv_name="%s" && lv_uuid="%s" && lv_tags=%s`, lv.LVName, lv.LVUuid, tags)
+}
+
+func lvChangeAddTagIfUnchangedArgs(lv internal.LVData, tag string) []string {
+	return []string{"lvchange", "--addtag", tag, "-S", unchangedLVSelection(lv), lv.VGName}
 }
 
 // LVChangeAddTagIfUnchanged adds the tag only if the Logical Volume still has the
@@ -991,11 +1081,11 @@ func (c commands) LVChangeAddTagIfUnchanged(ctx context.Context, lv internal.LVD
 		return "", fmt.Errorf("the tag %s is not added: the name or the UUID of LV %q of VG %q is not known", tag, lv.LVName, lv.VGName)
 	}
 
-	cmd := lvmCommand(lvChangeAddTagIfUnchangedArgs(lv, tag))
+	cmd := lvmCmd(lvChangeAddTagIfUnchangedArgs(lv, tag))
 
 	_, stdErr, err := c.runChange(ctx, cmd, lv.VGName)
 	if err != nil {
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stdErr: %s", cmd.String(), err, stdErr.String())
+		return cmd.String(), lvmCommandError(cmd.String(), err, stdErr)
 	}
 	return cmd.String(), nil
 }
@@ -1008,32 +1098,37 @@ func (c commands) LVChangeAddTagIfUnchanged(ctx context.Context, lv internal.LVD
 // lvremove, which is why the result is read from what it printed.
 func (c commands) RemoveEmptyThinPool(ctx context.Context, vgName, poolName string) (bool, string, error) {
 	args := []string{"lvremove", "-y", "-S", fmt.Sprintf("lv_name=%s && thin_count=0", poolName), vgName}
-	cmd := lvmCommand(args)
-
-	outs, stdErr, err := c.runChange(ctx, cmd, vgName)
+	cmd := c.lvmCommand(args)
+	outs, stdErr, err := c.runLVMCommand(ctx, "lvremove:"+vgName+"/"+poolName, cmd)
 	if err != nil {
-		return false, cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stdErr: %s", cmd.String(), err, stdErr.String())
+		return false, cmd.String(), lvmCommandError(cmd.String(), err, stdErr)
 	}
 	return strings.Contains(outs.String(), fmt.Sprintf("Logical volume %q successfully removed", poolName)), cmd.String(), nil
 }
 
-func lvChangeDelTagArgs(vgName, lvName, tag string) []string {
-	return []string{"lvchange", filepath.Join("/dev", vgName, lvName), "--deltag", tag}
+func lvChangeDelTagArgs(lv internal.LVData, tag string) []string {
+	if strings.HasPrefix(tag, cloneUID) {
+		return []string{"lvchange", "--deltag", tag, "-S", unchangedLVSelection(lv), lv.VGName}
+	}
+	return []string{"lvchange", filepath.Join("/dev", lv.VGName, lv.LVName), "--deltag", tag}
 }
 
 func (c commands) LVChangeDelTag(ctx context.Context, lv internal.LVData, tag string) (string, error) {
-	args := lvChangeDelTagArgs(lv.VGName, lv.LVName, tag)
-	cmd := lvmCommand(args)
+	if strings.HasPrefix(tag, cloneUID) && (lv.LVUuid == "" || lv.VGName == "" || lv.LVName == "") {
+		return "", fmt.Errorf("cannot clear cloneUID without the LV name, VG and LV UUID")
+	}
+	args := lvChangeDelTagArgs(lv, tag)
+	cmd := lvmCmd(args)
 
 	_, stdErr, err := c.runChange(ctx, cmd, lv.VGName)
 	if err != nil {
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stdErr: %s", cmd.String(), err, stdErr.String())
+		return cmd.String(), lvmCommandError(cmd.String(), err, stdErr)
 	}
 	return cmd.String(), nil
 }
 
 func (c commands) VGActivate(ctx context.Context, vgName string, shared bool, before []internal.LVData) (string, error) {
-	return c.vgActivate(ctx, vgName, shared, before, lvmCommand)
+	return c.vgActivate(ctx, vgName, shared, before, lvmCmd)
 }
 
 func (c commands) vgActivate(ctx context.Context, vgName string, shared bool, before []internal.LVData, build func([]string) *exec.Cmd) (string, error) {
@@ -1050,7 +1145,7 @@ func (c commands) vgActivate(ctx context.Context, vgName string, shared bool, be
 		if !shared && errors.As(err, &exit) && exit.ExitCode() == 5 && confirmPartialActivation(ctx, vgName, stderr.String(), before, build) {
 			return cmd.String(), nil
 		}
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, stderr.String())
+		return cmd.String(), lvmCommandError(cmd.String(), err, stderr)
 	}
 	return cmd.String(), nil
 }
@@ -1058,37 +1153,37 @@ func (c commands) vgActivate(ctx context.Context, vgName string, shared bool, be
 func (c commands) LVActivate(ctx context.Context, vgName, lvName string) (string, error) {
 	lvPath := filepath.Join("/dev", vgName, lvName)
 	args := []string{"lvchange", "-ay", lvPath}
-	cmd := lvmCommand(args)
+	cmd := lvmCmd(args)
 
 	_, stderr, err := c.runChange(ctx, cmd, vgName)
 	if err != nil {
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, stderr.String())
+		return cmd.String(), lvmCommandError(cmd.String(), err, stderr)
 	}
 	return cmd.String(), nil
 }
 
 func (commands) VGScan(ctx context.Context) (string, error) {
 	args := []string{"vgscan", "--cache"}
-	cmd := lvmCommandContext(ctx, args)
+	cmd := lvmCmdContext(ctx, args)
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, stderr.String())
+		return cmd.String(), lvmCommandError(cmd.String(), err, stderr)
 	}
 	return cmd.String(), nil
 }
 
 func (commands) PVScan(ctx context.Context) (string, error) {
 	args := []string{"pvscan", "--cache"}
-	cmd := lvmCommandContext(ctx, args)
+	cmd := lvmCmdContext(ctx, args)
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stderr: %s", cmd.String(), err, stderr.String())
+		return cmd.String(), lvmCommandError(cmd.String(), err, stderr)
 	}
 	return cmd.String(), nil
 }
@@ -1409,11 +1504,11 @@ func (commands) DisableLoopDiscard(_ context.Context, loopDev string) (bool, err
 // on an active pool with volumes in use.
 func (c commands) SetThinPoolDiscards(ctx context.Context, vgName, poolName, mode string) (string, error) {
 	args := []string{"lvchange", "--discards", mode, vgName + "/" + poolName}
-	cmd := lvmCommand(args)
+	cmd := lvmCmd(args)
 
 	_, stdErr, err := c.runChange(ctx, cmd, vgName)
 	if err != nil {
-		return cmd.String(), fmt.Errorf("unable to run cmd: %s, err: %w, stdErr: %s", cmd.String(), err, stdErr.String())
+		return cmd.String(), lvmCommandError(cmd.String(), err, stdErr)
 	}
 	return cmd.String(), nil
 }
@@ -2093,9 +2188,26 @@ func unmarshalLVs(out []byte) ([]internal.LVData, error) {
 		return nil, reportParseError(err, out)
 	}
 
+	// thin_id and chunk_size are segment fields, and asking for a segment field
+	// makes lvs print a row per segment, with the fields of the logical volume
+	// repeated in each: a linear volume extended past a neighbour, or the
+	// metadata of a thin pool and its spare after they grew, come out in several
+	// rows. A row is kept per logical volume — its name within the Volume Group
+	// of that UUID — so that no reader counts a volume twice and a targeted read
+	// does not take the segments of one volume for volumes of Volume Groups that
+	// share a name. The first row stands for the volume: the segment fields asked
+	// for describe thin pools and thin volumes, which have a single segment.
 	lvs := make([]internal.LVData, 0, len(lvR.Report))
+	seen := map[string]struct{}{}
 	for _, rep := range lvR.Report {
-		lvs = append(lvs, rep.LV...)
+		for _, lv := range rep.LV {
+			key := lv.VGUuid + "/" + lv.LVName
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			lvs = append(lvs, lv)
+		}
 	}
 
 	return lvs, nil
@@ -2139,25 +2251,12 @@ func lvmStaticExtendedArgs(args []string) []string {
 		return nsentrerExpendedArgs(internal.LVMCmd, args...)
 	}
 
-	configValue := LVMGlobalFilterForOwnedLoops() + " " + internal.LVMScanLVs + " " + internal.LVMArchiveRetention + " " + internal.LVMThinTools
+	configValue := LVMGlobalFilterForOwnedLoops() + " " + internal.LVMScanLVs + " " + internal.LVMArchiveRetention + " " + internal.LVMThinTools + " " + internal.LVMLogFormat
 	withConfig := make([]string, 0, len(args)+4)
 	withConfig = append(withConfig, args[0], "--config", configValue, "--devicesfile", "")
 	withConfig = append(withConfig, args[1:]...)
 
 	return nsentrerExpendedArgs(internal.LVMCmd, withConfig...)
-}
-
-func lvmCommand(args []string) *exec.Cmd {
-	return withModuleLVM(exec.Command(internal.NSENTERCmd, lvmStaticExtendedArgs(args)...))
-}
-
-func lvmCommandContext(ctx context.Context, args []string) *exec.Cmd {
-	return withModuleLVM(exec.CommandContext(ctx, internal.NSENTERCmd, lvmStaticExtendedArgs(args)...))
-}
-
-func withModuleLVM(cmd *exec.Cmd) *exec.Cmd {
-	cmd.Env = append(os.Environ(), internal.LVMDidExecEnv)
-	return cmd
 }
 
 // The benign-stderr allowlists. A line matched here is one lvm.static prints

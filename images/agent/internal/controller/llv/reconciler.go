@@ -42,6 +42,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/ondemand"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/repository"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolalloc"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
@@ -75,13 +76,18 @@ type Reconciler struct {
 	// erased holds the volumes cleaned up but not removed yet, by erasedVolume.
 	erased sync.Map
 	// cleanup is cleanupVolume, which writes to a device and is replaced in tests.
-	cleanup func(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, lv *cache.LVData, vgName, method string) (shouldRequeue bool, err error)
+	cleanup             func(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, lv *cache.LVData, method string, beforeWrite func() error) (shouldRequeue bool, err error)
+	outstandingCommands func() map[string]time.Time
+	commandDone         func(string) <-chan struct{}
 }
 
 var errAlreadyRunning = errors.New("reconcile in progress")
 var errCleanupSameAsPreviouslyFailed = errors.New("cleanup method was failed and not changed")
 
 type ReconcilerConfig struct {
+	// PoolFigures supplies the measurements used for read-only volume accounting.
+	// Without a measurement the declared size is counted.
+	PoolFigures             func() thinpoolusage.Pass
 	NodeName                string
 	Loglevel                logger.Verbosity
 	VolumeGroupScanInterval time.Duration
@@ -102,6 +108,9 @@ func NewReconciler(
 ) *Reconciler {
 	if cfg.ThinPools == nil {
 		panic("llv: ReconcilerConfig.ThinPools must be the thin pool locks shared by the agent")
+	}
+	if cfg.PoolFigures == nil {
+		panic("llv: ReconcilerConfig.PoolFigures must be the thin pool measurements of the agent")
 	}
 	r := &Reconciler{
 		cl:        cl,
@@ -125,9 +134,11 @@ func NewReconciler(
 		runningCleanups: cleanups{
 			status: make(map[cleanupsKey]cleanupStatus, 50),
 		},
-		commands:  commands,
-		thinPools: cfg.ThinPools,
-		recorder:  recorder,
+		commands:            commands,
+		outstandingCommands: utils.OutstandingCommands,
+		commandDone:         utils.CommandDone,
+		thinPools:           cfg.ThinPools,
+		recorder:            recorder,
 	}
 	r.cleanup = r.cleanupVolume
 	return r
@@ -198,6 +209,10 @@ func (r *Reconciler) ShouldReconcileUpdate(objectOld *v1alpha1.LVMLogicalVolume,
 		(objectOld.Status == nil || objectOld.Status.Phase != v1alpha1.PhaseFailed) {
 		return true
 	}
+	if objectNew.Spec.Source != nil && objectNew.Status != nil && objectNew.Status.Phase == v1alpha1.PhaseCreated &&
+		(objectOld.Status == nil || objectOld.Status.Phase != v1alpha1.PhaseCreated) {
+		return true
+	}
 
 	if reflect.DeepEqual(objectOld.Spec, objectNew.Spec) && objectNew.DeletionTimestamp == nil {
 		log.Info(fmt.Sprintf("no target changes were made for the LVMLogicalVolume %s. No need to reconcile the request", objectNew.Name))
@@ -216,6 +231,12 @@ func (r *Reconciler) Reconcile(
 	log := r.log
 
 	llv := req.Object
+	if llv.DeletionTimestamp == nil && utils.CloneRejected(llv) {
+		if llv.Status.Reason == utils.SourceDeleting {
+			return controller.Result{}, nil
+		}
+		return controller.Result{}, r.retryRejectedClone(ctx, llv)
+	}
 	log.Info(fmt.Sprintf("reconciler starts reconciliation of the LVMLogicalVolume: %s", llv.Name))
 
 	lvg, err := r.lvgCl.GetLVMVolumeGroup(ctx, llv.Spec.LVMVolumeGroupName)
@@ -293,14 +314,23 @@ func (r *Reconciler) Reconcile(
 		return controller.Result{RequeueAfter: r.cfg.VolumeGroupScanInterval}, nil
 	}
 
+	if llv.DeletionTimestamp == nil && llv.Spec.Source != nil && !utils.WasLLVCreated(llv) &&
+		llv.Status != nil && llv.Status.OriginUUID != "" && llv.Status.VerifiedLVUUID == "" {
+		if handled, err := r.resolveDeletingOrigin(ctx, llv, lvg); handled {
+			if utils.CloneRejected(llv) || utils.WasLLVCreated(llv) {
+				return controller.Result{}, err
+			}
+			return controller.Result{RequeueAfter: r.cfg.LLVRequeueInterval}, err
+		}
+	}
+
 	// this case prevents the unexpected behavior when the controller runs up with existing LVMLogicalVolumes
-	// (a deletion does not rely on the cache alone)
-	if vgs, _ := r.sdsCache.GetVGs(); len(vgs) == 0 && llv.DeletionTimestamp == nil {
+	if vgs, _ := r.sdsCache.GetVGs(); llv.DeletionTimestamp == nil && len(vgs) == 0 {
 		log.Warn(fmt.Sprintf("unable to reconcile the request as no VG was found in the cache. Retry in %s", r.cfg.VolumeGroupScanInterval.String()))
 		return controller.Result{RequeueAfter: r.cfg.VolumeGroupScanInterval}, nil
 	}
 
-	if lvg.Status.ExtentSize.Value() == 0 && llv.DeletionTimestamp == nil {
+	if llv.DeletionTimestamp == nil && lvg.Status.ExtentSize.Value() == 0 {
 		reconcileLog.Warn(fmt.Sprintf("LVMVolumeGroup %s has zero ExtentSize (discoverer has not populated it yet), retry in %s", lvg.Name, r.cfg.VolumeGroupScanInterval.String()))
 		return controller.Result{RequeueAfter: r.cfg.VolumeGroupScanInterval}, nil
 	}
@@ -351,6 +381,11 @@ func (r *Reconciler) Reconcile(
 		if !owned {
 			return controller.Result{RequeueAfter: r.cfg.VolumeGroupScanInterval}, nil
 		}
+		if llv.Spec.Source != nil && utils.WasLLVCreated(llv) {
+			if retry, err := r.clearCloneUID(ctx, llv, lvg.Spec.ActualVGNameOnTheNode); retry {
+				return controller.Result{RequeueAfter: r.cfg.VolumeGroupScanInterval}, err
+			}
+		}
 	}
 
 	// Before the validation, which fails a volume for the lack of its thin pool.
@@ -379,7 +414,13 @@ func (r *Reconciler) Reconcile(
 
 	shouldRequeue, err := r.ReconcileLVMLogicalVolume(ctx, llv, lvg)
 	if err != nil {
+		if utils.CloneRejected(llv) {
+			return controller.Result{}, err
+		}
 		reconcileLog.Error(fmt.Sprintf("an error occurred while reconciling the LVMLogicalVolume: %s", llv.Name), logger.Err(err))
+		if llv.Spec.Source != nil && llv.Status != nil && llv.Status.OriginUUID != "" && !utils.WasLLVCreated(llv) && errors.Is(err, context.DeadlineExceeded) {
+			return controller.Result{RequeueAfter: r.cfg.LLVRequeueInterval}, r.waitForSource(ctx, llv, "Waiting for lvcreate to complete and report origin_uuid")
+		}
 		if errors.Is(err, utils.ErrLVMChangePending) {
 			if err := r.reportPendingChange(ctx, llv, err); err != nil {
 				return controller.Result{}, err
@@ -427,7 +468,25 @@ func (r *Reconciler) ReconcileLVMLogicalVolume(ctx context.Context, llv *v1alpha
 	log.Debug(fmt.Sprintf("tries to identify the reconciliation type for the LVMLogicalVolume %s", llv.Name))
 	log.Trace(fmt.Sprintf("%+v", llv))
 
-	switch r.identifyReconcileFunc(lvg.Spec.ActualVGNameOnTheNode, llv) {
+	action := r.identifyReconcileFunc(lvg.Spec.ActualVGNameOnTheNode, llv)
+	if llv.DeletionTimestamp == nil && llv.Spec.Source != nil && !utils.WasLLVCreated(llv) && action != internal.CreateReconcile {
+		if llv.Status == nil {
+			if err := r.waitForSource(ctx, llv, "Checking the existing clone"); err != nil {
+				return true, err
+			}
+		}
+		lv, ownership, err := r.readLVOwnership(ctx, llv, lvg.Spec.ActualVGNameOnTheNode)
+		if err != nil || !ownership.Tagged() {
+			return true, r.waitForSource(ctx, llv, "Waiting for LVM to confirm the clone and its origin_uuid")
+		}
+		if ok, err := r.verifyClone(ctx, llv, lv); !ok {
+			return !utils.CloneRejected(llv), err
+		}
+		if action != internal.UpdateReconcile {
+			return true, nil
+		}
+	}
+	switch action {
 	case internal.CreateReconcile:
 		return r.reconcileLLVCreateFunc(ctx, llv, lvg)
 	case internal.UpdateReconcile:
@@ -480,12 +539,26 @@ func (r *Reconciler) reconcileLLVCreateFunc(
 		log.Info(fmt.Sprintf("the LVMLogicalVolume %s has been deleted meanwhile, its LV is not created", llv.Name))
 		return true, nil
 	}
+	if utils.CloneRejected(fresh) {
+		return false, nil
+	}
+	if fresh.Status != nil && fresh.Status.VerifiedLVUUID != "" {
+		return true, r.waitForSource(ctx, llv, "Waiting for discovery of the verified clone "+fresh.Status.VerifiedLVUUID)
+	}
 	if utils.WasLLVCreated(llv) || utils.WasLLVCreated(fresh) {
 		log.Warn(fmt.Sprintf("the LV %s of the LVMLogicalVolume %s is not found, and it is not created again", llv.Spec.ActualLVNameOnTheNode, llv.Name))
 		return true, nil
 	}
+	if reason := utils.ThinPoolNotReadyReason(llv, lvg); reason != "" {
+		log.Warn(fmt.Sprintf("the LVMLogicalVolume %s waits: %s. Retry in %s", llv.Name, reason, r.cfg.LLVRequeueInterval.String()))
+		if err := r.llvCl.UpdatePhaseIfNeeded(ctx, llv, v1alpha1.PhasePending, reason); err != nil {
+			log.Error(fmt.Sprintf("unable to update the LVMLogicalVolume %s", llv.Name), logger.Err(err))
+			return true, err
+		}
+		return true, nil
+	}
 
-	problem, retry, err := utils.CheckNewLVName(r.commands, lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode)
+	problem, retry, err := utils.CheckNewLVName(ctx, r.commands, lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode)
 	if retry {
 		if err != nil {
 			log.Error("unable to confirm the absence of the Logical Volume", logger.Err(err))
@@ -519,6 +592,9 @@ func (r *Reconciler) reconcileLLVCreateFunc(
 	}
 
 	created, shouldRequeue, err := r.createLV(ctx, llv, lvg, llvRequestSize, alignedRequestSize)
+	if utils.CloneRejected(llv) {
+		return err != nil, err
+	}
 	if shouldRequeue || err != nil {
 		return shouldRequeue, err
 	}
@@ -539,23 +615,54 @@ func (r *Reconciler) createLV(
 ) (internal.LVData, bool, error) {
 	log := r.log
 
-	sourceLVName, shouldRequeue, err := r.thinSourceLVName(ctx, llv, lvg)
+	source, shouldRequeue, err := r.thinSource(ctx, llv, lvg)
 	if err != nil {
 		return internal.LVData{}, shouldRequeue, err
 	}
+	if source.wait != "" {
+		return internal.LVData{}, true, r.waitForSource(ctx, llv, source.wait)
+	}
+	sourceLVName := source.lvName
 
 	unlock, err := r.lockThinPool(ctx, llv, lvg)
+	if errors.Is(err, thinpoolalloc.ErrBusy) {
+		return internal.LVData{}, true, r.waitForThinPool(ctx, llv, v1alpha1.PhasePending)
+	}
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to start creating the LV %s of the LVMLogicalVolume %s", llv.Spec.ActualLVNameOnTheNode, llv.Name), logger.Err(err))
 		return internal.LVData{}, true, err
 	}
-	defer unlock()
+	defer r.unlockAfterThinCreate(llv, lvg, unlock)
 
 	if llv.Spec.Type == internal.Thin {
 		log.Trace(fmt.Sprintf("the LVMLogicalVolume %s, LV: %s, VG: %s, thin pool: %s, requested size: %s, aligned size: %s, source LV: %s", llv.Name, llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode, llv.Spec.Thin.PoolName, llvRequestSize.String(), alignedRequestSize.String(), sourceLVName))
-		if err := r.checkThinPoolSpace(lvg, llv.Spec.Thin.PoolName, llv.Spec.ActualLVNameOnTheNode, sourceLVName, alignedRequestSize); err != nil {
+		listed, err := r.checkThinPoolSpace(ctx, lvg, llv.Spec.Thin.PoolName, llv.Spec.ActualLVNameOnTheNode, sourceLVName, alignedRequestSize)
+		if err != nil {
 			log.Error(fmt.Sprintf("the LV %s of the LVMLogicalVolume %s cannot be created in the thin pool %s", llv.Spec.ActualLVNameOnTheNode, llv.Name, llv.Spec.Thin.PoolName), logger.Err(err))
 			return internal.LVData{}, true, err
+		}
+		if llv.Spec.Source != nil && listedVolume(listed, lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode) != nil {
+			// A restored resource may have lost its status. Do not bind a new
+			// origin to an existing volume before discovery checks its tags.
+			return internal.LVData{}, true, r.waitForSource(ctx, llv, "Waiting for discovery of the existing clone")
+		}
+		if source.snapshot != nil {
+			// The volume of the snapshot is checked on what lvs has just
+			// listed under the lock of the pool, the listing the space was
+			// counted on, not on the cache of the scanner, which may still
+			// show a volume LVM no longer holds under the name.
+			wait, err := checkSnapshotVolume(listed, llv, lvg, source)
+			if err != nil {
+				// Repairs on the node produce no LLV event. Keep checking, but
+				// let Reconcile report each failure only when it changes.
+				if st := llv.Status; st != nil && st.Phase == v1alpha1.PhaseFailed && st.Reason == err.Error() && st.ObservedGeneration == llv.Generation {
+					return internal.LVData{}, true, nil
+				}
+				return internal.LVData{}, true, err
+			}
+			if wait != "" {
+				return internal.LVData{}, true, r.waitForSource(ctx, llv, wait)
+			}
 		}
 	} else {
 		freeSpace := utils.GetFreeLVGSpaceForLLV(lvg, llv)
@@ -579,11 +686,21 @@ func (r *Reconciler) createLV(
 		log.Debug(fmt.Sprintf("LV %s of the LVMLogicalVolume %s will be created in Thin-pool %s with size %s", llv.Spec.ActualLVNameOnTheNode, llv.Name, llv.Spec.Thin.PoolName, llvRequestSize.String()))
 		cmd, err = r.commands.CreateThinLogicalVolume(lvg.Spec.ActualVGNameOnTheNode, llv.Spec.Thin.PoolName, llv.Spec.ActualLVNameOnTheNode, llvRequestSize.Value(), tags)
 	case llv.Spec.Source.Kind == "LVMLogicalVolume", llv.Spec.Source.Kind == "LVMLogicalVolumeSnapshot":
-		if err := r.checkSourceLV(ctx, llv, lvg.Spec.ActualVGNameOnTheNode, sourceLVName); err != nil {
-			log.Error(fmt.Sprintf("the LV %s of the LVMLogicalVolume %s is not created from the LV %s", llv.Spec.ActualLVNameOnTheNode, llv.Name, sourceLVName), logger.Err(err))
-			return internal.LVData{}, true, err
+		if source.snapshot == nil {
+			if err := r.checkSourceLV(ctx, llv, lvg.Spec.ActualVGNameOnTheNode, sourceLVName, source.uuid); err != nil {
+				log.Error(fmt.Sprintf("the LV %s of the LVMLogicalVolume %s is not created from the LV %s", llv.Spec.ActualLVNameOnTheNode, llv.Name, sourceLVName), logger.Err(err))
+				return internal.LVData{}, true, err
+			}
 		}
-		cmd, err = r.commands.CreateThinLogicalVolumeFromSource(llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode, sourceLVName, tags)
+		wait, bindErr := r.bindCloneOrigin(ctx, llv, lvg, source)
+		if bindErr != nil {
+			return internal.LVData{}, true, bindErr
+		}
+		if wait != "" {
+			return internal.LVData{}, true, r.waitForSource(ctx, llv, wait)
+		}
+		tags = append(tags, utils.CloneUIDTag(llv.UID))
+		cmd, err = r.commands.CreateThinLogicalVolumeFromSource(ctx, llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode, sourceLVName, tags)
 	}
 	log.Debug(fmt.Sprintf("ran cmd: %s", cmd))
 	if err != nil {
@@ -597,7 +714,7 @@ func (r *Reconciler) createLV(
 	r.sdsCache.AddLV(lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode)
 
 	log.Debug(fmt.Sprintf("tries to get the LV %s actual size directly from LVM", llv.Spec.ActualLVNameOnTheNode))
-	lvData, cmd, _, getLVErr := r.commands.GetLV(lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode)
+	lvData, cmd, _, getLVErr := r.commands.GetLV(ctx, lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode)
 	log.Debug(fmt.Sprintf("ran cmd: %s", cmd))
 	if getLVErr != nil {
 		log.Warn(fmt.Sprintf("unable to get LV %s info from LVM: %s, will retry", llv.Spec.ActualLVNameOnTheNode, getLVErr.Error()))
@@ -609,6 +726,11 @@ func (r *Reconciler) createLV(
 	}
 	if !ownership.Own {
 		return internal.LVData{}, true, errors.New(ownership.Reason)
+	}
+	if llv.Spec.Source != nil {
+		if ok, err := r.verifyClone(ctx, llv, lvData); !ok {
+			return internal.LVData{}, true, err
+		}
 	}
 	actualSize := lvData.LVSize
 	if actualSize.Value() == 0 {
@@ -625,7 +747,7 @@ func (r *Reconciler) createLV(
 	if llv.Spec.Type == internal.Thin && llv.Spec.Source != nil && actualSize.Value() < alignedRequestSize.Value() {
 		log.Info(fmt.Sprintf("the LV %s cloned from source %s has actual size %s, extending to the requested aligned size %s", llv.Spec.ActualLVNameOnTheNode, llv.Spec.Source.Name, actualSize.String(), alignedRequestSize.String()))
 
-		extendedSize, shouldRequeue, extendErr := r.extendLVToSize("reconcileLLVCreateFunc", llv, lvg, alignedRequestSize)
+		extendedSize, shouldRequeue, extendErr := r.extendLVToSize(ctx, "reconcileLLVCreateFunc", llv, lvg, alignedRequestSize, &lvData)
 		if shouldRequeue {
 			return internal.LVData{}, true, extendErr
 		}
@@ -636,52 +758,298 @@ func (r *Reconciler) createLV(
 	return lvData, false, nil
 }
 
-func (r *Reconciler) thinSourceLVName(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, lvg *v1alpha1.LVMVolumeGroup) (string, bool, error) {
+// cloneSource is the volume a thin LVMLogicalVolume is created from.
+type cloneSource struct {
+	uuid string
+	uid  types.UID
+	// lvName is the name of the source volume in the Volume Group of the
+	// LVMLogicalVolume; "" when the volume is not created from a source.
+	lvName string
+	// snapshot is the LVMLogicalVolumeSnapshot the volume is restored from, nil
+	// for a clone of an LVMLogicalVolume. Its volume is checked under the lock
+	// of the pool (checkSnapshotVolume) before it is restored from.
+	snapshot *v1alpha1.LVMLogicalVolumeSnapshot
+	// wait, when not "", is why the volume cannot be created from the source
+	// yet: a state of the source that passes. The LVMLogicalVolume waits for it
+	// in Pending and is retried, and no command is run.
+	wait string
+}
+
+// thinSource returns the volume a thin LVMLogicalVolume is created from. An
+// error is a source the volume cannot be created from; the flag asks for a
+// retry with it.
+func (r *Reconciler) thinSource(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, lvg *v1alpha1.LVMVolumeGroup) (cloneSource, bool, error) {
 	if llv.Spec.Type != internal.Thin || llv.Spec.Source == nil {
-		return "", false, nil
+		return cloneSource{}, false, nil
 	}
 
 	switch llv.Spec.Source.Kind {
 	case "LVMLogicalVolume":
 		sourceLLV := &v1alpha1.LVMLogicalVolume{}
-		if err := r.cl.Get(ctx, types.NamespacedName{Name: llv.Spec.Source.Name}, sourceLLV); err != nil {
+		if err := r.apiReader.Get(ctx, types.NamespacedName{Name: llv.Spec.Source.Name}, sourceLLV); err != nil {
 			r.log.Error(fmt.Sprintf("unable to get source LVMLogicalVolume %s for the LVMLogicalVolume %s", llv.Spec.Source.Name, llv.Name), logger.Err(err))
-			return "", true, err
+			return cloneSource{}, true, err
 		}
 
 		if sourceLLV.Spec.LVMVolumeGroupName != lvg.Name {
-			return "", false, errors.New("cloned volume should be in the same volume group as the source volume")
+			return cloneSource{}, false, errors.New("cloned volume should be in the same volume group as the source volume")
+		}
+		if sourceLLV.Spec.Source != nil && !utils.WasLLVCreated(sourceLLV) {
+			return cloneSource{wait: "Waiting for the source clone to verify its origin_uuid"}, false, nil
 		}
 
 		// lvcreate -s puts the clone into the thin pool of its source, whatever
 		// pool the clone asks for: the space would be checked, and the lock
 		// taken, in a pool the volume does not land in.
 		if sourceLLV.Spec.Thin == nil {
-			return "", false, fmt.Errorf("the source volume %s is not thin and cannot be cloned", sourceLLV.Name)
+			return cloneSource{}, false, fmt.Errorf("the source volume %s is not thin and cannot be cloned", sourceLLV.Name)
 		}
 		if sourceLLV.Spec.Thin.PoolName != llv.Spec.Thin.PoolName {
-			return "", false, fmt.Errorf("cloned volume should be in the same thin pool as the source volume: the pool of %s is %s, not %s",
+			return cloneSource{}, false, fmt.Errorf("cloned volume should be in the same thin pool as the source volume: the pool of %s is %s, not %s",
 				sourceLLV.Name, sourceLLV.Spec.Thin.PoolName, llv.Spec.Thin.PoolName)
 		}
 
 		// A clone made before this check may itself be in another pool than its
 		// spec says, so the pool is also taken from the Logical Volume.
-		sourceLV, cmd, _, err := r.commands.GetLV(lvg.Spec.ActualVGNameOnTheNode, sourceLLV.Spec.ActualLVNameOnTheNode)
+		sourceLV, cmd, _, err := r.commands.GetLV(ctx, lvg.Spec.ActualVGNameOnTheNode, sourceLLV.Spec.ActualLVNameOnTheNode)
 		r.log.Debug(fmt.Sprintf("ran cmd: %s", cmd))
 		if err != nil {
-			return "", true, fmt.Errorf("unable to read the thin pool of the source volume %s: %w", sourceLLV.Name, err)
+			return cloneSource{}, true, fmt.Errorf("unable to read the thin pool of the source volume %s: %w", sourceLLV.Name, err)
 		}
 		if sourceLV.PoolName != llv.Spec.Thin.PoolName {
-			return "", false, fmt.Errorf("cloned volume should be in the same thin pool as the source volume: the Logical Volume %s of %s is in the pool %q, not %s",
+			return cloneSource{}, false, fmt.Errorf("cloned volume should be in the same thin pool as the source volume: the Logical Volume %s of %s is in the pool %q, not %s",
 				sourceLLV.Spec.ActualLVNameOnTheNode, sourceLLV.Name, sourceLV.PoolName, llv.Spec.Thin.PoolName)
 		}
 
-		return sourceLLV.Spec.ActualLVNameOnTheNode, false, nil
+		return cloneSource{lvName: sourceLLV.Spec.ActualLVNameOnTheNode, uuid: sourceLV.LVUuid, uid: sourceLLV.UID}, false, nil
 	case "LVMLogicalVolumeSnapshot":
-		return r.snapshotSourceLVName(ctx, llv, lvg)
+		return r.snapshotSource(ctx, llv, lvg)
 	}
 
-	return "", false, nil
+	return cloneSource{}, false, nil
+}
+
+func (r *Reconciler) bindCloneOrigin(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, lvg *v1alpha1.LVMVolumeGroup, source cloneSource) (string, error) {
+	if utils.CloneRejected(llv) || utils.WasLLVCreated(llv) {
+		return "", fmt.Errorf("clone %s already has a creation outcome", llv.Name)
+	}
+	if source.uuid == "" {
+		return "Waiting for LVM to report the source LV UUID", nil
+	}
+	next := llv.DeepCopy()
+	if next.Status == nil {
+		next.Status = &v1alpha1.LVMLogicalVolumeStatus{}
+	}
+	if next.Status.OriginUUID != "" && next.Status.OriginUUID != source.uuid {
+		return "", errors.New("source LV UUID changed during cloning")
+	}
+	if next.Status.OriginUUID == "" || next.Status.Phase != v1alpha1.PhasePending {
+		next.Status.OriginUUID = source.uuid
+		next.Status.Phase = v1alpha1.PhasePending
+		next.Status.Reason = "Waiting for lvcreate and verification of origin_uuid"
+		next.Status.ObservedGeneration = next.Generation
+		conditions.Set(&next.Status.Conditions, internal.ReadyConditionForPhase(next.Generation, next.Status.Phase, next.Status.Reason, "LVMLogicalVolume"))
+		if err := r.cl.Status().Update(ctx, next); err != nil {
+			return "", err
+		}
+		*llv = *next
+	}
+	confirmed := &v1alpha1.LVMLogicalVolume{}
+	if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(llv), confirmed); err != nil {
+		return "", err
+	}
+	if confirmed.UID != llv.UID || confirmed.ResourceVersion != llv.ResourceVersion || confirmed.DeletionTimestamp != nil || confirmed.Status == nil {
+		return "", fmt.Errorf("clone %s changed before lvcreate", llv.Name)
+	}
+	*llv = *confirmed
+	if llv.Status.OriginUUID == "" {
+		return "Waiting for the LVMLogicalVolume CRD to store status.originUUID; update the CRD to resume", nil
+	}
+	if llv.Status.OriginUUID != source.uuid {
+		return "", errors.New("source LV UUID changed during cloning")
+	}
+	if source.snapshot != nil {
+		current, _, err := r.snapshotSource(ctx, llv, lvg)
+		if err != nil || current.wait != "" {
+			return current.wait, err
+		}
+		if current.uid != source.uid || current.lvName != source.lvName || current.uuid != source.uuid ||
+			current.snapshot.Status.VGUUID != source.snapshot.Status.VGUUID {
+			return "", fmt.Errorf("source snapshot %s changed during restore", source.snapshot.Name)
+		}
+	} else {
+		current := &v1alpha1.LVMLogicalVolume{}
+		if err := r.apiReader.Get(ctx, client.ObjectKey{Name: llv.Spec.Source.Name}, current); err != nil {
+			return "", err
+		}
+		if current.DeletionTimestamp != nil || current.UID != source.uid || current.Spec.ActualLVNameOnTheNode != source.lvName ||
+			current.Spec.Source != nil && !utils.WasLLVCreated(current) ||
+			current.Spec.Thin == nil || current.Spec.Thin.PoolName != llv.Spec.Thin.PoolName || current.Spec.LVMVolumeGroupName != lvg.Name {
+			return "", fmt.Errorf("source volume %s changed or is being deleted", current.Name)
+		}
+	}
+	return "", nil
+}
+
+// A source that waits for this child may be the only way to free space
+// for it. Never send this case through admission or run lvcreate again.
+func (r *Reconciler) resolveDeletingOrigin(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, lvg *v1alpha1.LVMVolumeGroup) (bool, error) {
+	var source client.Object = &v1alpha1.LVMLogicalVolume{}
+	if llv.Spec.Source.Kind == "LVMLogicalVolumeSnapshot" {
+		source = &v1alpha1.LVMLogicalVolumeSnapshot{}
+	}
+	if err := r.apiReader.Get(ctx, client.ObjectKey{Name: llv.Spec.Source.Name}, source); err != nil {
+		if k8serr.IsNotFound(err) {
+			return false, nil
+		}
+		return true, r.waitForSource(ctx, llv, "Waiting to confirm source deletion: "+err.Error())
+	}
+	if source.GetDeletionTimestamp() == nil {
+		return false, nil
+	}
+	vg := lvg.Spec.ActualVGNameOnTheNode
+	if utils.LVMChangePending(vg) != nil || utils.LVCommandInFlight(r.outstandingCommands(), vg, llv.Spec.ActualLVNameOnTheNode) {
+		return true, r.waitForSource(ctx, llv, "Waiting for the outstanding clone command to finish")
+	}
+	lv, owner, err := r.readLVOwnership(ctx, llv, vg)
+	var absent *utils.LVNotFoundError
+	if errors.As(err, &absent) {
+		next := llv.DeepCopy()
+		next.Status.Phase, next.Status.Reason = v1alpha1.PhaseFailed, utils.SourceDeleting
+		next.Status.ObservedGeneration = next.Generation
+		conditions.Set(&next.Status.Conditions, internal.ReadyConditionForPhase(next.Generation, next.Status.Phase, next.Status.Reason, "LVMLogicalVolume"))
+		if err := r.cl.Status().Update(ctx, next); err != nil {
+			return true, err
+		}
+		*llv = *next
+		return true, nil
+	}
+	if err != nil || !owner.Tagged() || lv.VGName != vg || llv.Spec.Thin == nil || lv.PoolName != llv.Spec.Thin.PoolName {
+		return true, r.waitForSource(ctx, llv, "Source volume is being deleted; waiting for LVM to confirm the clone and its owner")
+	}
+	if ok, err := r.verifyClone(ctx, llv, lv); !ok {
+		return true, err
+	}
+	size, err := utils.GetLLVRequestedSize(llv, lvg)
+	if err == nil && lvg.Status.ExtentSize.Sign() > 0 {
+		aligned, alignErr := utils.AlignRequestedSizeToExtent(llv.Spec.Size, size, llvExtentSize(lvg))
+		if alignErr == nil && aligned.Sign() > 0 && lv.LVSize.Cmp(aligned) >= 0 {
+			return true, r.llvCl.UpdatePhaseToCreatedIfNeeded(ctx, llv, lvg, lv.LVSize, lv.VGUuid)
+		}
+	}
+	// An extension may still need space or pool recovery. Persist the
+	// verified result before releasing its source; origin_uuid will disappear.
+	next := llv.DeepCopy()
+	next.Status.VerifiedLVUUID = lv.LVUuid
+	if err := r.cl.Status().Update(ctx, next); err != nil {
+		return true, err
+	}
+	*llv = *next
+	if llv.Status.VerifiedLVUUID != lv.LVUuid {
+		return true, r.waitForSource(ctx, llv, "Waiting for the LVMLogicalVolume CRD to store status.verifiedLVUUID; update the CRD to resume")
+	}
+	return true, r.waitForSource(ctx, llv, "Clone origin verified; waiting to confirm the requested size")
+}
+
+// A clone is created with the marker in the same lvcreate. Only a published
+// clone can lose it, so a backup without status can later recover by name.
+func (r *Reconciler) clearCloneUID(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, vg string) (bool, error) {
+	cached := r.sdsCache.FindLV(vg, llv.Spec.ActualLVNameOnTheNode)
+	if cached == nil || !cached.Exist {
+		return false, nil
+	}
+	lv := cached.Data
+	if lv.LVName == "" {
+		return true, nil
+	}
+	if !utils.HasCloneUID(lv.LvTags) {
+		return false, nil
+	}
+	if !utils.CloneOwnedBy(lv.LvTags, llv.UID) || !utils.CheckLVOwnership(llv, &lv, nil).Tagged() {
+		return true, r.llvCl.UpdatePhaseIfNeeded(ctx, llv, v1alpha1.PhaseFailed, "Cannot confirm cloneUID; verify ownership as described in the FAQ")
+	}
+	if llv.Status.Phase != v1alpha1.PhaseCreated {
+		return false, nil
+	}
+	fresh := &v1alpha1.LVMLogicalVolume{}
+	if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(llv), fresh); err != nil {
+		return true, err
+	}
+	if fresh.UID != llv.UID || fresh.DeletionTimestamp != nil || !utils.WasLLVCreated(fresh) || fresh.Status.Phase != v1alpha1.PhaseCreated ||
+		fresh.Spec.ActualLVNameOnTheNode != lv.LVName || fresh.Status.VerifiedLVUUID != "" && fresh.Status.VerifiedLVUUID != lv.LVUuid {
+		return true, nil
+	}
+	if _, err := r.commands.LVChangeDelTag(ctx, lv, utils.CloneUIDTag(llv.UID)); err != nil {
+		return true, err
+	}
+	read, _, _, err := r.commands.GetLV(ctx, vg, lv.LVName)
+	if err != nil || read.LVUuid != lv.LVUuid || utils.HasCloneUID(read.LvTags) || !utils.CheckLVOwnership(llv, &read, nil).Tagged() {
+		return true, err
+	}
+	r.sdsCache.SetLVTags(vg, lv.LVName, read.LvTags)
+	return false, nil
+}
+
+func (r *Reconciler) verifyClone(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, lv internal.LVData) (bool, error) {
+	fresh := &v1alpha1.LVMLogicalVolume{}
+	if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(llv), fresh); err != nil {
+		return false, err
+	}
+	if fresh.UID != llv.UID || fresh.Generation != llv.Generation || fresh.DeletionTimestamp != nil || utils.WasLLVCreated(fresh) || utils.CloneRejected(fresh) {
+		return false, nil
+	}
+	*llv = *fresh
+	if !utils.HasCloneUID(lv.LvTags) && (llv.Status == nil || llv.Status.OriginUUID == "" && llv.Status.VerifiedLVUUID == "") &&
+		lv.LVName == llv.Spec.ActualLVNameOnTheNode && utils.CheckLVOwnership(llv, &lv, nil).Tagged() {
+		r.log.Info(fmt.Sprintf("Accepting legacy or previously published clone %s/%s by its LVMLogicalVolume name tag; origin cannot be verified", lv.VGName, lv.LVName))
+		return true, nil
+	}
+	if llv.Status != nil && llv.Status.VerifiedLVUUID != "" {
+		if llv.Status.VerifiedLVUUID == lv.LVUuid && lv.LVName == llv.Spec.ActualLVNameOnTheNode && utils.CloneOwnedBy(lv.LvTags, llv.UID) &&
+			(lv.OriginUUID == "" || lv.OriginUUID == llv.Status.OriginUUID) {
+			return true, nil
+		}
+		return false, r.waitForSource(ctx, llv, "Waiting for the verified clone "+llv.Status.VerifiedLVUUID)
+	}
+	if lv.LVUuid == "" || lv.OriginUUID == "" || lv.LVName != llv.Spec.ActualLVNameOnTheNode || llv.Status == nil || llv.Status.OriginUUID == "" || !utils.CloneOwnedBy(lv.LvTags, llv.UID) {
+		return false, r.waitForSource(ctx, llv, fmt.Sprintf("Waiting for cloneUID %s, LV UUID and origin_uuid to be confirmed; verify ownership as described in the FAQ", llv.UID))
+	}
+	if lv.OriginUUID == llv.Status.OriginUUID {
+		return true, nil
+	}
+	// Commit rejection on this exact resource version before cleanup: another
+	// agent must not have handed the volume to a consumer in the meantime.
+	next := llv.DeepCopy()
+	next.Status.Phase = v1alpha1.PhaseFailed
+	next.Status.ObservedGeneration = next.Generation
+	next.Status.Reason = utils.OriginFailure(lv, llv.Status.OriginUUID)
+	conditions.Set(&next.Status.Conditions, internal.ReadyConditionForPhase(next.Generation, next.Status.Phase, next.Status.Reason, "LVMLogicalVolume"))
+	if err := r.cl.Status().Update(ctx, next); err != nil {
+		return false, err
+	}
+	*llv = *next
+	_, err := r.commands.RemoveLVIfUnchanged(ctx, lv)
+	if err == nil {
+		r.sdsCache.MarkLVAsRemoved(lv.VGName, lv.LVName)
+	}
+	return false, err
+}
+
+func (r *Reconciler) retryRejectedClone(ctx context.Context, llv *v1alpha1.LVMLogicalVolume) error {
+	group, err := r.lvgCl.GetLVMVolumeGroup(ctx, llv.Spec.LVMVolumeGroupName)
+	if err != nil || !utils.LVGBelongsToNode(group, r.cfg.NodeName) {
+		return client.IgnoreNotFound(err)
+	}
+	return utils.RetryOriginCleanup(ctx, r.commands, r.apiReader, llv, group.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode, llv.Status.OriginUUID, llv.Status.Reason)
+}
+
+// waitForSource leaves the LVMLogicalVolume Pending with reason, why it waits
+// for its source; the caller asks for a retry. A wait is not an error: an
+// error returned to Reconcile would fail the volume, while the source may yet
+// become one it can be created from.
+func (r *Reconciler) waitForSource(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, reason string) error {
+	r.log.Info(fmt.Sprintf("the LVMLogicalVolume %s waits: %s. Retry in %s", llv.Name, reason, r.cfg.LLVRequeueInterval))
+	return r.llvCl.UpdatePhaseIfNeeded(ctx, llv, v1alpha1.PhasePending, reason)
 }
 
 func (r *Reconciler) reconcileLLVUpdateFunc(
@@ -745,14 +1113,18 @@ func (r *Reconciler) reconcileLLVUpdateFunc(
 		return false, err
 	}
 
-	log.Info(fmt.Sprintf("the LVMLogicalVolume %s should be resized", llv.Name))
-	if llv.Status.Phase != v1alpha1.PhaseFailed {
-		err := r.llvCl.UpdatePhaseIfNeeded(ctx, llv, v1alpha1.PhaseResizing, "")
-		if err != nil {
+	// The phase stays what it was: the volume exists, and only its growth
+	// waits for the pool.
+	if reason := utils.ThinPoolNotReadyReason(llv, lvg); reason != "" {
+		log.Warn(fmt.Sprintf("the extension of the LVMLogicalVolume %s waits: %s. Retry in %s", llv.Name, reason, r.cfg.LLVRequeueInterval.String()))
+		if err := r.llvCl.UpdatePhaseIfNeeded(ctx, llv, llv.Status.Phase, reason); err != nil {
 			log.Error(fmt.Sprintf("unable to update the LVMLogicalVolume %s", llv.Name), logger.Err(err))
 			return true, err
 		}
+		return true, nil
 	}
+
+	log.Info(fmt.Sprintf("the LVMLogicalVolume %s should be resized", llv.Name))
 
 	newActualSize, shouldRequeue, err := r.extendLV(ctx, llv, lvg, extendingSize, alignedRequestSize)
 	if shouldRequeue {
@@ -777,18 +1149,36 @@ func (r *Reconciler) extendLV(
 	log := r.log
 
 	unlock, err := r.lockThinPool(ctx, llv, lvg)
+	if errors.Is(err, thinpoolalloc.ErrBusy) {
+		return resource.Quantity{}, true, r.waitForThinPool(ctx, llv, llv.Status.Phase)
+	}
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to start extending the LV %s of the LVMLogicalVolume %s", llv.Spec.ActualLVNameOnTheNode, llv.Name), logger.Err(err))
 		return resource.Quantity{}, true, err
 	}
 	defer unlock()
 
+	// Keep the existing phase while the pool is busy. Clear its waiting reason
+	// only after acquiring the lock, so retries do not rewrite unchanged status.
+	if llv.Status.Phase != v1alpha1.PhaseFailed {
+		err := r.llvCl.UpdatePhaseIfNeeded(ctx, llv, v1alpha1.PhaseResizing, "")
+		if err != nil {
+			log.Error(fmt.Sprintf("unable to update the LVMLogicalVolume %s", llv.Name), logger.Err(err))
+			return resource.Quantity{}, true, err
+		}
+	}
+
+	// The volume as lvs listed it under the lock of the pool, nil for a thick
+	// volume, which is extended without a listing.
+	var listed *internal.LVData
 	if llv.Spec.Type == internal.Thin {
 		log.Trace(fmt.Sprintf("the LVMLogicalVolume %s, LV: %s, VG: %s, thin pool: %s, extending size: %s", llv.Name, llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode, llv.Spec.Thin.PoolName, extendingSize.String()))
-		if err := r.checkThinPoolSpace(lvg, llv.Spec.Thin.PoolName, llv.Spec.ActualLVNameOnTheNode, "", alignedRequestSize); err != nil {
+		lvs, err := r.checkThinPoolSpace(ctx, lvg, llv.Spec.Thin.PoolName, llv.Spec.ActualLVNameOnTheNode, "", alignedRequestSize)
+		if err != nil {
 			log.Error(fmt.Sprintf("the LV %s of the LVMLogicalVolume %s cannot be extended to %s in the thin pool %s", llv.Spec.ActualLVNameOnTheNode, llv.Name, alignedRequestSize.String(), llv.Spec.Thin.PoolName), logger.Err(err))
 			return resource.Quantity{}, true, err
 		}
+		listed = listedVolume(lvs, lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode)
 	} else {
 		freeSpace := utils.GetFreeLVGSpaceForLLV(lvg, llv)
 		log.Trace(fmt.Sprintf("the LVMLogicalVolume %s, LV: %s, VG: %s, type: %s, extending size: %s, free space: %s", llv.Name, llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode, llv.Spec.Type, extendingSize.String(), freeSpace.String()))
@@ -807,7 +1197,7 @@ func (r *Reconciler) extendLV(
 	}
 
 	log.Debug(fmt.Sprintf("LV %s of the LVMLogicalVolume %s will be extended to size: %s", llv.Spec.ActualLVNameOnTheNode, llv.Name, alignedRequestSize.String()))
-	return r.extendLVToSize("reconcileLLVUpdateFunc", llv, lvg, alignedRequestSize)
+	return r.extendLVToSize(ctx, "reconcileLLVUpdateFunc", llv, lvg, alignedRequestSize, listed)
 }
 
 // extendLVToSize grows the LV of the given LVMLogicalVolume to alignedSize and
@@ -821,14 +1211,30 @@ func (r *Reconciler) extendLV(
 // with no further reconcile scheduled, and the CSI caller would then wait
 // forever for a size that never materialises.
 //
+// read is the volume as LVM reported it last, under the lock of the pool: the
+// listing that counted the space of the extension, or the volume read right
+// after a clone; nil when nothing was read, as for a thick volume. A volume
+// that carries a tag of the volume of a snapshot is not extended: the cache
+// the LVMLogicalVolume was checked against before may have shown another
+// volume under the name. The check is here, at the command, because a clone
+// grows through this function straight from its creation, past the extension
+// of an existing volume.
+//
 // The returned flag means "requeue"; it is set both on a hard error (returned as
 // the third value) and when the extension simply could not be confirmed yet.
 func (r *Reconciler) extendLVToSize(
+	ctx context.Context,
 	caller string,
 	llv *v1alpha1.LVMLogicalVolume,
 	lvg *v1alpha1.LVMVolumeGroup,
 	alignedSize resource.Quantity,
+	read *internal.LVData,
 ) (resource.Quantity, bool, error) {
+	if read != nil && utils.HasSnapshotTag(read.LvTags) {
+		err := snapshotVolumeError(lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode)
+		r.log.Error(fmt.Sprintf("[%s] the LV %s of the LVMLogicalVolume %s is not extended", caller, llv.Spec.ActualLVNameOnTheNode, llv.Name), logger.Err(err))
+		return resource.Quantity{}, true, err
+	}
 	cmd, err := r.commands.ExtendLV(alignedSize.Value(), lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode)
 	r.log.Debug(fmt.Sprintf("[%s] ran cmd: %s", caller, cmd))
 	if err != nil {
@@ -839,13 +1245,21 @@ func (r *Reconciler) extendLVToSize(
 	r.log.Info(fmt.Sprintf("[%s] successfully extended LV %s in VG %s for LVMLogicalVolume resource with name: %s", caller, llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode, llv.Name))
 
 	r.log.Debug(fmt.Sprintf("[%s] tries to get LVMLogicalVolume %s actual size after the extension directly from LVM", caller, llv.Name))
-	lvData, getLVCmd, _, getLVErr := r.commands.GetLV(lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode)
+	lvData, getLVCmd, _, getLVErr := r.commands.GetLV(ctx, lvg.Spec.ActualVGNameOnTheNode, llv.Spec.ActualLVNameOnTheNode)
 	r.log.Debug(fmt.Sprintf("[%s] ran cmd: %s", caller, getLVCmd))
 	if getLVErr != nil {
 		r.log.Warn(fmt.Sprintf("[%s] unable to get LV %s info from LVM after the extension: %s, will retry", caller, llv.Spec.ActualLVNameOnTheNode, getLVErr.Error()))
 		return resource.Quantity{}, true, nil
 	}
 
+	if llv.Spec.Source != nil && !utils.WasLLVCreated(llv) {
+		if read == nil || lvData.LVUuid == "" || lvData.LVUuid != read.LVUuid || !utils.CheckLVOwnership(llv, &lvData, nil).Tagged() {
+			return resource.Quantity{}, true, r.waitForSource(ctx, llv, "Waiting for the same clone UUID after extension")
+		}
+		if ok, err := r.verifyClone(ctx, llv, lvData); !ok {
+			return resource.Quantity{}, true, err
+		}
+	}
 	newActualSize := lvData.LVSize
 	if newActualSize.Value() < alignedSize.Value() {
 		r.log.Warn(fmt.Sprintf("[%s] LV %s of the LVMLogicalVolume %s was extended but LVM still reports size %s which is less than the requested %s, will retry", caller, llv.Spec.ActualLVNameOnTheNode, llv.Name, newActualSize.String(), alignedSize.String()))
@@ -877,6 +1291,10 @@ func (r *Reconciler) reconcileLLVDeleteFunc(
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to delete the LV %s in VG %s", llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode), logger.Err(err))
 		return shouldRequeue, err
+	}
+
+	if shouldRequeue {
+		return true, nil
 	}
 
 	log.Info(fmt.Sprintf("successfully deleted the LV %s in VG %s", llv.Spec.ActualLVNameOnTheNode, lvg.Spec.ActualVGNameOnTheNode))
@@ -1079,6 +1497,13 @@ func (r *Reconciler) shouldReconcileByUpdateFunc(vgName string, llv *v1alpha1.LV
 
 	lv := r.sdsCache.FindLV(vgName, llv.Spec.ActualLVNameOnTheNode)
 	return lv != nil && lv.Exist
+}
+
+// snapshotVolumeError is the error of an LVMLogicalVolume whose volume vgName/
+// lvName, as LVM reports it, carries a tag of the volume of an
+// LVMLogicalVolumeSnapshot.
+func snapshotVolumeError(vgName, lvName string) error {
+	return fmt.Errorf("the LV %s/%s carries a tag of the volume of an LVMLogicalVolumeSnapshot (%s or %s): it is the volume of a snapshot, not of this LVMLogicalVolume, and the agent leaves it as it is", vgName, lvName, v1alpha1.LLVSNameTag, v1alpha1.LLVSUIDTag)
 }
 
 // foreignFinalizers returns the finalizers on llv other than the agent's own.

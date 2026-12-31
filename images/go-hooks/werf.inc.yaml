@@ -42,6 +42,8 @@ shell:
   install:
     {{- include "auth for private go modules" . | nindent 4 }}
     - cd /usr/src/app/hooks/go
+    - export GOTOOLCHAIN=auto
+    - GOPROXY=$(cat /run/secrets/GOPROXY) go version
     - GOPROXY=$(cat /run/secrets/GOPROXY) go mod download
   beforeSetup:
     {{- /* The credentials live in the environment of one stage's shell only (see
@@ -51,5 +53,8 @@ shell:
     {{- include "auth for private go modules" . | nindent 4 }}
     - |
       cd /usr/src/app/hooks/go;
+      export GOTOOLCHAIN=auto
+      export GOPROXY="$(cat /run/secrets/GOPROXY)"
+      go version
       export CGO_ENABLED=0
       {{- include "image-build.build" (set $ "BuildCommand" `go build -a -gcflags=all="-l -B" -ldflags="-w -s" -o /go-hooks *.go;`) | nindent 6 }}

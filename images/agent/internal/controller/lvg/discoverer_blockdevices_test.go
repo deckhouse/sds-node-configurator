@@ -42,6 +42,7 @@ import (
 	mock_utils "github.com/deckhouse/sds-node-configurator/images/agent/internal/mock_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 )
 
 // The block-device flavour of the fixtures the file-device tests use: one node,
@@ -149,7 +150,7 @@ func bdRaceDiscoverer(t *testing.T, cl client.Client, bdAPIReader UncachedReader
 	t.Cleanup(ctrl.Finish)
 
 	mc := mock_utils.NewMockCommands(ctrl)
-	// A PV with no BlockDevice is probed as a loop device first, because lvm.static
+	// A PV with no BlockDevice is probed as a loop device first, because the agent's lvm
 	// without udev reports a managed loop PV under an alias. /dev/sdc is not one, so
 	// the probe finds no backing file and the PV stays unaccounted for.
 	mc.EXPECT().GetLoopBackingFile(gomock.Any(), bdRacePVName).
@@ -159,7 +160,7 @@ func bdRaceDiscoverer(t *testing.T, cl client.Client, bdAPIReader UncachedReader
 		mc, nil, DiscovererConfig{
 			NodeName:                bdRaceNode,
 			VolumeGroupScanInterval: time.Second,
-		})
+		}, NewPoolStatusSource(sdsCache, &thinpoolusage.Store{}))
 }
 
 func bdRaceVGReadyCondition(t *testing.T, lvg v1alpha1.LVMVolumeGroup) *metav1.Condition {
@@ -1394,8 +1395,8 @@ func TestReconcileUnhealthyLVMVolumeGroups_IgnoresThinPoolDroppedFromSpec(t *tes
 	}
 	// tp-gone is missing from the node in both Volume Groups.
 	candidates := []internal.LVMVolumeGroupCandidate{
-		{ActualVGNameOnTheNode: "vg-dropped", StatusThinPools: []internal.LVMVGStatusThinPool{{Name: "tp-kept"}}},
-		{ActualVGNameOnTheNode: "vg-declared", StatusThinPools: []internal.LVMVGStatusThinPool{{Name: "tp-kept"}}},
+		{ActualVGNameOnTheNode: "vg-dropped", StatusThinPools: []internal.ThinPoolInput{{LV: internal.LVData{LVName: "tp-kept"}}}},
+		{ActualVGNameOnTheNode: "vg-declared", StatusThinPools: []internal.ThinPoolInput{{LV: internal.LVData{LVName: "tp-kept"}}}},
 	}
 
 	kept, err := d.ReconcileUnhealthyLVMVolumeGroups(ctx, candidates, lvgs)

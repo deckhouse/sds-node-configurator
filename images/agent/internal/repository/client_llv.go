@@ -106,6 +106,10 @@ func (llvCl *LLVClient) UpdatePhaseIfNeeded(
 
 	err := updateStatus(ctx, llvCl.apiReader, llvCl.cl, llv, func(fresh *v1alpha1.LVMLogicalVolume) {
 		written = fresh
+		if fresh.UID != llv.UID || utils.CloneRejected(fresh) ||
+			fresh.Spec.Source != nil && utils.WasLLVCreated(fresh) && !utils.WasLLVCreated(llv) {
+			return
+		}
 		if fresh.Status == nil {
 			fresh.Status = new(v1alpha1.LVMLogicalVolumeStatus)
 		}
@@ -118,6 +122,9 @@ func (llvCl *LLVClient) UpdatePhaseIfNeeded(
 		return err
 	}
 
+	if written.UID != llv.UID {
+		return fmt.Errorf("LVMLogicalVolume %s was replaced", llv.Name)
+	}
 	llv.Status = written.Status
 	llv.ResourceVersion = written.ResourceVersion
 
@@ -147,6 +154,13 @@ func (llvCl *LLVClient) UpdatePhaseToCreatedIfNeeded(
 
 	err := updateStatus(ctx, llvCl.apiReader, llvCl.cl, llv, func(fresh *v1alpha1.LVMLogicalVolume) {
 		written = fresh
+		// A stale successful pass must not undo a concurrent rejection or
+		// publish its result on a replacement request.
+		if fresh.UID != llv.UID || utils.CloneRejected(fresh) || fresh.Spec.Source != nil && !utils.WasLLVCreated(fresh) &&
+			(fresh.DeletionTimestamp != nil || fresh.ResourceVersion != llv.ResourceVersion || fresh.Status == nil ||
+				llv.Status == nil || llv.Status.OriginUUID != fresh.Status.OriginUUID) {
+			return
+		}
 		// Status is a pointer and is absent until something writes it. The
 		// comparison this replaces dereferenced it unconditionally.
 		if fresh.Status == nil {
@@ -166,6 +180,9 @@ func (llvCl *LLVClient) UpdatePhaseToCreatedIfNeeded(
 		return err
 	}
 
+	if written.UID != llv.UID || written.Status == nil || written.Status.Phase != v1alpha1.PhaseCreated {
+		return fmt.Errorf("LVMLogicalVolume %s changed before publishing Created", llv.Name)
+	}
 	llv.Status = written.Status
 	llv.ResourceVersion = written.ResourceVersion
 

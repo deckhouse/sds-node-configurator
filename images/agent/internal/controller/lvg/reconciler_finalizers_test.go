@@ -36,6 +36,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/controller"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/mock_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 )
 
 const consumerFinalizer = "storage.deckhouse.io/some-consumer"
@@ -118,7 +119,8 @@ func TestReconcileWaitsForForeignFinalizersBeforeDeleting(t *testing.T) {
 			return c.SubResource(subResource).Update(ctx, obj, opts...)
 		},
 	})
-	again := NewReconciler(counted, UncachedReader{Reader: counted}, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), mc, nil, ReconcilerConfig{NodeName: "test_node", CmdDeadlineDuration: 30 * time.Second})
+	againCache := cache.New()
+	again := NewReconciler(counted, UncachedReader{Reader: counted}, logger.NewNop(), monitoring.GetMetrics(""), againCache, mc, nil, ReconcilerConfig{NodeName: "test_node", CmdDeadlineDuration: 30 * time.Second}, NewPoolStatusSource(againCache, &thinpoolusage.Store{}))
 	_, err = again.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMVolumeGroup]{Object: got})
 	require.NoError(t, err)
 	assert.Zero(t, calls)

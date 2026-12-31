@@ -20,13 +20,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
-	k8serr "k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,6 +42,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolalloc"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
@@ -1079,7 +1082,7 @@ func newClonedVolumeEnv(ctx context.Context, t *testing.T, requestedSize string)
 
 	mockCmds := mock_utils.NewMockCommands(ctrl)
 	cl := test_utils.NewFakeClient(&v1alpha1.LVMLogicalVolume{})
-	r := NewReconciler(cl, cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), mockCmds, nil, ReconcilerConfig{ThinPools: &thinpoolalloc.Locks{}})
+	r := NewReconciler(cl, cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), mockCmds, nil, ReconcilerConfig{ThinPools: &thinpoolalloc.Locks{}, PoolFigures: noFigures})
 
 	lvg := &v1alpha1.LVMVolumeGroup{
 		ObjectMeta: v1.ObjectMeta{Name: "test-lvg"},
@@ -1095,6 +1098,7 @@ func newClonedVolumeEnv(ctx context.Context, t *testing.T, requestedSize string)
 					ActualSize:      resource.MustParse("1Gi"),
 					AvailableSpace:  resource.MustParse("1Gi"),
 					AllocationLimit: "150%",
+					Ready:           true,
 				},
 			},
 		},
@@ -1113,7 +1117,7 @@ func newClonedVolumeEnv(ctx context.Context, t *testing.T, requestedSize string)
 	assert.NoError(t, cl.Create(ctx, sourceLLV))
 
 	llv := &v1alpha1.LVMLogicalVolume{
-		ObjectMeta: v1.ObjectMeta{Name: cloneLLVName},
+		ObjectMeta: v1.ObjectMeta{Name: cloneLLVName, UID: "clone-uid"},
 		Spec: v1alpha1.LVMLogicalVolumeSpec{
 			ActualLVNameOnTheNode: cloneLVName,
 			Type:                  internal.Thin,
@@ -1131,36 +1135,36 @@ func newClonedVolumeEnv(ctx context.Context, t *testing.T, requestedSize string)
 
 func (e *clonedVolumeEnv) expectClone() *gomock.Call {
 	return e.mockCmds.EXPECT().
-		CreateThinLogicalVolumeFromSource(cloneLVName, cloneVGActual, cloneSrcLVName, []string{utils.LLVTag(cloneLLVName)}).
+		CreateThinLogicalVolumeFromSource(gomock.Any(), cloneLVName, cloneVGActual, cloneSrcLVName, []string{utils.LLVTag(cloneLLVName), utils.CloneUIDTag(e.llv.UID)}).
 		Return("lvcreate -s", nil).
 		Times(1)
 }
 
 func (e *clonedVolumeEnv) expectSourceIn(pool string) *gomock.Call {
 	return e.mockCmds.EXPECT().
-		GetLV(cloneVGActual, cloneSrcLVName).
-		Return(internal.LVData{LVName: cloneSrcLVName, VGName: cloneVGActual, PoolName: pool}, "lvs", bytes.Buffer{}, nil).
+		GetLV(gomock.Any(), cloneVGActual, cloneSrcLVName).
+		Return(internal.LVData{LVName: cloneSrcLVName, LVUuid: "origin", VGName: cloneVGActual, PoolName: pool}, "lvs", bytes.Buffer{}, nil).
 		Times(1)
 }
 
 func (e *clonedVolumeEnv) expectReadSource(tags string) *gomock.Call {
 	return e.mockCmds.EXPECT().
-		GetLV(cloneVGActual, cloneSrcLVName).
-		Return(internal.LVData{LVName: cloneSrcLVName, VGName: cloneVGActual, LVAttr: "Vwi-a-tz--", PoolName: cloneThinPool, LVSize: resource.MustParse("36Mi"), LvTags: tags}, "lvs", bytes.Buffer{}, nil).
+		GetLV(gomock.Any(), cloneVGActual, cloneSrcLVName).
+		Return(internal.LVData{LVName: cloneSrcLVName, LVUuid: "origin", VGName: cloneVGActual, LVAttr: "Vwi-a-tz--", PoolName: cloneThinPool, LVSize: resource.MustParse("36Mi"), LvTags: tags}, "lvs", bytes.Buffer{}, nil).
 		Times(1)
 }
 
 func (e *clonedVolumeEnv) expectPoolListing() *gomock.Call {
 	return e.mockCmds.EXPECT().
-		GetVGLVs(cloneVGActual).
+		GetVGLogicalVolumes(gomock.Any(), cloneVGActual).
 		Return(nil, "lvs", bytes.Buffer{}, nil).
 		Times(1)
 }
 
 func (e *clonedVolumeEnv) expectGetLV(size resource.Quantity) *gomock.Call {
 	return e.mockCmds.EXPECT().
-		GetLV(cloneVGActual, cloneLVName).
-		Return(internal.LVData{LVName: cloneLVName, VGName: cloneVGActual, LVSize: size, LvTags: utils.LLVTag(cloneLLVName)}, "lvs", bytes.Buffer{}, nil).
+		GetLV(gomock.Any(), cloneVGActual, cloneLVName).
+		Return(internal.LVData{LVName: cloneLVName, LVUuid: "child", OriginUUID: "origin", VGName: cloneVGActual, LVSize: size, LvTags: utils.LLVTag(cloneLLVName) + "," + utils.CloneUIDTag(e.llv.UID)}, "lvs", bytes.Buffer{}, nil).
 		Times(1)
 }
 
@@ -1174,11 +1178,53 @@ func (e *clonedVolumeEnv) expectExtendLV(size resource.Quantity) *gomock.Call {
 // seedCachedLV puts the LV into the scan cache, which is where the update path
 // reads the pre-extension size from (the create path goes straight to LVM
 // instead, because the cache has not seen the LV yet).
-func (e *clonedVolumeEnv) seedCachedLV(size resource.Quantity) {
+func (e *clonedVolumeEnv) seedCachedLV(t *testing.T, size resource.Quantity) {
+	t.Helper()
+	e.llv.Status = &v1alpha1.LVMLogicalVolumeStatus{Phase: v1alpha1.PhaseCreated, ActualSize: size}
+	require.NoError(t, e.cl.Status().Update(t.Context(), e.llv))
 	e.r.sdsCache.StoreLVs(
 		[]internal.LVData{{LVName: cloneLVName, VGName: cloneVGActual, LVSize: size, LvTags: utils.LLVTag(cloneLLVName)}},
 		bytes.Buffer{},
 	)
+}
+
+func TestCloneRejectsReplacedSource(t *testing.T) {
+	ctx := t.Context()
+	env := newClonedVolumeEnv(ctx, t, "52Mi")
+	lv := internal.LVData{LVName: cloneLVName, VGName: cloneVGActual, LVUuid: "new", OriginUUID: "replacement", LVSize: resource.MustParse("36Mi"), LvTags: utils.LLVTag(cloneLLVName) + "," + utils.CloneUIDTag(env.llv.UID)}
+	gomock.InOrder(env.expectSourceIn(cloneThinPool), env.expectPoolListing(), env.expectReadSource(utils.LLVTag(cloneSrcName)), env.expectClone(),
+		env.mockCmds.EXPECT().GetLV(gomock.Any(), cloneVGActual, cloneLVName).Return(lv, "lvs", bytes.Buffer{}, nil),
+		env.mockCmds.EXPECT().RemoveLVIfUnchanged(gomock.Any(), lv).Return("lvremove", nil))
+	retry, err := env.r.reconcileLLVCreateFunc(ctx, env.llv, env.lvg)
+	require.NoError(t, err)
+	require.False(t, retry)
+	require.Equal(t, v1alpha1.PhaseFailed, env.llv.Status.Phase)
+	require.Contains(t, env.llv.Status.Reason, "replacement")
+	stale := env.llv.DeepCopy()
+	stale.Status.Phase = v1alpha1.PhasePending
+	stale.Status.Reason = ""
+	require.Error(t, env.r.llvCl.UpdatePhaseToCreatedIfNeeded(ctx, stale, env.lvg, lv.LVSize, ""))
+	require.NoError(t, env.r.llvCl.UpdatePhaseIfNeeded(ctx, stale, v1alpha1.PhasePending, "delayed retry"))
+	require.Equal(t, env.llv.Status.Reason, stale.Status.Reason)
+	other := lv
+	other.LVUuid = "another-child"
+	env.mockCmds.EXPECT().GetLV(gomock.Any(), cloneVGActual, cloneLVName).Return(other, "lvs", bytes.Buffer{}, nil)
+	require.NoError(t, utils.RetryOriginCleanup(ctx, env.mockCmds, env.cl, env.llv, cloneVGActual, cloneLVName, "origin", env.llv.Status.Reason))
+	env.mockCmds.EXPECT().GetLV(gomock.Any(), cloneVGActual, cloneLVName).Return(lv, "lvs", bytes.Buffer{}, nil)
+	env.mockCmds.EXPECT().RemoveLVIfUnchanged(gomock.Any(), lv).Return("lvremove", nil)
+	require.NoError(t, utils.RetryOriginCleanup(ctx, env.mockCmds, env.cl, env.llv, cloneVGActual, cloneLVName, "origin", env.llv.Status.Reason))
+}
+
+func TestCloneCannotPublishAnUnverifiedOrigin(t *testing.T) {
+	ctx := t.Context()
+	env := newClonedVolumeEnv(ctx, t, "36Mi")
+	gomock.InOrder(env.expectSourceIn(cloneThinPool), env.expectPoolListing(), env.expectReadSource(utils.LLVTag(cloneSrcName)), env.expectClone(),
+		env.mockCmds.EXPECT().GetLV(gomock.Any(), cloneVGActual, cloneLVName).Return(internal.LVData{LVName: cloneLVName, VGName: cloneVGActual, LVUuid: "new", LVSize: resource.MustParse("36Mi"), LvTags: utils.LLVTag(cloneLLVName) + "," + utils.CloneUIDTag(env.llv.UID)}, "lvs", bytes.Buffer{}, nil))
+	retry, err := env.r.reconcileLLVCreateFunc(ctx, env.llv, env.lvg)
+	require.NoError(t, err)
+	require.True(t, retry)
+	require.Equal(t, v1alpha1.PhasePending, env.llv.Status.Phase)
+	require.Contains(t, env.llv.Status.Reason, "origin_uuid")
 }
 
 // TestReconcileLLVCreateFunc_ClonedVolumeExtendedToRequestedSize pins the fix
@@ -1355,7 +1401,7 @@ func TestReconcileLLVCreateFunc_UnreadableCloneSourceIsRetried(t *testing.T) {
 	ctx := context.Background()
 	env := newClonedVolumeEnv(ctx, t, "36Mi")
 	env.mockCmds.EXPECT().
-		GetLV(cloneVGActual, cloneSrcLVName).
+		GetLV(gomock.Any(), cloneVGActual, cloneSrcLVName).
 		Return(internal.LVData{}, "lvs", bytes.Buffer{}, errors.New("not found")).
 		Times(1)
 
@@ -1372,7 +1418,7 @@ func TestReconcileLLVUpdateFunc_ExtendsToTheAlignedRequestedSize(t *testing.T) {
 	alignedSize := resource.MustParse("52Mi")
 
 	env := newClonedVolumeEnv(ctx, t, "50Mi")
-	env.seedCachedLV(currentSize)
+	env.seedCachedLV(t, currentSize)
 
 	gomock.InOrder(
 		env.expectPoolListing(),
@@ -1401,7 +1447,7 @@ func TestReconcileLLVUpdateFunc_RequeuesWhenExtensionNotConfirmed(t *testing.T) 
 	requestedSize := resource.MustParse("52Mi")
 
 	env := newClonedVolumeEnv(ctx, t, "52Mi")
-	env.seedCachedLV(currentSize)
+	env.seedCachedLV(t, currentSize)
 
 	gomock.InOrder(
 		env.expectPoolListing(),
@@ -1431,7 +1477,7 @@ func TestReconcileLLVUpdateFunc_NoExtendWhenAlreadyLargeEnough(t *testing.T) {
 	currentSize := resource.MustParse("52Mi")
 
 	env := newClonedVolumeEnv(ctx, t, "52Mi")
-	env.seedCachedLV(currentSize)
+	env.seedCachedLV(t, currentSize)
 
 	shouldRequeue, err := env.r.reconcileLLVUpdateFunc(ctx, env.llv, env.lvg)
 	assert.NoError(t, err)
@@ -1441,6 +1487,100 @@ func TestReconcileLLVUpdateFunc_NoExtendWhenAlreadyLargeEnough(t *testing.T) {
 	assert.NoError(t, env.cl.Get(ctx, client.ObjectKey{Name: cloneLLVName}, updated))
 	assert.Equal(t, v1alpha1.PhaseCreated, updated.Status.Phase)
 	assert.Equal(t, currentSize.Value(), updated.Status.ActualSize.Value())
+}
+
+// notReadyPoolMessage is what the agent publishes for a pool the kernel has
+// failed; any message would do, the tests check that it reaches the reason.
+const notReadyPoolMessage = "Thin pool has failed: LVM reports it failed both when the kernel fails every I/O to it and when the kernel cannot read its status, its metadata for example"
+
+// markPoolNotReady makes the fixture's pool report ready=false, as the agent
+// publishes it for a failed or unreadable pool.
+func (e *clonedVolumeEnv) markPoolNotReady() {
+	e.lvg.Status.ThinPools[0].Ready = false
+	e.lvg.Status.ThinPools[0].Message = notReadyPoolMessage
+}
+
+// TestReconcileLLVCreateFunc_WaitsForANotReadyPool: on a pool that is not ready
+// the create path runs nothing against LVM (the strict mock has no expected
+// call and fails the test on lvcreate), keeps the volume Pending with the
+// pool's message as the reason, and asks for a retry without an error, which
+// Reconcile would otherwise turn into Failed.
+func TestReconcileLLVCreateFunc_WaitsForANotReadyPool(t *testing.T) {
+	ctx := context.Background()
+
+	env := newClonedVolumeEnv(ctx, t, "52Mi")
+	env.markPoolNotReady()
+
+	shouldRequeue, err := env.r.reconcileLLVCreateFunc(ctx, env.llv, env.lvg)
+	assert.NoError(t, err)
+	assert.True(t, shouldRequeue)
+
+	stored := &v1alpha1.LVMLogicalVolume{}
+	assert.NoError(t, env.cl.Get(ctx, client.ObjectKey{Name: cloneLLVName}, stored))
+	assert.Equal(t, v1alpha1.PhasePending, stored.Status.Phase)
+	assert.Equal(t, "thin pool "+cloneThinPool+" is not ready: "+notReadyPoolMessage+"; waiting", stored.Status.Reason)
+}
+
+// TestReconcileLLVCreateFunc_NotReadyPoolTurnsAFailedVolumeBackToPending: a
+// volume that an earlier attempt left Failed waits as Pending too, so the
+// caller does not take the wait for a final refusal.
+func TestReconcileLLVCreateFunc_NotReadyPoolTurnsAFailedVolumeBackToPending(t *testing.T) {
+	ctx := context.Background()
+
+	env := newClonedVolumeEnv(ctx, t, "52Mi")
+	env.markPoolNotReady()
+	assert.NoError(t, env.r.llvCl.UpdatePhaseIfNeeded(ctx, env.llv, v1alpha1.PhaseFailed, "lvcreate: stderr"))
+
+	shouldRequeue, err := env.r.reconcileLLVCreateFunc(ctx, env.llv, env.lvg)
+	assert.NoError(t, err)
+	assert.True(t, shouldRequeue)
+
+	stored := &v1alpha1.LVMLogicalVolume{}
+	assert.NoError(t, env.cl.Get(ctx, client.ObjectKey{Name: cloneLLVName}, stored))
+	assert.Equal(t, v1alpha1.PhasePending, stored.Status.Phase)
+	assert.Contains(t, stored.Status.Reason, "is not ready")
+}
+
+// TestReconcileLLVUpdateFunc_ExtensionWaitsForANotReadyPool: an extension on a
+// pool that is not ready runs no lvextend (the strict mock fails on it), keeps
+// the phase the volume had and says why the growth waits.
+func TestReconcileLLVUpdateFunc_ExtensionWaitsForANotReadyPool(t *testing.T) {
+	ctx := context.Background()
+
+	env := newClonedVolumeEnv(ctx, t, "52Mi")
+	env.seedCachedLV(t, resource.MustParse("36Mi"))
+	assert.NoError(t, env.r.llvCl.UpdatePhaseToCreatedIfNeeded(ctx, env.llv, env.lvg, resource.MustParse("36Mi"), env.lvg.Status.VGUuid))
+	env.markPoolNotReady()
+
+	shouldRequeue, err := env.r.reconcileLLVUpdateFunc(ctx, env.llv, env.lvg)
+	assert.NoError(t, err)
+	assert.True(t, shouldRequeue)
+
+	stored := &v1alpha1.LVMLogicalVolume{}
+	assert.NoError(t, env.cl.Get(ctx, client.ObjectKey{Name: cloneLLVName}, stored))
+	assert.Equal(t, v1alpha1.PhaseCreated, stored.Status.Phase)
+	assert.Equal(t, "thin pool "+cloneThinPool+" is not ready: "+notReadyPoolMessage+"; waiting", stored.Status.Reason)
+	assert.Equal(t, int64(36*1024*1024), stored.Status.ActualSize.Value())
+}
+
+// TestReconcileLLVUpdateFunc_NotReadyPoolDoesNotHoldBackAVolumeThatIsBigEnough:
+// with nothing to extend, the volume is reported Created as before; the pool's
+// state matters only for a command the agent would run.
+func TestReconcileLLVUpdateFunc_NotReadyPoolDoesNotHoldBackAVolumeThatIsBigEnough(t *testing.T) {
+	ctx := context.Background()
+
+	env := newClonedVolumeEnv(ctx, t, "52Mi")
+	env.seedCachedLV(t, resource.MustParse("52Mi"))
+	env.markPoolNotReady()
+
+	shouldRequeue, err := env.r.reconcileLLVUpdateFunc(ctx, env.llv, env.lvg)
+	assert.NoError(t, err)
+	assert.False(t, shouldRequeue)
+
+	stored := &v1alpha1.LVMLogicalVolume{}
+	assert.NoError(t, env.cl.Get(ctx, client.ObjectKey{Name: cloneLLVName}, stored))
+	assert.Equal(t, v1alpha1.PhaseCreated, stored.Status.Phase)
+	assert.Empty(t, stored.Status.Reason)
 }
 
 const (
@@ -1465,7 +1605,7 @@ func newDeletedVolumeEnv(ctx context.Context, t *testing.T) *deletedVolumeEnv {
 
 	mockCmds := mock_utils.NewMockCommands(ctrl)
 	cl := test_utils.NewFakeClient(&v1alpha1.LVMLogicalVolume{})
-	r := NewReconciler(cl, cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), mockCmds, nil, ReconcilerConfig{ThinPools: &thinpoolalloc.Locks{}})
+	r := NewReconciler(cl, cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), mockCmds, nil, ReconcilerConfig{ThinPools: &thinpoolalloc.Locks{}, PoolFigures: noFigures})
 
 	lvg := &v1alpha1.LVMVolumeGroup{
 		ObjectMeta: v1.ObjectMeta{Name: "test-lvg"},
@@ -1498,18 +1638,31 @@ func newDeletedVolumeEnv(ctx context.Context, t *testing.T) *deletedVolumeEnv {
 }
 
 func (e *deletedVolumeEnv) expectRemoveLV(err error) {
+	if err == nil {
+		e.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, deleteLVName).Return(internal.LVData{}, "lvs", bytes.Buffer{}, &utils.LVNotFoundError{VGName: deleteVGActual, LVName: deleteLVName})
+	}
 	e.mockCmds.EXPECT().
-		RemoveLV(deleteVGActual, deleteLVName).
+		RemoveLVIfUnchanged(gomock.Any(), ownLV()).
 		Return("lvremove", err).
 		Times(1)
 }
 
+func (e *deletedVolumeEnv) expectPresence(present bool) {
+	data := internal.LVData{VGName: deleteVGActual, LVName: deleteLVName, LVAttr: "Vwi-a-tz--", PoolName: "test-pool"}
+	var err error
+	if !present {
+		data = internal.LVData{}
+		err = &utils.LVNotFoundError{VGName: deleteVGActual, LVName: deleteLVName}
+	}
+	e.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, deleteLVName).Return(data, "lvs", bytes.Buffer{}, err)
+}
+
 func ownLV() internal.LVData {
-	return internal.LVData{VGName: deleteVGActual, LVName: deleteLVName, LVAttr: "Vwi-a-tz--", PoolName: "test-pool", LvTags: utils.LLVTag(deleteLLVName)}
+	return internal.LVData{VGName: deleteVGActual, LVName: deleteLVName, LVUuid: "delete-uuid", LVAttr: "Vwi-a-tz--", PoolName: "test-pool", LvTags: utils.LLVTag(deleteLLVName)}
 }
 
 func (e *deletedVolumeEnv) expectReadLV(lv internal.LVData, err error) {
-	e.mockCmds.EXPECT().GetLV(deleteVGActual, deleteLVName).Return(lv, "lvs", bytes.Buffer{}, err).Times(1)
+	e.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, deleteLVName).Return(lv, "lvs", bytes.Buffer{}, err).Times(1)
 }
 
 func (e *deletedVolumeEnv) expectLVListing(lvs ...internal.LVData) {
@@ -1534,7 +1687,7 @@ func (e *deletedVolumeEnv) llvIsGone(ctx context.Context, t *testing.T) bool {
 	if err == nil {
 		return false
 	}
-	assert.True(t, k8serr.IsNotFound(err), "unexpected error: %v", err)
+	assert.True(t, apierrors.IsNotFound(err), "unexpected error: %v", err)
 	return true
 }
 
@@ -1733,7 +1886,92 @@ func setupReconciler() *Reconciler {
 	log := logger.NewNop()
 	metrics := monitoring.GetMetrics("")
 
-	return NewReconciler(cl, cl, log, metrics, cache.New(), utils.NewCommands(), nil, ReconcilerConfig{ThinPools: &thinpoolalloc.Locks{}})
+	return NewReconciler(cl, cl, log, metrics, cache.New(), utils.NewCommands(), nil, ReconcilerConfig{ThinPools: &thinpoolalloc.Locks{}, PoolFigures: noFigures})
+}
+
+// TestLogicalVolumeDeletion uses an empty discovery cache on purpose: only the
+// current GetLV response can establish absence or ownership. LVM is mocked.
+func TestLogicalVolumeDeletion(t *testing.T) {
+	cases := []struct {
+		name, cached, disk, post string
+		remove, released, retry  bool
+	}{
+		{name: "cache_miss_GetLV_absent", disk: "absent", released: true},
+		{name: "never_created_GetLV_absent", disk: "absent", released: true},
+		{name: "bare_AddLV_GetLV_absent", cached: "bare", disk: "absent", released: true},
+		{name: "cache_miss_GetLV_owned", disk: "owned", post: "absent", remove: true, released: true},
+		{name: "bare_AddLV_GetLV_owned", cached: "bare", disk: "owned", post: "absent", remove: true, released: true},
+		{name: "source_GetLV_owned_then_absent", disk: "owned", post: "absent", remove: true, released: true},
+		{name: "source_GetLV_absent", disk: "absent", released: true},
+		{name: "normal_GetLV_owned_then_absent", cached: "owned", disk: "owned", post: "absent", remove: true, released: true},
+		{name: "GetLV_VG_not_found", disk: "vg missing", retry: true},
+		{name: "GetLV_lock_error", disk: "locked", retry: true},
+		{name: "GetLV_deadline", disk: "deadline", retry: true},
+		{name: "GetLV_other_error", disk: "other", retry: true},
+		{name: "remove_success_GetLV_still_present", cached: "owned", disk: "owned", post: "owned", remove: true, retry: true},
+		{name: "remove_success_GetLV_error", cached: "owned", disk: "owned", post: "locked", remove: true, retry: true},
+		{name: "GetLV_foreign_pool", cached: "owned", disk: "foreign pool", released: true},
+		{name: "GetLV_foreign_kind", cached: "owned", disk: "foreign kind", released: true},
+	}
+	t.Logf("logical volume deletion fixtures: %d", len(cases))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			obj := &v1alpha1.LVMLogicalVolume{ObjectMeta: v1.ObjectMeta{Name: "volume", Finalizers: []string{internal.SdsNodeConfiguratorFinalizer}, DeletionTimestamp: &v1.Time{Time: time.Now()}}, Spec: v1alpha1.LVMLogicalVolumeSpec{LVMVolumeGroupName: "group", ActualLVNameOnTheNode: "lv", Type: internal.Thin, Thin: &v1alpha1.LVMLogicalVolumeThinSpec{PoolName: "pool"}}}
+			if strings.HasPrefix(tc.name, "source_") {
+				obj.Spec.Source = &v1alpha1.LVMLogicalVolumeSource{Kind: "LVMLogicalVolumeSnapshot", Name: "source-snapshot"}
+			}
+			group := &v1alpha1.LVMVolumeGroup{ObjectMeta: v1.ObjectMeta{Name: "group"}, Spec: v1alpha1.LVMVolumeGroupSpec{ActualVGNameOnTheNode: "vg", Local: v1alpha1.LVMVolumeGroupLocalSpec{NodeName: "own"}}}
+			cl := test_utils.NewFakeClient(&v1alpha1.LVMLogicalVolume{})
+			require.NoError(t, cl.Create(ctx, obj))
+			require.NoError(t, cl.Delete(ctx, obj))
+			require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(obj), obj))
+			group.Status.Nodes = []v1alpha1.LVMVolumeGroupNode{{Name: "own"}}
+			require.NoError(t, cl.Create(ctx, group))
+			c := cache.New()
+			switch tc.cached {
+			case "bare":
+				c.AddLV("vg", "lv")
+			case "owned":
+				c.StoreLVs([]internal.LVData{{VGName: "vg", LVName: "lv", LVAttr: "Vwi-a-tz--", PoolName: "pool"}}, bytes.Buffer{})
+			}
+			cmds := mock_utils.NewMockCommands(gomock.NewController(t))
+			data, err := volumeDisk(tc.disk)
+			var first *gomock.Call
+			if tc.cached != "" {
+				first = cmds.EXPECT().GetLV(gomock.Any(), "vg", "lv").Return(data, "lvs", bytes.Buffer{}, err)
+			}
+			if tc.cached == "" || err != nil {
+				first = expectDeletionScan(cmds, data, err)
+			}
+			if tc.remove {
+				rm := cmds.EXPECT().RemoveLVIfUnchanged(gomock.Any(), data).Return("lvremove", nil).After(first)
+				data, err = volumeDisk(tc.post)
+				cmds.EXPECT().GetLV(gomock.Any(), "vg", "lv").Return(data, "lvs", bytes.Buffer{}, err).After(rm)
+			}
+			r := NewReconciler(cl, cl, logger.NewNop(), monitoring.GetMetrics(""), c, cmds, nil, ReconcilerConfig{NodeName: "own", LLVRequeueInterval: time.Second, VolumeGroupScanInterval: time.Second, ThinPools: &thinpoolalloc.Locks{}, PoolFigures: noFigures})
+			result, err := r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMLogicalVolume]{Object: obj})
+			require.NoError(t, err)
+			if tc.retry {
+				require.Positive(t, result.RequeueAfter)
+			}
+			got := &v1alpha1.LVMLogicalVolume{}
+			err = cl.Get(ctx, client.ObjectKeyFromObject(obj), got)
+			if tc.released {
+				require.True(t, apierrors.IsNotFound(err), "finalizer must be removed: %v", err)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, []string{internal.SdsNodeConfiguratorFinalizer}, got.Finalizers)
+			}
+			if tc.post == "owned" {
+				expectDeletionScan(cmds, internal.LVData{}, absentVolume())
+				cmds.EXPECT().GetLV(gomock.Any(), "vg", "lv").Return(internal.LVData{}, "lvs", bytes.Buffer{}, &utils.LVNotFoundError{VGName: "vg", LVName: "lv"})
+				_, err = r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMLogicalVolume]{Object: got})
+				require.NoError(t, err)
+				require.Empty(t, got.Finalizers)
+			}
+		})
+	}
 }
 
 // The strict mock says that nothing is created or tagged.
@@ -1761,3 +1999,98 @@ func TestReconcile_VolumeInAVGTakenBackFromTheModule(t *testing.T) {
 		})
 	}
 }
+
+// A cache miss or a failed targeted read must go through the full LVM scan.
+func expectDeletionScan(cmds *mock_utils.MockCommands, data internal.LVData, err error) *gomock.Call {
+	vgs := []internal.VGData{{VGName: "vg"}}
+	rows := []internal.LVData{data}
+	var absent *utils.LVNotFoundError
+	if errors.As(err, &absent) {
+		rows = nil
+		err = nil
+	}
+	before := cmds.EXPECT().GetAllVGs(gomock.Any()).Return(vgs, "vgs", bytes.Buffer{}, nil)
+	read := cmds.EXPECT().GetAllLVs(gomock.Any()).Return(rows, "lvs", bytes.Buffer{}, err).After(before)
+	if rows == nil {
+		return cmds.EXPECT().GetAllVGs(gomock.Any()).Return(vgs, "vgs", bytes.Buffer{}, nil).After(read)
+	}
+	return read
+}
+
+func volumeDisk(state string) (internal.LVData, error) {
+	switch state {
+	case "absent":
+		return internal.LVData{}, &utils.LVNotFoundError{VGName: "vg", LVName: "lv"}
+	case "deadline":
+		return internal.LVData{}, context.DeadlineExceeded
+	case "vg missing", "locked", "other":
+		return internal.LVData{}, errors.New(state)
+	}
+	data := internal.LVData{VGName: "vg", LVName: "lv", LVUuid: "delete-uuid", LVAttr: "Vwi-a-tz--", PoolName: "pool"}
+	if state == "owned" {
+		data.LvTags = utils.LLVTag("volume")
+	}
+	if state == "foreign pool" {
+		data.PoolName = "someone"
+	}
+	if state == "foreign kind" {
+		data.PoolName = ""
+		data.LVAttr = "-wi-a-----"
+	}
+	return data, nil
+}
+
+// Registry timing is simulated; detached-command tests cover actual process exit.
+func TestLogicalVolumeDeletionWaitsForCommandExit(t *testing.T) {
+	for _, operation := range []string{"lvcreate", "lvremove", "lvs", "lvchange", "lvextend"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx := context.Background()
+			cl := test_utils.NewFakeClient(&v1alpha1.LVMLogicalVolume{})
+			obj := &v1alpha1.LVMLogicalVolume{ObjectMeta: v1.ObjectMeta{Name: "volume", Finalizers: []string{internal.SdsNodeConfiguratorFinalizer}}, Spec: v1alpha1.LVMLogicalVolumeSpec{ActualLVNameOnTheNode: "lv", Type: internal.Thin, Thin: &v1alpha1.LVMLogicalVolumeThinSpec{PoolName: "pool"}}}
+			require.NoError(t, cl.Create(ctx, obj))
+			require.NoError(t, cl.Delete(ctx, obj))
+			require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(obj), obj))
+			group := &v1alpha1.LVMVolumeGroup{Spec: v1alpha1.LVMVolumeGroupSpec{ActualVGNameOnTheNode: "vg"}}
+			cmds := mock_utils.NewMockCommands(gomock.NewController(t))
+			r := NewReconciler(cl, cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), cmds, nil, ReconcilerConfig{ThinPools: &thinpoolalloc.Locks{}, PoolFigures: noFigures})
+			require.Equal(t, reflect.ValueOf(utils.OutstandingCommands).Pointer(), reflect.ValueOf(r.outstandingCommands).Pointer(), "constructor must use the live command registry")
+			require.Equal(t, reflect.ValueOf(utils.CommandDone).Pointer(), reflect.ValueOf(r.commandDone).Pointer(), "constructor must use the live command completion signal")
+			outstanding := map[string]time.Time{operation + ":vg/lv": time.Now().Add(-time.Hour)}
+			r.outstandingCommands = func() map[string]time.Time { return outstanding }
+			retry, err := r.reconcileLLVDeleteFunc(ctx, obj, group)
+			require.NoError(t, err)
+			require.True(t, retry)
+			require.NotEmpty(t, obj.Finalizers)
+			delete(outstanding, operation+":vg/lv")
+			data, _ := volumeDisk("owned")
+			gomock.InOrder(expectDeletionScan(cmds, data, nil), cmds.EXPECT().RemoveLVIfUnchanged(gomock.Any(), data).Return("lvremove", nil), cmds.EXPECT().GetLV(gomock.Any(), "vg", "lv").Return(internal.LVData{}, "lvs", bytes.Buffer{}, &utils.LVNotFoundError{VGName: "vg", LVName: "lv"}))
+			retry, err = r.reconcileLLVDeleteFunc(ctx, obj, group)
+			require.NoError(t, err)
+			require.False(t, retry)
+			require.Empty(t, obj.Finalizers)
+		})
+	}
+	t.Log("command-exit fixtures: 5")
+}
+
+func TestLogicalVolumeDeletionRejectsForeignNode(t *testing.T) {
+	ctx := context.Background()
+	cl := test_utils.NewFakeClient(&v1alpha1.LVMLogicalVolume{})
+	obj := &v1alpha1.LVMLogicalVolume{ObjectMeta: v1.ObjectMeta{Name: "volume", Finalizers: []string{internal.SdsNodeConfiguratorFinalizer}}, Spec: v1alpha1.LVMLogicalVolumeSpec{LVMVolumeGroupName: "group", ActualLVNameOnTheNode: "lv"}}
+	group := &v1alpha1.LVMVolumeGroup{ObjectMeta: v1.ObjectMeta{Name: "group"}, Spec: v1alpha1.LVMVolumeGroupSpec{ActualVGNameOnTheNode: "vg"}, Status: v1alpha1.LVMVolumeGroupStatus{Nodes: []v1alpha1.LVMVolumeGroupNode{{Name: "foreign"}}}}
+	require.NoError(t, cl.Create(ctx, obj))
+	require.NoError(t, cl.Delete(ctx, obj))
+	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(obj), obj))
+	require.NoError(t, cl.Create(ctx, group))
+	r := NewReconciler(cl, cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), mock_utils.NewMockCommands(gomock.NewController(t)), nil, ReconcilerConfig{NodeName: "own", ThinPools: &thinpoolalloc.Locks{}, PoolFigures: noFigures})
+	result, err := r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMLogicalVolume]{Object: obj})
+	require.NoError(t, err)
+	require.Zero(t, result.RequeueAfter)
+	got := &v1alpha1.LVMLogicalVolume{}
+	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(obj), got))
+	require.Equal(t, obj, got)
+	t.Log("foreign-node fixture: GetLV must not be called")
+}
+
+// noFigures is the thin pool measurements of a node that measured nothing.
+func noFigures() thinpoolusage.Pass { return thinpoolusage.Pass{} }

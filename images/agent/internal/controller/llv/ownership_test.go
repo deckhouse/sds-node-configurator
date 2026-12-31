@@ -61,7 +61,7 @@ func createdStatus() *v1alpha1.LVMLogicalVolumeStatus {
 }
 
 func thickLV(tags string) internal.LVData {
-	return internal.LVData{VGName: deleteVGActual, LVName: ownedLV, LVAttr: "-wi-a-----", LVSize: resource.MustParse("1Gi"), LvTags: tags}
+	return internal.LVData{VGName: deleteVGActual, LVName: ownedLV, LVUuid: "thick-uuid", LVAttr: "-wi-a-----", LVSize: resource.MustParse("1Gi"), LvTags: tags}
 }
 
 func smallLV() internal.LVData {
@@ -71,7 +71,164 @@ func smallLV() internal.LVData {
 }
 
 func (e *deletedVolumeEnv) read(lv internal.LVData) *gomock.Call {
-	return e.mockCmds.EXPECT().GetLV(deleteVGActual, ownedLV).Return(lv, "lvs", bytes.Buffer{}, nil).Times(1)
+	return e.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, ownedLV).Return(lv, "lvs", bytes.Buffer{}, nil).Times(1)
+}
+
+func TestVerifiedCloneDeletionHoldsReplacement(t *testing.T) {
+	for _, cleanup := range []bool{false, true} {
+		for _, uuid := range []string{"replacement", ""} {
+			name := "remove"
+			if cleanup {
+				name = "cleanup"
+			}
+			t.Run(name+"/"+uuid, func(t *testing.T) {
+				ctx := t.Context()
+				env := newDeletedVolumeEnv(ctx, t)
+				v := env.llv.DeepCopy()
+				v.UID = "request"
+				v.Spec.Source = &v1alpha1.LVMLogicalVolumeSource{Kind: "LVMLogicalVolume", Name: "source"}
+				v.Status = &v1alpha1.LVMLogicalVolumeStatus{Phase: v1alpha1.PhasePending, OriginUUID: "origin", VerifiedLVUUID: "verified"}
+				if cleanup {
+					method := v1alpha1.VolumeCleanupRandomFillSinglePass
+					v.Spec.VolumeCleanup = &method
+					env.r.cleanup = func(context.Context, *v1alpha1.LVMLogicalVolume, *cache.LVData, string, func() error) (bool, error) {
+						t.Fatal("a replacement must never reach cleanup")
+						return false, nil
+					}
+				}
+				lv := ownLV()
+				lv.LvTags += "," + utils.CloneUIDTag(v.UID)
+				lv.LVUuid = "verified"
+				env.r.sdsCache.StoreLVs([]internal.LVData{lv}, bytes.Buffer{})
+				lv.LVUuid = uuid
+				env.expectReadLV(lv, nil)
+				retry, err := env.r.deleteLVIfNeeded(ctx, deleteVGActual, v)
+				require.True(t, retry)
+				require.ErrorContains(t, err, `"verified"`)
+				require.ErrorContains(t, err, `"`+uuid+`"`)
+				require.ErrorContains(t, err, "#verify-llv-deletion")
+			})
+		}
+	}
+}
+
+func TestVerifiedCloneDeletionRechecksBeforeWriteAndRemoval(t *testing.T) {
+	for _, change := range []string{"UUID", "empty UUID", "owner", "cloneUID", "extra tag", "read error", "none"} {
+		for _, stage := range []string{"before write", "after cleanup"} {
+			t.Run(stage+"/"+change, func(t *testing.T) {
+				ctx := t.Context()
+				env := newDeletedVolumeEnv(ctx, t)
+				v := env.llv
+				v.UID = "request"
+				v.Spec.Source = &v1alpha1.LVMLogicalVolumeSource{Kind: "LVMLogicalVolume", Name: "source"}
+				method := v1alpha1.VolumeCleanupRandomFillSinglePass
+				v.Spec.VolumeCleanup = &method
+				lv := ownLV()
+				lv.LvTags += "," + utils.CloneUIDTag(v.UID)
+				v.Status = &v1alpha1.LVMLogicalVolumeStatus{OriginUUID: "origin", VerifiedLVUUID: lv.LVUuid}
+				env.r.sdsCache.StoreLVs([]internal.LVData{lv}, bytes.Buffer{})
+				next := lv
+				var readErr error
+				switch change {
+				case "UUID":
+					next.LVUuid = "replacement"
+				case "empty UUID":
+					next.LVUuid = ""
+				case "owner":
+					next.LvTags = utils.LLVTag("other") + "," + utils.CloneUIDTag(v.UID)
+				case "cloneUID":
+					next.LvTags = ownLV().LvTags + "," + utils.CloneUIDTag("other")
+				case "extra tag":
+					next.LvTags += ",team=db"
+				case "read error":
+					readErr = errLVM
+				}
+				written := false
+				env.r.cleanup = func(_ context.Context, _ *v1alpha1.LVMLogicalVolume, _ *cache.LVData, _ string, beforeWrite func() error) (bool, error) {
+					if err := beforeWrite(); err != nil {
+						return true, err
+					}
+					written = true
+					return false, nil
+				}
+				read := func(data internal.LVData, err error) *gomock.Call {
+					return env.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, deleteLVName).Return(data, "lvs", bytes.Buffer{}, err)
+				}
+				switch {
+				case change == "none":
+					gomock.InOrder(read(lv, nil).Times(3), env.mockCmds.EXPECT().RemoveLVIfUnchanged(gomock.Any(), lv).Return("lvremove", nil), env.expectGone(deleteLVName))
+				case stage == "before write":
+					gomock.InOrder(read(lv, nil), read(next, readErr))
+				default:
+					gomock.InOrder(read(lv, nil).Times(2), read(next, readErr))
+				}
+				retry, err := env.r.deleteLVIfNeeded(ctx, deleteVGActual, v)
+				require.Equal(t, stage == "after cleanup" || change == "none", written)
+				require.Equal(t, change != "none", retry)
+				if change == "none" {
+					require.NoError(t, err)
+					return
+				}
+				var held *heldDeletionError
+				require.ErrorAs(t, err, &held)
+				if next.LVUuid != lv.LVUuid {
+					require.ErrorContains(t, err, lv.LVUuid)
+					require.ErrorContains(t, err, `"`+next.LVUuid+`"`)
+					require.ErrorContains(t, err, "#verify-llv-deletion")
+				}
+			})
+		}
+	}
+}
+
+func TestVerifiedCloneDeletionResumesAfterRename(t *testing.T) {
+	ctx := t.Context()
+	env := newDeletedVolumeEnv(ctx, t)
+	env.reconcilable(ctx, t, "node-1", deleteVGActual)
+	env.llv.Status = createdStatus()
+	env.llv.Status.VerifiedLVUUID = "verified"
+	require.NoError(t, env.cl.Status().Update(ctx, env.llv))
+	other := ownLV()
+	other.LVUuid = "replacement"
+	env.expectReadLV(other, nil)
+	env.reconcile(ctx, t)
+	env.assertHeld(ctx, t, "verified")
+	env.r.sdsCache.StoreLVs(nil, bytes.Buffer{})
+	env.r.sdsCache.StoreLVs(nil, bytes.Buffer{})
+	other.LVName = "preserved"
+	env.expectLVListing(other)
+	env.reconcile(ctx, t)
+	require.True(t, env.llvIsGone(ctx, t))
+}
+
+func TestLVRemovalRetriesWithFreshTags(t *testing.T) {
+	for _, kind := range []string{internal.Thick, internal.Thin} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := t.Context()
+			env := newDeletedVolumeEnv(ctx, t)
+			lv := ownLV()
+			if kind == internal.Thick {
+				env.llv.Spec.Type = kind
+				env.llv.Spec.Thin = nil
+				lv.LVAttr, lv.PoolName = "-wi-a-----", ""
+			}
+			next := lv
+			next.LvTags += ",team=db"
+			gomock.InOrder(
+				env.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, deleteLVName).Return(lv, "lvs", bytes.Buffer{}, nil),
+				env.mockCmds.EXPECT().RemoveLVIfUnchanged(gomock.Any(), lv).Return("lvremove", errLVM),
+				env.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, deleteLVName).Return(next, "lvs", bytes.Buffer{}, nil),
+				env.mockCmds.EXPECT().RemoveLVIfUnchanged(gomock.Any(), next).Return("lvremove", nil),
+				env.expectGone(deleteLVName),
+			)
+			retry, err := env.r.deleteLVIfNeeded(ctx, deleteVGActual, env.llv)
+			require.ErrorIs(t, err, errLVM)
+			require.True(t, retry)
+			retry, err = env.r.deleteLVIfNeeded(ctx, deleteVGActual, env.llv)
+			require.NoError(t, err)
+			require.False(t, retry)
+		})
+	}
 }
 
 func TestReconcile_LongDeviceName(t *testing.T) {
@@ -94,7 +251,7 @@ func TestReconcile_LongDeviceName(t *testing.T) {
 				require.Zero(t, result.RequeueAfter)
 			}
 			if action == "create" {
-				env.mockCmds.EXPECT().GetVGLVs(deleteVGActual).Return(nil, "lvs", bytes.Buffer{}, nil)
+				env.mockCmds.EXPECT().GetVGLogicalVolumes(gomock.Any(), deleteVGActual).Return(nil, "lvs", bytes.Buffer{}, nil)
 				reconcile()
 				require.NoError(t, env.cl.Get(ctx, client.ObjectKeyFromObject(llv), llv))
 				require.Equal(t, v1alpha1.PhaseFailed, llv.Status.Phase)
@@ -104,7 +261,7 @@ func TestReconcile_LongDeviceName(t *testing.T) {
 			}
 
 			if action == "import" {
-				env.mockCmds.EXPECT().GetVGLVs(deleteVGActual).Return([]internal.LVData{lv}, "lvs", bytes.Buffer{}, nil)
+				env.mockCmds.EXPECT().GetVGLogicalVolumes(gomock.Any(), deleteVGActual).Return([]internal.LVData{lv}, "lvs", bytes.Buffer{}, nil)
 				retry, err := env.r.reconcileLLVCreateFunc(ctx, llv, env.lvg)
 				require.NoError(t, err)
 				require.True(t, retry)
@@ -121,15 +278,15 @@ func TestReconcile_LongDeviceName(t *testing.T) {
 				extended := lv
 				extended.LVSize = resource.MustParse("2Gi")
 				gomock.InOrder(
-					env.mockCmds.EXPECT().GetLV(deleteVGActual, name).Return(lv, "lvs", bytes.Buffer{}, nil),
+					env.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, name).Return(lv, "lvs", bytes.Buffer{}, nil),
 					env.mockCmds.EXPECT().ExtendLV(extended.LVSize.Value(), deleteVGActual, name).Return("lvextend", nil),
-					env.mockCmds.EXPECT().GetLV(deleteVGActual, name).Return(extended, "lvs", bytes.Buffer{}, nil),
+					env.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, name).Return(extended, "lvs", bytes.Buffer{}, nil),
 				)
 			case "delete":
 				require.NoError(t, env.cl.Delete(ctx, llv))
 				require.NoError(t, env.cl.Get(ctx, client.ObjectKeyFromObject(llv), llv))
-				env.mockCmds.EXPECT().GetLV(deleteVGActual, name).Return(lv, "lvs", bytes.Buffer{}, nil)
-				env.mockCmds.EXPECT().RemoveLV(deleteVGActual, name).Return("lvremove", nil)
+				env.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, name).Return(lv, "lvs", bytes.Buffer{}, nil)
+				env.expectGone(name).After(env.mockCmds.EXPECT().RemoveLVIfUnchanged(gomock.Any(), lv).Return("lvremove", nil))
 				reconcile()
 				require.Empty(t, llv.Finalizers)
 				return
@@ -285,7 +442,12 @@ func TestReconcile_DeletionRemovesOnlyTheOwnLogicalVolume(t *testing.T) {
 				calls = append(calls, env.read(thickLV(tc.tagged)))
 			}
 			if tc.wantRemove {
-				calls = append(calls, env.mockCmds.EXPECT().RemoveLV(deleteVGActual, ownedLV).Return("lvremove", nil).Times(1))
+				expected := tc.lv
+				if tc.tagged != "" {
+					expected.LvTags = tc.tagged
+					calls = append(calls, env.read(expected))
+				}
+				calls = append(calls, env.mockCmds.EXPECT().RemoveLVIfUnchanged(gomock.Any(), expected).Return("lvremove", nil).Times(1), env.expectGone(ownedLV))
 			}
 			gomock.InOrder(calls...)
 
@@ -314,7 +476,7 @@ func TestCreateFunc_DoesNotExtendACloneReplacedSinceItsCreation(t *testing.T) {
 		env.expectPoolListing(),
 		env.expectReadSource(utils.LLVTag(cloneSrcName)),
 		env.expectClone(),
-		env.mockCmds.EXPECT().GetLV(cloneVGActual, cloneLVName).
+		env.mockCmds.EXPECT().GetLV(gomock.Any(), cloneVGActual, cloneLVName).
 			Return(internal.LVData{LVName: cloneLVName, VGName: cloneVGActual, LVSize: resource.MustParse("36Mi"), LvTags: utils.LLVTag("other")}, "lvs", bytes.Buffer{}, nil),
 	)
 
@@ -344,16 +506,16 @@ func TestReconcile_OwnershipIsCheckedAgainAfterTheCleanup(t *testing.T) {
 			own := thickLV(utils.LLVTag(ownedLLV))
 			env.r.sdsCache.StoreLVs([]internal.LVData{own}, bytes.Buffer{})
 			cleaned := false
-			env.r.cleanup = func(context.Context, *v1alpha1.LVMLogicalVolume, *cache.LVData, string, string) (bool, error) {
+			env.r.cleanup = func(context.Context, *v1alpha1.LVMLogicalVolume, *cache.LVData, string, func() error) (bool, error) {
 				cleaned = true
 				return false, nil
 			}
 			gomock.InOrder(
-				env.mockCmds.EXPECT().GetLV(deleteVGActual, ownedLV).Return(own, "lvs", bytes.Buffer{}, nil),
-				env.mockCmds.EXPECT().GetLV(deleteVGActual, ownedLV).Return(thickLV(utils.LLVTag(after)), "lvs", bytes.Buffer{}, nil),
+				env.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, ownedLV).Return(own, "lvs", bytes.Buffer{}, nil),
+				env.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, ownedLV).Return(thickLV(utils.LLVTag(after)), "lvs", bytes.Buffer{}, nil),
 			)
 			if after == ownedLLV {
-				env.mockCmds.EXPECT().RemoveLV(deleteVGActual, ownedLV).Return("lvremove", nil)
+				env.expectGone(ownedLV).After(env.mockCmds.EXPECT().RemoveLVIfUnchanged(gomock.Any(), own).Return("lvremove", nil))
 			}
 
 			_, err := env.r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMLogicalVolume]{Object: llv})
@@ -385,18 +547,18 @@ func TestReconcile_AFinishedCleanupIsNotRepeated(t *testing.T) {
 	own.LVUuid = "uuid-1"
 	env.r.sdsCache.StoreLVs([]internal.LVData{own}, bytes.Buffer{})
 	cleanups := 0
-	env.r.cleanup = func(context.Context, *v1alpha1.LVMLogicalVolume, *cache.LVData, string, string) (bool, error) {
+	env.r.cleanup = func(context.Context, *v1alpha1.LVMLogicalVolume, *cache.LVData, string, func() error) (bool, error) {
 		cleanups++
 		return false, nil
 	}
 	gomock.InOrder(
-		env.mockCmds.EXPECT().GetLV(deleteVGActual, ownedLV).Return(own, "lvs", bytes.Buffer{}, nil),
-		env.mockCmds.EXPECT().GetLV(deleteVGActual, ownedLV).Return(internal.LVData{}, "lvs", bytes.Buffer{}, errLVM),
-		env.mockCmds.EXPECT().GetLV(deleteVGActual, ownedLV).Return(own, "lvs", bytes.Buffer{}, nil),
-		env.mockCmds.EXPECT().RemoveLV(deleteVGActual, ownedLV).Return("lvremove", errLVM),
+		env.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, ownedLV).Return(own, "lvs", bytes.Buffer{}, nil),
+		env.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, ownedLV).Return(internal.LVData{}, "lvs", bytes.Buffer{}, errLVM),
+		env.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, ownedLV).Return(own, "lvs", bytes.Buffer{}, nil),
+		env.mockCmds.EXPECT().RemoveLVIfUnchanged(gomock.Any(), own).Return("lvremove", errLVM),
 		// The volume was in use and may have been written to: it is erased again.
-		env.mockCmds.EXPECT().GetLV(deleteVGActual, ownedLV).Return(own, "lvs", bytes.Buffer{}, nil).Times(2),
-		env.mockCmds.EXPECT().RemoveLV(deleteVGActual, ownedLV).Return("lvremove", nil),
+		env.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, ownedLV).Return(own, "lvs", bytes.Buffer{}, nil).Times(2),
+		env.mockCmds.EXPECT().RemoveLVIfUnchanged(gomock.Any(), own).Return("lvremove", nil), env.expectGone(ownedLV),
 	)
 
 	for _, wantCleanups := range []int{1, 1, 2} {
@@ -434,15 +596,23 @@ func TestReconcile_AnotherLogicalVolumeIsNotTakenForTheErasedOne(t *testing.T) {
 			require.NoError(t, env.cl.Delete(ctx, llv))
 			env.r.sdsCache.StoreLVs([]internal.LVData{erased}, bytes.Buffer{})
 			cleanups := 0
-			env.r.cleanup = func(context.Context, *v1alpha1.LVMLogicalVolume, *cache.LVData, string, string) (bool, error) {
+			env.r.cleanup = func(context.Context, *v1alpha1.LVMLogicalVolume, *cache.LVData, string, func() error) (bool, error) {
 				cleanups++
 				return false, nil
 			}
+			if volumes[0].LVUuid == "" {
+				env.read(volumes[0])
+				retry, err := env.r.deleteLVIfNeeded(ctx, deleteVGActual, llv)
+				require.True(t, retry)
+				require.ErrorContains(t, err, "LV UUID")
+				require.Zero(t, cleanups)
+				return
+			}
 			gomock.InOrder(
-				env.mockCmds.EXPECT().GetLV(deleteVGActual, ownedLV).Return(volumes[0], "lvs", bytes.Buffer{}, nil),
-				env.mockCmds.EXPECT().GetLV(deleteVGActual, ownedLV).Return(internal.LVData{}, "lvs", bytes.Buffer{}, errLVM),
-				env.mockCmds.EXPECT().GetLV(deleteVGActual, ownedLV).Return(volumes[1], "lvs", bytes.Buffer{}, nil).Times(2),
-				env.mockCmds.EXPECT().RemoveLV(deleteVGActual, ownedLV).Return("lvremove", nil),
+				env.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, ownedLV).Return(volumes[0], "lvs", bytes.Buffer{}, nil),
+				env.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, ownedLV).Return(internal.LVData{}, "lvs", bytes.Buffer{}, errLVM),
+				env.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, ownedLV).Return(volumes[1], "lvs", bytes.Buffer{}, nil).Times(2),
+				env.mockCmds.EXPECT().RemoveLVIfUnchanged(gomock.Any(), volumes[1]).Return("lvremove", nil), env.expectGone(ownedLV),
 			)
 
 			for range 2 {
@@ -509,7 +679,7 @@ func TestCheckSourceLV_Snapshot(t *testing.T) {
 			env.llv.Spec.Source = &v1alpha1.LVMLogicalVolumeSource{Kind: "LVMLogicalVolumeSnapshot", Name: "snap"}
 			env.expectReadSource(tc.tags)
 
-			err := env.r.checkSourceLV(ctx, env.llv, cloneVGActual, cloneSrcLVName)
+			err := env.r.checkSourceLV(ctx, env.llv, cloneVGActual, cloneSrcLVName, "origin")
 			assert.Equal(t, tc.wantOK, err == nil, "%v", err)
 		})
 	}
@@ -532,10 +702,15 @@ func TestReconcile_DeletionTagsTheLogicalVolumeBeforeTheFirstScan(t *testing.T) 
 	gomock.InOrder(
 		env.mockCmds.EXPECT().LVChangeAddTagIfUnchanged(gomock.Any(), listed, utils.LLVTag(ownedLLV)).Return("lvchange", nil),
 		env.read(tagged),
-		env.mockCmds.EXPECT().RemoveLV(deleteVGActual, ownedLV).Return("lvremove", nil),
+		env.read(tagged),
+		env.mockCmds.EXPECT().RemoveLVIfUnchanged(gomock.Any(), tagged).Return("lvremove", nil), env.expectGone(ownedLV),
 	)
 
 	_, err := env.r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMLogicalVolume]{Object: llv})
 	require.NoError(t, err)
 	require.Error(t, env.cl.Get(ctx, client.ObjectKey{Name: ownedLLV}, llv), "the resource must be gone")
+}
+
+func (e *deletedVolumeEnv) expectGone(name string) *gomock.Call {
+	return e.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, name).Return(internal.LVData{}, "lvs", bytes.Buffer{}, &utils.LVNotFoundError{VGName: deleteVGActual, LVName: name})
 }

@@ -110,6 +110,11 @@ test-env: ## Run api CRD envtest suite
 go-mod-tidy: ## Run go generate
 	hack/for-each-mod go mod tidy
 
+.PHONY: test-prometheus-rules
+test-prometheus-rules: ## Check the alerting rules and run their unit tests with promtool (Prometheus 2.55.1)
+	##~ Options: PROMTOOL=<path to promtool, promtool from PATH by default>
+	hack/test-prometheus-rules.sh $(or $(PROMTOOL),promtool)
+
 .PHONY: update-base-images-versions
 update-base-images-versions:
 	##~ Options: version=vMAJOR.MINOR.PATCH

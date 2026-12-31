@@ -48,39 +48,56 @@ const SdsLVGConditionsWatcherCtrlName = "sds-conditions-watcher-controller"
 // They are matched against every condition's reason, whichever type wrote it: most
 // come from VGConfigurationApplied, ReasonBlockDeviceNotFound from VGReady.
 //
-// The three file-device reasons belong here for the same reason
-// ReasonValidationFailed does — in every one of them the Volume Group is intact
-// and serving, and what is left to do is either an operator decision or a retry:
+// The file-device reasons and ReasonThinPoolAddressLimit belong here for the
+// same reason ReasonValidationFailed does — in every one of them the Volume Group
+// is intact and serving, and what is left to do is either an operator decision or
+// a retry:
 //
 //   - ReasonFileDeviceDrift — an entry backing a live Physical Volume was
 //     removed from the spec. Only an operator can decide what happens to that
 //     PV; taking the Volume Group out of service while they decide would turn a
 //     report into an outage.
+//
 //   - ReasonFileDeviceNotApplied — an entry could not be brought up on the node
 //     (no free space, losetup refused, a grow that did not go through). That is
 //     capacity which has not arrived, not storage which has broken.
+//
 //   - ReasonAliasResolutionFailed — the agent cannot canonicalize alias-form PV
 //     names and so cannot yet decide whether a loop device is already in the VG.
 //     Worth alerting on, since new file devices will not join until it clears,
 //     but the existing ones are untouched.
+//
 //   - ReasonFileDeviceGrowFailed — raising an entry's size did not go through.
 //     The growth sequence fails towards the smaller size at every step, so the
 //     Volume Group is still the size it was and still serving every volume.
+//
+//   - ReasonThinPoolAddressLimit — the size requested for a thin pool, absolute
+//     or a share of the Volume Group, is larger than its chunk can address. The
+//     agent grows the pool only up to that maximum on purpose: LVM itself does
+//     not check the limit, and without the stop the data would grow past what the
+//     metadata can map. Every pool keeps serving its volumes; growing further
+//     takes a new pool with a larger chunk — a capacity decision for the
+//     operator, not storage that has broken.
+//
 //   - ReasonFileDeviceGrowthLimitReached, ReasonFileDeviceGrowthBlocked — the
 //     thin pool of an OnDemand file device needs room its backing file cannot
 //     get. The pool serves on at the size it has; a write that overtakes it is
 //     queued by dm-thin, not failed.
+//
 //   - ReasonThinPoolHasVolumes — a thin pool was removed from the spec while it
 //     still holds thin volumes. The pool and its volumes stay until those are
 //     deleted; the rest of the Volume Group is untouched.
+//
 //   - ReasonThinPoolCreationFailed, ReasonThinPoolReconcileFailed — a thin pool
 //     could not be created, extended, tagged or removed. Each thin pool is a
 //     separate pool to the scheduler, which finds a failed one absent from
 //     status.thinPools or at its old size and places nothing there it cannot
 //     hold; the other thin pools and the thick space keep taking volumes.
+//
 //   - ReasonCacheStale — the agent's LVM cache has not caught up with a Volume
 //     Group that is on the node. Nothing is wrong with the Volume Group; that is
 //     precisely why the agent refuses to act on it.
+//
 //   - ReasonBlockDeviceNotFound — some of the Volume Group's Physical Volumes have
 //     no BlockDevice resource, so status.nodes lists fewer devices than the node
 //     has. The status carrying it was written in that same pass, so the capacity
@@ -99,6 +116,7 @@ var (
 		internal.ReasonValidationFailed,
 		internal.ReasonFileDeviceDrift,
 		internal.ReasonFileDeviceNotApplied,
+		internal.ReasonThinPoolAddressLimit,
 		internal.ReasonAliasResolutionFailed,
 		internal.ReasonFileDeviceGrowFailed,
 		internal.ReasonFileDeviceGrowthLimitReached,

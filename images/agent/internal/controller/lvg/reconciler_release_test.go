@@ -41,6 +41,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/mock_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 )
 
 const (
@@ -75,12 +76,13 @@ func newReleaseFixture(t *testing.T, enabled bool) *releaseFixture {
 	mc := mock_utils.NewMockCommands(ctrl)
 	cl := test_utils.NewFakeClient(&v1alpha1.LVMVolumeGroup{}, &v1alpha1.LVMLogicalVolume{})
 	api := test_utils.NewFakeClient(&v1alpha1.LVMVolumeGroup{}, &v1alpha1.LVMLogicalVolume{})
+	releaseCache := cache.New()
 
 	f := &releaseFixture{
 		mc:  mc,
 		api: api,
-		r: NewReconciler(cl, UncachedReader{Reader: apiWithBlockDevices{Reader: cl, bds: api}}, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), mc, nil,
-			ReconcilerConfig{NodeName: "test_node", CmdDeadlineDuration: 30 * time.Second, VolumeGroupScanInterval: 5 * time.Second}),
+		r: NewReconciler(cl, UncachedReader{Reader: apiWithBlockDevices{Reader: cl, bds: api}}, logger.NewNop(), monitoring.GetMetrics(""), releaseCache, mc, nil,
+			ReconcilerConfig{NodeName: "test_node", CmdDeadlineDuration: 30 * time.Second, VolumeGroupScanInterval: 5 * time.Second}, NewPoolStatusSource(releaseCache, &thinpoolusage.Store{})),
 		now: time.Unix(1_000_000, 0),
 		lvg: &v1alpha1.LVMVolumeGroup{
 			ObjectMeta: v1.ObjectMeta{Name: releaseLVG},

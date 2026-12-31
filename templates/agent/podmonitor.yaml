@@ -27,9 +27,12 @@ spec:
       targetLabel: node
     - targetLabel: tier
       replacement: cluster
-    - sourceLabels: [__meta_kubernetes_pod_ready]
-      regex: "true"
-      action: keep
+    # No filter on the pod's readiness. An agent that is NotReady still serves its
+    # metrics: a scan stuck for longer than ten command deadlines takes readiness
+    # away on purpose, and that is exactly when its alerts matter. Keeping only
+    # Ready pods dropped the target, and every alert of the node with it, the
+    # critical ones included. A pod that does not answer at all shows as a
+    # missing up == 1, which D8SdsNodeConfiguratorAgentUnavailable reports.
   selector:
     matchLabels:
       app: sds-node-configurator

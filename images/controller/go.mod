@@ -6,6 +6,7 @@ require (
 	github.com/deckhouse/sds-common-lib v0.32.3
 	github.com/deckhouse/sds-node-configurator/api v0.0.0-20250206203415-a9ffd855f5a3
 	github.com/deckhouse/sds-node-configurator/images/webhooks v0.0.0-00010101000000-000000000000
+	github.com/deckhouse/sds-node-configurator/lib/go/common v0.0.0-00010101000000-000000000000
 	github.com/prometheus/client_golang v1.25.0
 	github.com/stretchr/testify v1.12.1
 	k8s.io/api v0.37.4
@@ -23,7 +24,6 @@ replace github.com/deckhouse/sds-node-configurator/images/webhooks => ../webhook
 replace github.com/deckhouse/sds-node-configurator/lib/go/common => ../../lib/go/common
 
 require (
-	github.com/deckhouse/sds-node-configurator/lib/go/common v0.0.0-00010101000000-000000000000 // indirect
 	github.com/DataDog/gostackparse v0.7.0 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect

@@ -1,0 +1,24 @@
+- name: kubernetes.sds_node_configurator.thin_pool_status
+  rules:
+    - alert: D8SdsNodeConfiguratorThinPoolsUnreadable
+      expr: max by (node) (sds_node_configurator_thin_pools_unreadable) > 0
+      for: 5m
+      labels:
+        severity_level: "4"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_multipath_health: "D8SdsNodeConfiguratorMultipathHealth,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_multipath_health: "D8SdsNodeConfiguratorMultipathHealth,tier=~tier,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: Thin pools cannot be measured on node {{ $labels.node }}
+        description: |
+          The sds-node-configurator agent did not measure {{ $value }} thin pools on node `{{ $labels.node }}`: LVM reports each of them suspended or needing a check, its data or metadata volume suspended, the pool partial because a physical volume of its Volume Group is missing, or a usage that cannot be interpreted. Inactive and failed pools are not counted. Affected LVMVolumeGroup entries in `status.thinPools` report `ready=false` and explain the cause in `message`, and `metadataVerdict` is `Unknown` unless the agent published `CriticalNotExtendable` for the pool: that verdict stays until a measurement judges the pool again. Their occupied sizes are not current: the occupancy metrics hold their last measurement, and the status keeps `usedSize` and `metadataUsedSize` of the last measurement it recorded. `D8SdsNodeConfiguratorThinPoolMetadataFreeSpace`, `D8SdsNodeConfiguratorThinPoolMetadataUsage90` and `D8SdsNodeConfiguratorThinPoolMetadataUsage95` stay on these held figures. The agent publishes `actualSize` and `metadataSize` in the status from its reads of LVM for an unmeasured pool too. After a restart of the agent, the metadata percentage is restored from the LVMVolumeGroup status: its `metadataUsedSize` as a share of its `metadataSize`, taken at no more than 16192 MiB, rounded up to hundredths, at most 100%. `D8SdsNodeConfiguratorThinPoolMetadataCritical` stays while the pool keeps the `CriticalNotExtendable` published for it, after a restart of the agent too: the agent reports the verdict the status holds and does not judge the figures of the status again. A pool whose verdict is `Unknown` has no series for that alert.
+
+          A device stays suspended after an LVM command on it was interrupted, until it is resumed. A thin pool whose own device is not active, with only its thin volumes active, is also not measured while one of those volumes is suspended: LVM reports a suspended pool and a volume suspended alone the same way in this state. The kernel does not change a pool that needs a check until it is repaired.
+
+          The recommended course of action, on the node:
+          1. Read the affected LVMVolumeGroup's thin-pool messages and the agent log, and the state LVM reports for the pool and its volumes (`lvs -a -o +lv_attr`). The agent runs LVM with options of its own, and the LVM of the node may not show the pool without them: add `--devicesfile ""` on a node with an LVM devices file, and for a Volume Group on file devices override the filter of the host as the module FAQ shows.
+          2. For a device left suspended by an interrupted LVM command, resume it with `dmsetup resume` once no LVM command runs on the Volume Group.
+          3. For a partial pool, bring back the missing physical volume of its Volume Group.
+          4. For a pool that needs a check, deactivate the pool and its volumes and run `lvconvert --repair` with `global/thin_repair_executable` set to `/var/lib/deckhouse/sds/bin/thin_repair`, installed by the module.

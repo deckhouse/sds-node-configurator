@@ -346,6 +346,9 @@ func TestNewConfig_ThrottleInterval(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, cfg.ThrottleInterval)
+			if tt.scan != "" {
+				assert.Equal(t, 11*time.Second, cfg.VolumeGroupScanInterval)
+			}
 		})
 	}
 }

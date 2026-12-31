@@ -35,7 +35,7 @@ func TestCleanupVolumeAcceptedWhereEnabled(t *testing.T) {
 	llv := &v1alpha1.LVMLogicalVolume{Spec: v1alpha1.LVMLogicalVolumeSpec{ActualLVNameOnTheNode: "lv"}}
 	lv := &cache.LVData{Data: internal.LVData{VGName: "vg", LVName: "lv", PoolName: "pool"}, Exist: true}
 
-	_, err := r.cleanupVolume(context.Background(), llv, lv, "vg", v1alpha1.VolumeCleanupDiscard)
+	_, err := r.cleanupVolume(context.Background(), llv, lv, v1alpha1.VolumeCleanupDiscard, func() error { return context.Canceled })
 	require.Error(t, err)
 
 	rejected := strings.Contains(err.Error(), "not supported in your edition")

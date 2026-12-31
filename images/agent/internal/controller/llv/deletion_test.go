@@ -208,7 +208,7 @@ func TestReconcile_DeletionWithAnEmptyCacheAsksLVM(t *testing.T) {
 		{
 			name: "the volume is there and is removed",
 			lvm: func(e *deletedVolumeEnv) {
-				e.expectNodeRead([]string{deleteVGActual}, internal.LVData{VGName: deleteVGActual, LVName: deleteLVName, LVAttr: "Vwi-a-tz--", PoolName: "test-pool", LvTags: utils.LLVTag(deleteLLVName)})
+				e.expectNodeRead([]string{deleteVGActual}, ownLV())
 				e.expectRemoveLV(nil)
 			},
 			wantGone: true,
@@ -295,7 +295,7 @@ func TestReconcile_CleanupWaitsForTheScan(t *testing.T) {
 	env.llv.Spec.VolumeCleanup = &method
 	require.NoError(t, env.cl.Update(ctx, env.llv))
 	env.r.sdsCache = cache.New()
-	env.expectNodeRead([]string{deleteVGActual}, internal.LVData{VGName: deleteVGActual, LVName: deleteLVName, LVAttr: "Vwi-a-tz--", PoolName: "test-pool", LvTags: utils.LLVTag(deleteLLVName)})
+	env.expectNodeRead([]string{deleteVGActual}, ownLV())
 
 	env.reconcile(ctx, t)
 	env.assertHeld(ctx, t, "cannot be cleaned up yet")
@@ -473,7 +473,7 @@ func TestReconcile_UnfinishedRemovalIsNotAFailure(t *testing.T) {
 	env := newDeletedVolumeEnv(ctx, t)
 	env.reconcilable(ctx, t, "node-1", deleteVGActual)
 	env.r.sdsCache = cache.New()
-	env.expectNodeRead([]string{deleteVGActual}, internal.LVData{VGName: deleteVGActual, LVName: deleteLVName, LVAttr: "Vwi-a-tz--", PoolName: "test-pool", LvTags: utils.LLVTag(deleteLLVName)})
+	env.expectNodeRead([]string{deleteVGActual}, ownLV())
 	env.expectRemoveLV(utils.ErrLVMChangePending)
 
 	env.reconcile(ctx, t)

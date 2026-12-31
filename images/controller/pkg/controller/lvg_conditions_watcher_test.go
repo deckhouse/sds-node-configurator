@@ -17,6 +17,9 @@ limitations under the License.
 package controller
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"testing"
 
@@ -190,6 +193,10 @@ func TestLVGConditionTypesMatchTheCRDEnum(t *testing.T) {
 //   - FileDeviceGrowFailed — raising an entry's size did not go through. Every
 //     step of the growth sequence fails towards the smaller size, so the Volume
 //     Group is still the size it was and still serving every volume on it.
+//   - ThinPoolAddressLimit — a thin pool was asked to grow beyond the largest
+//     size its chunk can address, and the agent stopped it there rather than grow
+//     data past what its metadata can map. Every pool keeps serving; growing
+//     further takes a new pool with a larger chunk.
 //   - CacheStale — the agent's LVM cache has not caught up with a Volume Group
 //     that is on the node, which is why the agent refuses to act on it.
 //   - BlockDeviceNotFound — some of the Volume Group's Physical Volumes have no
@@ -211,6 +218,7 @@ func TestAcceptableReasonsKeepAVolumeGroupInService(t *testing.T) {
 		internal.ReasonValidationFailed,
 		internal.ReasonFileDeviceDrift,
 		internal.ReasonFileDeviceNotApplied,
+		internal.ReasonThinPoolAddressLimit,
 		internal.ReasonAliasResolutionFailed,
 		internal.ReasonFileDeviceGrowFailed,
 		internal.ReasonCacheStale,
@@ -260,8 +268,42 @@ func TestAcceptableReasonsKeepAVolumeGroupInService(t *testing.T) {
 // log to say why. The mirror of this test lives beside the agent's copy in
 // images/agent/internal/const_test.go; both have to move together.
 func TestReasonsMirroredFromTheAgentKeepTheirWireValue(t *testing.T) {
+	assert.Equal(t, "ThinPoolAddressLimit", internal.ReasonThinPoolAddressLimit)
 	assert.Equal(t, "BlockDeviceNotFound", internal.ReasonBlockDeviceNotFound,
 		"the agent writes this string into the VGReady condition")
 	assert.Equal(t, "CacheStale", internal.ReasonCacheStale,
 		"the agent writes this string into the VGReady condition")
+}
+
+// This checks the source declaration: equality of values would also pass with a
+// copied literal and would no longer make the API enum guard follow the API.
+// It guards the direct selector used here; it does not resolve aliases in Go code.
+func TestAgentReadyTypeReferencesTheAPIConstant(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "../../internal/const.go", nil, 0)
+	require.NoError(t, err)
+	found := 0
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			value := spec.(*ast.ValueSpec)
+			for i, name := range value.Names {
+				if name.Name != "TypeAgentReady" {
+					continue
+				}
+				found++
+				require.Greater(t, len(value.Values), i, "TypeAgentReady needs an explicit value")
+				selector, ok := value.Values[i].(*ast.SelectorExpr)
+				require.True(t, ok, "TypeAgentReady must reference v1alpha1.LVMVolumeGroupConditionAgentReady, got %T", value.Values[i])
+				qualifier, ok := selector.X.(*ast.Ident)
+				require.True(t, ok, "the API constant needs the v1alpha1 package qualifier")
+				assert.Equal(t, "v1alpha1", qualifier.Name)
+				assert.Equal(t, "LVMVolumeGroupConditionAgentReady", selector.Sel.Name)
+			}
+		}
+	}
+	require.Equal(t, 1, found, "expected one TypeAgentReady constant declaration")
+	t.Logf("checked %d TypeAgentReady declaration", found)
 }

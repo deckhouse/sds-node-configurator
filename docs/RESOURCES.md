@@ -335,9 +335,9 @@ To add capacity on such a node, extend the Volume Group that is already in the L
 
 ### Deleting an LVMVolumeGroup resource
 
-#### Automatic deletion
+#### When the Volume Group becomes unavailable
 
-The controller automatically deletes the resource if the Volume Group specified in it becomes unavailable (for example, all block devices that made up the Volume Group were disconnected on the node).
+The resource is not deleted automatically if the Volume Group specified in it becomes unavailable (for example, all block devices that made up the Volume Group were disconnected on the node). The resource remains, and its `VGReady` condition is set to `False` with the reason `ScanFailed` and a message naming the missing Volume Group. To remove such a resource, delete it manually as described below.
 
 #### Manual deletion
 

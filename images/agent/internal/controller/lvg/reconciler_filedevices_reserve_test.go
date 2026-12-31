@@ -36,17 +36,19 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/mock_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 )
 
 func reconcilerWithReserve(t *testing.T, mc *mock_utils.MockCommands, percent int) *Reconciler {
 	t.Helper()
 	cl := test_utils.NewFakeClient(&v1alpha1.LVMVolumeGroup{}, &v1alpha1.LVMLogicalVolume{})
+	sdsCache := cache.New()
 	return NewReconciler(
 		cl,
 		UncachedReader{Reader: cl},
 		logger.NewNop(),
 		monitoring.GetMetrics(""),
-		cache.New(),
+		sdsCache,
 		mc,
 		nil,
 		ReconcilerConfig{
@@ -54,6 +56,7 @@ func reconcilerWithReserve(t *testing.T, mc *mock_utils.MockCommands, percent in
 			CmdDeadlineDuration:            30 * time.Second,
 			FileDevicesMinFreeSpacePercent: percent,
 		},
+		NewPoolStatusSource(sdsCache, &thinpoolusage.Store{}),
 	)
 }
 

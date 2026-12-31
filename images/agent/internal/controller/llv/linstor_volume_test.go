@@ -76,7 +76,7 @@ func failedBeforeUpgrade() *v1alpha1.LVMLogicalVolumeStatus {
 // The mock is strict: any LVM command that is not listed fails the test.
 func TestReconcile_VolumeMigratedFromLINSTOR(t *testing.T) {
 	readLV := func(e *deletedVolumeEnv, lv internal.LVData, err error) any {
-		return e.mockCmds.EXPECT().GetLV(deleteVGActual, linstorLV).Return(lv, "lvs", bytes.Buffer{}, err)
+		return e.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, linstorLV).Return(lv, "lvs", bytes.Buffer{}, err)
 	}
 	tagLV := func(e *deletedVolumeEnv, err error) any {
 		return e.mockCmds.EXPECT().LVChangeAddTagIfUnchanged(gomock.Any(), gomock.Cond(func(lv internal.LVData) bool { return lv.LVUuid == linstorLVUUID }), utils.LLVTag(migratedLLV)).Return("lvchange", err)
@@ -201,7 +201,7 @@ func TestReconcile_VolumeMigratedFromLINSTORChangedSinceTheRequest(t *testing.T)
 			before := &v1alpha1.LVMLogicalVolume{}
 			require.NoError(t, env.cl.Get(ctx, client.ObjectKey{Name: migratedLLV}, before))
 			env.r.sdsCache.StoreLVs([]internal.LVData{linstorData("")}, bytes.Buffer{})
-			env.mockCmds.EXPECT().GetLV(deleteVGActual, linstorLV).Return(linstorData(""), "lvs", bytes.Buffer{}, nil).Times(1)
+			env.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, linstorLV).Return(linstorData(""), "lvs", bytes.Buffer{}, nil).Times(1)
 
 			result, err := env.r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMLogicalVolume]{Object: stale})
 			require.NoError(t, err)
@@ -223,7 +223,7 @@ func TestReconcile_VolumeMigratedFromLINSTORAfterARestart(t *testing.T) {
 	rival := newMigratedLLV(ctx, t, env, migratedRival, nil)
 	own := linstorData(utils.LLVTag(migratedLLV))
 	env.r.sdsCache.StoreLVs([]internal.LVData{own}, bytes.Buffer{})
-	env.mockCmds.EXPECT().GetLV(deleteVGActual, linstorLV).Return(own, "lvs", bytes.Buffer{}, nil).Times(1) // for the rival
+	env.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, linstorLV).Return(own, "lvs", bytes.Buffer{}, nil).Times(1) // for the rival
 
 	for object, want := range map[*v1alpha1.LVMLogicalVolume]string{llv: v1alpha1.PhaseCreated, rival: v1alpha1.PhaseFailed} {
 		_, err := env.r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMLogicalVolume]{Object: object})
@@ -243,6 +243,7 @@ func TestReconcile_DeletionOfAVolumeMigratedFromLINSTOR(t *testing.T) {
 	}{
 		{name: "never accepted"},
 		{name: "tagged, the status not written", tags: utils.LLVTag(migratedLLV), wantRemove: true},
+		{name: "tagged with team", tags: linstorTeamTag + "," + utils.LLVTag(migratedLLV), wantRemove: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -257,16 +258,16 @@ func TestReconcile_DeletionOfAVolumeMigratedFromLINSTOR(t *testing.T) {
 			lv := linstorData(tc.tags)
 			env.r.sdsCache.StoreLVs([]internal.LVData{lv}, bytes.Buffer{})
 			cleaned := false
-			env.r.cleanup = func(context.Context, *v1alpha1.LVMLogicalVolume, *cache.LVData, string, string) (bool, error) {
+			env.r.cleanup = func(context.Context, *v1alpha1.LVMLogicalVolume, *cache.LVData, string, func() error) (bool, error) {
 				cleaned = true
 				return false, nil
 			}
 			reads := 1
 			if tc.wantRemove {
 				reads = 2
-				env.mockCmds.EXPECT().RemoveLV(deleteVGActual, linstorLV).Return("lvremove", nil).Times(1)
+				env.expectGone(linstorLV).After(env.mockCmds.EXPECT().RemoveLVIfUnchanged(gomock.Any(), lv).Return("lvremove", nil).Times(1))
 			}
-			env.mockCmds.EXPECT().GetLV(deleteVGActual, linstorLV).Return(lv, "lvs", bytes.Buffer{}, nil).Times(reads)
+			env.mockCmds.EXPECT().GetLV(gomock.Any(), deleteVGActual, linstorLV).Return(lv, "lvs", bytes.Buffer{}, nil).Times(reads)
 
 			_, err := env.r.Reconcile(ctx, controller.ReconcileRequest[*v1alpha1.LVMLogicalVolume]{Object: llv})
 			require.NoError(t, err)

@@ -223,5 +223,5 @@ properties:
       An LVMVolumeGroup nobody asked to delete is never deleted automatically: the
       Volume Group on the disks outlives the node.
 
-      `0` disables the removal: the resources stay until their finalizer is removed
-      manually.
+      `0` disables automatic release for missing nodes. Resources wait for the
+      node and its agent to return or for a positive grace period to be set.

@@ -37,7 +37,7 @@ import (
 // TestTriggerUdevForPaths pins the behavioural contract of the best-effort
 // udev-DB refresh that the reconciler issues after pvcreate/vgcreate.
 //
-// The fix in this PR exists because lvm.static is built without udev
+// The fix in this PR exists because the agent's lvm is built without udev
 // integration; the trigger is the only mechanism that keeps the host udev
 // database in sync with newly created PVs. If any of the invariants below
 // regresses, freshly created LVMVolumeGroups will silently stop reaching

@@ -39,6 +39,19 @@ func TestParseThinPoolUsage(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestOnDemandSnapshotCharge(t *testing.T) {
+	out := []byte(`{"report":[{"lv":[
+		{"vg_name":"vg","lv_name":"tp","lv_attr":"twi-aotz--","lv_size":"4294967296","chunk_size":"65536","data_percent":"25.00","metadata_percent":"0.00"},
+		{"vg_name":"vg","lv_name":"[tp_tmeta]","lv_size":"16777216"},
+		{"vg_name":"vg","lv_name":"source","lv_size":"5368709120","pool_lv":"tp","lv_attr":"Vwi-a-tz--","data_percent":"0.00"},
+		{"vg_name":"vg","lv_name":"snapshot","lv_size":"5368709120","pool_lv":"tp","lv_attr":"Vri-a-tz-k","data_percent":"0.00"}
+	]}]}`)
+	allocated, _, err := parsePoolVolumes(out, "tp")
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, allocated, int64(5<<30))
+	require.Less(t, allocated, int64(6<<30))
+}
+
 func TestParsePoolVolumes(t *testing.T) {
 	out := []byte(`{"report":[{"lv":[
 		{"lv_name":"tp","lv_size":"4286578688","pool_lv":""},

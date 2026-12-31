@@ -1,0 +1,132 @@
+{
+  "local/thin=false/bound=false": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[local] unable to match Storage Class's LVMVolumeGroup with the node's one, Storage Class: class, node: node-b\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":6}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "local/thin=false/bound=true": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[local] unable to match Storage Class's LVMVolumeGroup with the node's one, Storage Class: class, node: node-b\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":7}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "local/thin=true/bound=false": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[local] unable to match Storage Class's LVMVolumeGroup with the node's one, Storage Class: class, node: node-b\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":6}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "local/thin=true/bound=true": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[local] unable to match Storage Class's LVMVolumeGroup with the node's one, Storage Class: class, node: node-b\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":6}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=/bound=false/source=ordinary": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":6}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=/bound=true/source=clone": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":10}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=/bound=true/source=ordinary": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":10}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=/bound=true/source=snapshot": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":10}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=Any/bound=false/source=clone": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":6}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=Any/bound=false/source=ordinary": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":6}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=Any/bound=false/source=snapshot": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":6}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=Any/bound=true/source=clone": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":7}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=Any/bound=true/source=ordinary": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":7}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=Any/bound=true/source=snapshot": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":7}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=EventuallyLocal/bound=false/source=ordinary": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":6}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=EventuallyLocal/bound=true/source=clone": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":10}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=EventuallyLocal/bound=true/source=ordinary": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":10}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=EventuallyLocal/bound=true/source=snapshot": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":10}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=Local/bound=false/source=ordinary": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":6}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=Local/bound=true/source=clone": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":10}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=Local/bound=true/source=ordinary": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":10}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=Local/bound=true/source=snapshot": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":10}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=PreferablyLocal/bound=false/source=ordinary": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":6}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=PreferablyLocal/bound=true/source=clone": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":10}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=PreferablyLocal/bound=true/source=ordinary": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":10}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  },
+  "replicated/access=PreferablyLocal/bound=true/source=snapshot": {
+    "filter": "{\"nodenames\":[\"node-a\"],\"failedNodes\":{\"node-b\":\"[replicated] PVC claim: node node-b missing label storage.deckhouse.io/sds-replicated-volume-node\"}}",
+    "prioritize-allowed": "[{\"host\":\"node-a\",\"score\":10}]",
+    "prioritize-excluded": "[{\"host\":\"node-b\",\"score\":1}]"
+  }
+}

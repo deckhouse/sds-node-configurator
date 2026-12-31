@@ -202,7 +202,7 @@ func (r *unplacedVolumes) reportLLVS(ctx context.Context, llvs *v1alpha1.LVMLogi
 		}
 		if fresh.DeletionTimestamp != nil {
 			setNotReady(&fresh.Status.Conditions, fresh.Generation, conditions.ReasonDeleting, heldMessage(fresh, fmt.Sprintf(
-				"%s, and the status does not say on which node LV %s of the snapshot is. The LV (tag %s=%s) may still be on a disk, so the resource is kept. What to check and how to finish the deletion: https://deckhouse.io/modules/sds-node-configurator/faq.html#removing-the-agents-finalizer-by-hand",
+				"%s, and the status does not say on which node LV %s of the snapshot is. The LV (tag %s=%s) may still be on a disk, so the resource is kept. Restore access to the original source and its Volume Group. See https://deckhouse.io/modules/sds-node-configurator/faq.html#verify-snapshot-ownership",
 				what, fresh.ActualSnapshotNameOnTheNode(), v1alpha1.LLVSNameTag, fresh.Name)))
 			return
 		}

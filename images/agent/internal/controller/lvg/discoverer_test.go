@@ -47,7 +47,9 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/cache"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/repository"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
@@ -150,6 +152,7 @@ func TestLVMVolumeGroupDiscover(t *testing.T) {
 
 		d := setupDiscoverer(nil)
 		lvg := &v1alpha1.LVMVolumeGroup{ObjectMeta: metav1.ObjectMeta{Name: "lvg"}}
+		lvg.Spec.Local.NodeName = d.cfg.NodeName
 		require.NoError(t, d.cl.Create(ctx, lvg))
 		publish := func() string {
 			t.Helper()
@@ -557,11 +560,9 @@ func TestLVMVolumeGroupDiscover(t *testing.T) {
 		var (
 			blockDevicesNames = []string{"first", "second"}
 			specThinPools     = map[string]resource.Quantity{"first": size10G}
-			statusThinPools   = []internal.LVMVGStatusThinPool{
+			statusThinPools   = []internal.ThinPoolInput{
 				{
-					Name:       "first_status_pool",
-					ActualSize: size10G,
-					UsedSize:   resource.MustParse("4G"),
+					LV: internal.LVData{LVName: "first_status_pool", LVSize: size10G, DataPercent: "40"},
 				},
 			}
 			nodes = map[string][]internal.LVMVGDevice{
@@ -592,10 +593,7 @@ func TestLVMVolumeGroupDiscover(t *testing.T) {
 			Nodes:                 nodes,
 		}
 
-		thinPools, err := convertStatusThinPools(v1alpha1.LVMVolumeGroup{}, statusThinPools)
-		if err != nil {
-			t.Error(err)
-		}
+		// No status.thinPools: the figures publisher writes them.
 		expected := v1alpha1.LVMVolumeGroup{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:            LVMVGName,
@@ -612,7 +610,6 @@ func TestLVMVolumeGroupDiscover(t *testing.T) {
 			Status: v1alpha1.LVMVolumeGroupStatus{
 				AllocatedSize: size10G,
 				Nodes:         convertLVMVGNodes(nodes, nil),
-				ThinPools:     thinPools,
 				VGSize:        size10G,
 				VGUuid:        VGUUID,
 			},
@@ -763,7 +760,7 @@ func TestLVMVolumeGroupDiscover(t *testing.T) {
 			assert.True(t, ok)
 		}
 
-		err = d.lvgCl.DeleteLVMVolumeGroup(ctx, lvg)
+		err = d.cl.Delete(ctx, lvg)
 		if assert.NoError(t, err) {
 			actual, err = d.GetAPILVMVolumeGroups(ctx)
 			if err != nil {
@@ -785,6 +782,7 @@ func TestLVMVolumeGroupDiscover(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: LVMVGName,
 			},
+			Spec: v1alpha1.LVMVolumeGroupSpec{Local: v1alpha1.LVMVolumeGroupLocalSpec{NodeName: d.cfg.NodeName}},
 		}
 		err := d.cl.Create(ctx, lvg)
 		if err != nil {
@@ -924,16 +922,12 @@ func TestLVMVolumeGroupDiscover(t *testing.T) {
 				specType        = "type"
 				health          = internal.LVMVGHealthOperational
 				message         = "all good"
-				statusThinPools = []internal.LVMVGStatusThinPool{
+				statusThinPools = []internal.ThinPoolInput{
 					{
-						Name:       "first",
-						ActualSize: size10G,
-						UsedSize:   resource.MustParse("2G"),
+						LV: internal.LVData{LVName: "first", LVSize: size10G, DataPercent: "20"},
 					},
 					{
-						Name:       "second",
-						ActualSize: size10G,
-						UsedSize:   resource.MustParse("2G"),
+						LV: internal.LVData{LVName: "second", LVSize: size10G, DataPercent: "20"},
 					},
 				}
 				nodes = map[string][]internal.LVMVGDevice{
@@ -960,7 +954,7 @@ func TestLVMVolumeGroupDiscover(t *testing.T) {
 				Nodes:             nodes,
 			}
 
-			thinPools, err := convertStatusThinPools(v1alpha1.LVMVolumeGroup{}, statusThinPools)
+			thinPools, err := thinPoolStatuses(v1alpha1.LVMVolumeGroup{}, statusThinPools)
 			if err != nil {
 				t.Error(err)
 			}
@@ -977,7 +971,7 @@ func TestLVMVolumeGroupDiscover(t *testing.T) {
 				},
 			}
 
-			assert.False(t, hasLVMVolumeGroupDiff(testLogger, lvmVolumeGroup, candidate, nil))
+			assert.False(t, hasLVMVolumeGroupDiff(testLogger, lvmVolumeGroup, candidate))
 		})
 
 		t.Run("should_return_true", func(t *testing.T) {
@@ -988,16 +982,12 @@ func TestLVMVolumeGroupDiscover(t *testing.T) {
 
 			var (
 				allocatedSize   = resource.MustParse("10G")
-				statusThinPools = []internal.LVMVGStatusThinPool{
+				statusThinPools = []internal.ThinPoolInput{
 					{
-						Name:       "first",
-						ActualSize: size10G,
-						UsedSize:   resource.MustParse("2G"),
+						LV: internal.LVData{LVName: "first", LVSize: size10G, DataPercent: "20"},
 					},
 					{
-						Name:       "second",
-						ActualSize: size10G,
-						UsedSize:   resource.MustParse("2G"),
+						LV: internal.LVData{LVName: "second", LVSize: size10G, DataPercent: "20"},
 					},
 				}
 				vgSize = resource.MustParse("10G")
@@ -1028,7 +1018,7 @@ func TestLVMVolumeGroupDiscover(t *testing.T) {
 				Nodes:           nodes,
 			}
 
-			thinPools, err := convertStatusThinPools(v1alpha1.LVMVolumeGroup{}, statusThinPools)
+			thinPools, err := thinPoolStatuses(v1alpha1.LVMVolumeGroup{}, statusThinPools)
 			if err != nil {
 				t.Error(err)
 			}
@@ -1043,7 +1033,7 @@ func TestLVMVolumeGroupDiscover(t *testing.T) {
 				},
 			}
 
-			assert.True(t, hasLVMVolumeGroupDiff(logger.NewNop(), lvmVolumeGroup, candidate, nil))
+			assert.True(t, hasLVMVolumeGroupDiff(logger.NewNop(), lvmVolumeGroup, candidate))
 		})
 
 		t.Run("should_return_true_when_extent_size_differs", func(t *testing.T) {
@@ -1062,45 +1052,54 @@ func TestLVMVolumeGroupDiscover(t *testing.T) {
 				},
 			}
 
-			assert.True(t, hasLVMVolumeGroupDiff(logger.NewNop(), lvmVolumeGroup, candidate, nil))
+			assert.True(t, hasLVMVolumeGroupDiff(logger.NewNop(), lvmVolumeGroup, candidate))
 		})
 	})
 
 	t.Run("updateLVGConditionIfNeeded", func(t *testing.T) {
 		const (
-			lvgName = "test-lvg"
 			conType = "test-type"
 			reason  = "test-reason"
 			message = "test-message"
 		)
+		for _, tc := range []struct {
+			name    string
+			replace func(*v1alpha1.LVMVolumeGroup)
+			written bool
+		}{
+			{name: "same_group", written: true},
+			{name: "recreated_group", replace: func(fresh *v1alpha1.LVMVolumeGroup) { fresh.UID = "recreated" }},
+			{name: "moved_to_another_node", replace: func(fresh *v1alpha1.LVMVolumeGroup) { fresh.Spec.Local.NodeName = "another-node" }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				d := setupDiscoverer(nil)
+				lvg := &v1alpha1.LVMVolumeGroup{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-lvg", UID: "original"},
+					Spec:       v1alpha1.LVMVolumeGroupSpec{Local: v1alpha1.LVMVolumeGroupLocalSpec{NodeName: d.cfg.NodeName}},
+				}
+				require.NoError(t, d.cl.Create(ctx, lvg.DeepCopy()))
+				if tc.replace != nil {
+					var fresh v1alpha1.LVMVolumeGroup
+					require.NoError(t, d.cl.Get(ctx, client.ObjectKeyFromObject(lvg), &fresh))
+					tc.replace(&fresh)
+					require.NoError(t, d.cl.Update(ctx, &fresh))
+				}
 
-		d := setupDiscoverer(nil)
+				require.NoError(t, d.lvgCl.UpdateLVGConditionIfCurrent(ctx, lvg, metav1.ConditionTrue, conType, reason, message))
 
-		lvg := &v1alpha1.LVMVolumeGroup{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: lvgName,
-			},
-		}
-
-		err := d.cl.Create(ctx, lvg)
-		if err != nil {
-			t.Error(err)
-		}
-
-		err = d.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, metav1.ConditionTrue, conType, reason, message)
-		if assert.NoError(t, err) {
-			err = d.cl.Get(ctx, client.ObjectKey{
-				Name: lvgName,
-			}, lvg)
-			if err != nil {
-				t.Error(err)
-			}
-
-			assert.Equal(t, 1, len(lvg.Status.Conditions))
-			assert.Equal(t, metav1.ConditionTrue, lvg.Status.Conditions[0].Status)
-			assert.Equal(t, conType, lvg.Status.Conditions[0].Type)
-			assert.Equal(t, reason, lvg.Status.Conditions[0].Reason)
-			assert.Equal(t, message, lvg.Status.Conditions[0].Message)
+				var saved v1alpha1.LVMVolumeGroup
+				require.NoError(t, d.cl.Get(ctx, client.ObjectKeyFromObject(lvg), &saved))
+				if !tc.written {
+					require.Empty(t, saved.Status.Conditions, "a condition meant for another group must not be written to its replacement")
+					return
+				}
+				require.Len(t, saved.Status.Conditions, 1)
+				assert.Equal(t, metav1.ConditionTrue, saved.Status.Conditions[0].Status)
+				assert.Equal(t, conType, saved.Status.Conditions[0].Type)
+				assert.Equal(t, reason, saved.Status.Conditions[0].Reason)
+				assert.Equal(t, message, saved.Status.Conditions[0].Message)
+				assert.Equal(t, saved.Status.Conditions, lvg.Status.Conditions, "the caller's copy follows the written status")
+			})
 		}
 	})
 }
@@ -1113,7 +1112,8 @@ func setupDiscoverer(opts *DiscovererConfig) *Discoverer {
 		opts = &DiscovererConfig{NodeName: "test_node"}
 	}
 
-	return NewDiscoverer(cl, UncachedReader{Reader: cl}, log, metrics, cache.New(), utils.NewCommands(), nil, *opts)
+	sdsCache := cache.New()
+	return NewDiscoverer(cl, UncachedReader{Reader: cl}, log, metrics, sdsCache, utils.NewCommands(), nil, *opts, NewPoolStatusSource(sdsCache, &thinpoolusage.Store{}))
 }
 
 // hasStatusFileDevicesDiff must match file devices by FilePath, not by slice
@@ -1162,4 +1162,11 @@ func TestHasStatusFileDevicesDiff(t *testing.T) {
 		second := []v1alpha1.LVMVolumeGroupFileDevice{fdA, fdB}
 		assert.True(t, hasStatusFileDevicesDiff(first, second))
 	})
+}
+
+// setDiscovererClient routes status writes through the same injected client as
+// discovery reads, including conflict and replacement hooks in tests.
+func setDiscovererClient(d *Discoverer, cl client.Client) {
+	d.cl = cl
+	d.lvgCl = repository.NewLVGClient(cl, cl, d.log, d.metrics, d.cfg.NodeName, DiscovererName, nil)
 }

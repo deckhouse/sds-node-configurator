@@ -190,3 +190,14 @@ func TestFilterVGsByTag_Empty(t *testing.T) {
 	result := FilterVGsByTag(nil, internal.LVMTags)
 	assert.Empty(t, result)
 }
+
+func TestIsLVWriteProtected(t *testing.T) {
+	for _, tc := range []struct {
+		attr string
+		want bool
+	}{
+		{"Vri-a-tz--", true}, {"Vwi-a-tz--", false}, {"VRi-a-tz--", false}, {"", false}, {"V", false},
+	} {
+		t.Run(tc.attr, func(t *testing.T) { assert.Equal(t, tc.want, IsLVWriteProtected(tc.attr)) })
+	}
+}

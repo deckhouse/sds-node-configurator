@@ -32,7 +32,7 @@ import (
 
 // thinLVG has the thin pool tp0 on the node; inSpec tells whether the spec lists it.
 func thinLVG(name, nodeName string, inSpec bool, available int64) *snc.LVMVolumeGroup {
-	lvg := readyLVGOnNodeWithThinPool(name, nodeName, hundredGiB-available, available)
+	lvg := readyLVGOnNodeWithThinPoolSpace(name, nodeName, hundredGiB-available, available)
 	if !inSpec {
 		lvg.Spec.ThinPools = []snc.LVMVolumeGroupThinPoolSpec{{Name: "another"}}
 	}

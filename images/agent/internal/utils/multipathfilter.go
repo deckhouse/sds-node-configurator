@@ -49,8 +49,11 @@ limitations under the License.
 package utils
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -59,6 +62,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/deckhouse/sds-common-lib/logger"
@@ -84,11 +88,16 @@ const (
 	// device-mapper device for its status, not only the multipath maps, and a
 	// device can make it wait: a thin pool commits its metadata to answer unless
 	// asked with --noflush (multipathStatusArgs), and even with it the answer
-	// waits for a commit already in progress. The deadline kills nsenter, not
-	// the dmsetup it started: a dmsetup that outlives it keeps the output pipe
-	// open, and the scan waits until it exits.
+	// waits for a commit already in progress. A stuck answer must not stall the
+	// scan that is about to decide the filter, so the report is abandoned at this
+	// bound (multipathStatusOutput) and the filter is built without it.
 	multipathStatusTimeout = 10 * time.Second
 )
+
+// multipathStatusWaitDelay is how long the report waits for its output pipe to
+// close after the deadline has killed the process it started. A variable so
+// tests can shorten the wait.
+var multipathStatusWaitDelay = time.Second
 
 // sysBlockPath is a variable so tests can point the scan at a fake tree.
 var sysBlockPath = "/sys/block"
@@ -100,7 +109,62 @@ var multipathStatus = func() ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), multipathStatusTimeout)
 	defer cancel()
 
-	return exec.CommandContext(ctx, internal.NSENTERCmd, multipathStatusArgs()...).Output()
+	return multipathStatusOutput(exec.CommandContext(ctx, internal.NSENTERCmd, multipathStatusArgs()...))
+}
+
+// errMultipathStatusStillRunning is the answer of multipathStatusOutput while
+// a report it gave up on earlier is still running.
+var errMultipathStatusStillRunning = errors.New("the previous multipath status report is still running")
+
+// multipathStatusRunning is set while a report started by
+// multipathStatusOutput, or a process it left behind, still runs.
+var multipathStatusRunning atomic.Bool
+
+// multipathStatusOutput runs cmd and gives up on its output soon after the
+// context ends. The context kills nsenter, but a dmsetup stuck in the kernel
+// outlives it and keeps the pipe open, and Output would wait for that pipe to
+// close, holding the scan pass for as long as dmsetup lives. dmsetup is left to
+// exit on its own; what it wrote by the deadline is discarded with the error.
+//
+// A dmsetup left behind is stuck on a lock in the kernel, and a new one would
+// get stuck on the same lock: one more process for every scan pass, which comes
+// every few seconds. So while a report started earlier still runs, cmd is not
+// started at all, and the call fails with errMultipathStatusStillRunning; the
+// scan then goes without the report, as when the report fails. Whether it
+// still runs is told by a pipe given to the command as its standard error,
+// which dmsetup inherits through nsenter: its read end sees the end of the
+// stream only once every process holding it has exited, and a goroutine waits
+// for that.
+func multipathStatusOutput(cmd *exec.Cmd) ([]byte, error) {
+	if !multipathStatusRunning.CompareAndSwap(false, true) {
+		return nil, errMultipathStatusStillRunning
+	}
+	exited, holder, err := os.Pipe()
+	if err != nil {
+		multipathStatusRunning.Store(false)
+		return nil, err
+	}
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = holder
+	cmd.WaitDelay = multipathStatusWaitDelay
+	if err := cmd.Start(); err != nil {
+		_ = holder.Close()
+		_ = exited.Close()
+		multipathStatusRunning.Store(false)
+		return nil, err
+	}
+	// Only the command and what it starts hold the write end now.
+	_ = holder.Close()
+	go func() {
+		_, _ = io.Copy(io.Discard, exited)
+		_ = exited.Close()
+		multipathStatusRunning.Store(false)
+	}()
+	if err := cmd.Wait(); err != nil {
+		return nil, err
+	}
+	return stdout.Bytes(), nil
 }
 
 // multipathStatusArgs carries --noflush because dmsetup asks every
@@ -127,6 +191,37 @@ var unreadableMaps struct {
 	// reference: a scan builds a new slice rather than mutating the cached one.
 	announced        bool
 	announcedDevices []string
+	// statusHeldBack is whether the log has said that the status report is
+	// held back by one left running (announceHeldBackStatus).
+	statusHeldBack bool
+
+	// withoutActivePath names the maps the last status report read found with
+	// no active path, less those sysfs no longer has. A scan that cannot read
+	// the report keeps these maps in the set (scanUnreadableMultipathDevices).
+	withoutActivePath map[string]struct{}
+
+	// observer is told the number of maps in the set after every rebuild
+	// (SetUnreadableMultipathMapsObserver).
+	observer func(count int)
+}
+
+// SetUnreadableMultipathMapsObserver installs the function told the number of
+// maps in the set each time the set is rebuilt: by a pass of the scanner, by
+// the periodic refresh (RefreshUnreadableMultipathDevicesEvery), or by a caller
+// that found the cached set older than unreadableMapsTTL. As it is installed,
+// it is told the current number, which publishes the series from the start.
+//
+// It is the only one told the number, and is told under the lock of the set: a
+// number read without that lock and written after it could overwrite the
+// number of a rebuild in between, and stand until the next rebuild.
+func SetUnreadableMultipathMapsObserver(observer func(count int)) {
+	unreadableMaps.mu.Lock()
+	defer unreadableMaps.mu.Unlock()
+
+	unreadableMaps.observer = observer
+	if observer != nil {
+		observer(CountUnreadableMultipathMaps(unreadableMaps.devices))
+	}
 }
 
 // UnreadableMultipathDevices returns the device paths of multipath maps that
@@ -138,7 +233,10 @@ var unreadableMaps struct {
 // the behaviour before this filter existed, and failing the whole LVM command
 // because one sysfs entry disappeared mid-scan would be a worse trade. The same
 // goes for a status report the host could not produce: the scan then falls back
-// to what sysfs alone can tell.
+// to sysfs and to the last report it did read: a map that report found with no
+// active path stays in the set while it exists, until a report read again says
+// otherwise, and the maps with no slaves left are told by sysfs as always. A
+// map whose every path fails while no report can be read is not told apart.
 func UnreadableMultipathDevices() []string {
 	unreadableMaps.mu.Lock()
 	defer unreadableMaps.mu.Unlock()
@@ -147,11 +245,24 @@ func UnreadableMultipathDevices() []string {
 		return unreadableMaps.devices
 	}
 
-	devices := scanUnreadableMultipathDevices()
-	unreadableMaps.devices = devices
-	unreadableMaps.refreshed = time.Now()
+	_ = rebuildUnreadableMultipathDevices()
 
-	return devices
+	return unreadableMaps.devices
+}
+
+// rebuildUnreadableMultipathDevices scans the maps again, keeps the result as
+// the set and tells the observer its size. It returns the error of the status
+// report when the scan went without it. The caller holds unreadableMaps.mu.
+func rebuildUnreadableMultipathDevices() error {
+	devices, withoutActivePath, statusErr := scanUnreadableMultipathDevices(unreadableMaps.withoutActivePath)
+	unreadableMaps.devices = devices
+	unreadableMaps.withoutActivePath = withoutActivePath
+	unreadableMaps.refreshed = time.Now()
+	if unreadableMaps.observer != nil {
+		unreadableMaps.observer(CountUnreadableMultipathMaps(unreadableMaps.devices))
+	}
+
+	return statusErr
 }
 
 // RefreshUnreadableMultipathDevices rebuilds the set now, whatever its age, and
@@ -159,14 +270,15 @@ func UnreadableMultipathDevices() []string {
 // lvm over every device on the node, and a map that lost its last path since
 // the cache was filled is exactly the one that pass must not open. The TTL
 // stays for the other callers, which run between passes and cannot afford a
-// scan each.
+// scan each. RefreshUnreadableMultipathDevicesEvery calls it as well, so that
+// the set is announced without a pass of the scanner.
 func RefreshUnreadableMultipathDevices(log logger.Logger) []string {
 	unreadableMaps.mu.Lock()
 	defer unreadableMaps.mu.Unlock()
 
-	unreadableMaps.devices = scanUnreadableMultipathDevices()
-	unreadableMaps.refreshed = time.Now()
+	statusErr := rebuildUnreadableMultipathDevices()
 	announceUnreadableMaps(log)
+	announceHeldBackStatus(log, statusErr)
 
 	return unreadableMaps.devices
 }
@@ -194,6 +306,25 @@ func announceUnreadableMaps(log logger.Logger) {
 
 	unreadableMaps.announced = true
 	unreadableMaps.announcedDevices = unreadableMaps.devices
+}
+
+// announceHeldBackStatus says when the status report starts to be held back by
+// one left running (multipathStatusOutput) and when it is read again, once
+// each: while it is held back, the scan tells the maps with no paths left and
+// keeps those the last report read found with no active path, but does not
+// tell a map whose every path fails meanwhile, and a line per pass would say
+// the same thing every few seconds.
+func announceHeldBackStatus(log logger.Logger, statusErr error) {
+	held := errors.Is(statusErr, errMultipathStatusStillRunning)
+	if held == unreadableMaps.statusHeldBack {
+		return
+	}
+	unreadableMaps.statusHeldBack = held
+	if held {
+		log.Warn("dmsetup status of an earlier lvm scan pass is still running, likely stuck in the kernel; until it exits no new one is started, and the scan keeps out of lvm the multipath maps with no paths left and those the last status read found with every path failed, but not a map whose every path fails meanwhile")
+		return
+	}
+	log.Info("the multipath status report is read again: the dmsetup status left running has exited")
 }
 
 // CountUnreadableMultipathMaps counts the maps in a set returned by
@@ -229,18 +360,36 @@ func ResetUnreadableMultipathCache() {
 	unreadableMaps.refreshed = time.Time{}
 	unreadableMaps.announced = false
 	unreadableMaps.announcedDevices = nil
+	unreadableMaps.statusHeldBack = false
+	unreadableMaps.withoutActivePath = nil
 }
 
-func scanUnreadableMultipathDevices() []string {
+// scanUnreadableMultipathDevices returns the unreadable maps, the names of the
+// maps on the node that have no active path by the last status report read,
+// and the error of the status report when the scan went without it.
+//
+// Without the report, the maps with no active path are taken from
+// lastWithoutActivePath, the names the previous scan returned: a map whose
+// every path has failed still lists its slaves, and dropping it from the set
+// only because its state could not be read now would let the next lvm command
+// open it and block there. A name is returned only while sysfs has a multipath
+// map under it, so a map a scan finds removed leaves the set, and one created
+// later under the same name is judged by the next report read rather than by
+// the state of its predecessor. A map removed and created again between two
+// scans is not told from its predecessor, and stays in the set until a report
+// is read.
+func scanUnreadableMultipathDevices(lastWithoutActivePath map[string]struct{}) ([]string, map[string]struct{}, error) {
 	entries, err := os.ReadDir(sysBlockPath)
 	if err != nil {
-		return nil
+		return nil, lastWithoutActivePath, nil
 	}
 
-	withoutActivePath := map[string]struct{}{}
-	if report, err := multipathStatus(); err == nil {
+	withoutActivePath := lastWithoutActivePath
+	report, statusErr := multipathStatus()
+	if statusErr == nil {
 		withoutActivePath = mapsWithoutActivePath(report)
 	}
+	kept := map[string]struct{}{}
 
 	out := make([]string, 0)
 	for _, e := range entries {
@@ -259,11 +408,15 @@ func scanUnreadableMultipathDevices() []string {
 			mapName = strings.TrimSpace(string(raw))
 		}
 
+		_, noActivePath := withoutActivePath[mapName]
+		if noActivePath {
+			kept[mapName] = struct{}{}
+		}
+
 		slaves, err := os.ReadDir(filepath.Join(sysBlockPath, name, "slaves"))
 		if err != nil {
 			continue
 		}
-		_, noActivePath := withoutActivePath[mapName]
 		if len(slaves) > 0 && !noActivePath {
 			continue
 		}
@@ -280,7 +433,7 @@ func scanUnreadableMultipathDevices() []string {
 
 	sort.Strings(out)
 
-	return out
+	return out, kept, statusErr
 }
 
 // mapsWithoutActivePath reads the multipath target's status report and returns

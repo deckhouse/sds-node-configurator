@@ -21,8 +21,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
-	"sync/atomic"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -30,127 +28,58 @@ import (
 	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoollock"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
-var ErrNotEnoughSpace = errors.New("not enough space")
+// LockWait, ErrBusy and Locks live in thinpoollock; see its package comment.
+const LockWait = thinpoollock.LockWait
+
+var (
+	ErrBusy           = thinpoollock.ErrBusy
+	ErrNotEnoughSpace = errors.New("not enough space")
+)
+
+// Locks is thinpoollock.Locks: one set is shared by every reconciler that runs
+// LVM commands on a thin pool.
+type Locks = thinpoollock.Locks
 
 type LVLister interface {
-	GetVGLVs(vgName string) ([]internal.LVData, string, bytes.Buffer, error)
+	GetVGLogicalVolumes(ctx context.Context, vgName string) ([]internal.LVData, string, bytes.Buffer, error)
 }
 
-// PotentialSource tells the size the data of a thin pool can reach by growing
-// an OnDemand file device (ondemand.Grower); ok is false for any other pool.
-type PotentialSource interface {
-	PotentialDataBytes(vgName, poolName string) (int64, bool)
+type Charge func(lv internal.LVData) int64
+
+// UnlockAfter is thinpoollock.UnlockAfter.
+func UnlockAfter(commandDone func(string) <-chan struct{}, key string, unlock func()) {
+	thinpoollock.UnlockAfter(commandDone, key, unlock)
 }
 
-type key struct {
-	vgName, poolName string
-}
-
-type entry struct {
-	held chan struct{}
-	refs int
-}
-
-type Locks struct {
-	mu    sync.Mutex
-	locks map[key]*entry
-
-	// potentials is the PotentialSource the agent's Grower registers.
-	potentials atomic.Pointer[PotentialSource]
-}
-
-// SetPotentialSource registers where the potential sizes of OnDemand thin pools
-// come from. Everything that shares these locks shares the source.
-func (l *Locks) SetPotentialSource(src PotentialSource) {
-	l.potentials.Store(&src)
-}
-
-// PotentialDataBytes implements PotentialSource for whoever holds the locks; a
-// nil Locks or no source registered reports no pool.
-func (l *Locks) PotentialDataBytes(vgName, poolName string) (int64, bool) {
-	if l == nil {
-		return 0, false
-	}
-	src := l.potentials.Load()
-	if src == nil || *src == nil {
-		return 0, false
-	}
-	return (*src).PotentialDataBytes(vgName, poolName)
-}
-
-// Lock waits for the thin pool. The one who had it may have left an LVM command running,
-// so ErrLVMChangePending is returned then: the size of the pool is not known yet.
-func (l *Locks) Lock(ctx context.Context, vgName, poolName string) (func(), error) {
-	k := key{vgName: vgName, poolName: poolName}
-
-	l.mu.Lock()
-	if l.locks == nil {
-		l.locks = make(map[key]*entry)
-	}
-	e, ok := l.locks[k]
-	if !ok {
-		e = &entry{held: make(chan struct{}, 1)}
-		l.locks[k] = e
-	}
-	e.refs++
-	l.mu.Unlock()
-
-	select {
-	case e.held <- struct{}{}:
-	case <-ctx.Done():
-		l.forget(k, e)
-		return nil, fmt.Errorf("unable to lock thin pool %s in VG %s: %w", poolName, vgName, ctx.Err())
-	}
-
-	var once sync.Once
-	unlock := func() {
-		once.Do(func() {
-			<-e.held
-			l.forget(k, e)
-		})
-	}
-	if err := utils.LVMChangePending(vgName); err != nil {
-		unlock()
-		return nil, err
-	}
-	return unlock, nil
-}
-
-func (l *Locks) forget(k key, e *entry) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	e.refs--
-	if e.refs == 0 {
-		delete(l.locks, k)
+func MeasuredCharge(pass thinpoolusage.Pass) Charge {
+	return func(lv internal.LVData) int64 {
+		if charge, err := utils.ThinVolumeCharge(pass, lv); err == nil {
+			return int64(charge)
+		}
+		return lv.LVSize.Value()
 	}
 }
 
-func (l *Locks) Len() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	return len(l.locks)
+func CheckSpace(ctx context.Context, log logger.Logger, lister LVLister, lvg *v1alpha1.LVMVolumeGroup, poolName, lvName, sourceLVName string, size resource.Quantity, charge Charge, potentials thinpoollock.PotentialSource) error {
+	_, err := CheckSpaceAndList(ctx, log, lister, lvg, poolName, lvName, sourceLVName, size, charge, potentials)
+	return err
 }
 
-func (l *Locks) Refs(vgName, poolName string) int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	e, ok := l.locks[key{vgName: vgName, poolName: poolName}]
-	if !ok {
-		return 0
+// CheckSpaceAndList is CheckSpace that also returns the logical volumes of the
+// Volume Group it counted the space on, as lvs listed them, whenever lvs
+// answered. A caller that holds the lock of the pool checks the volumes it is
+// about to act on against this listing: it is the latest one LVM gave under the
+// lock, while the cache of the scanner may lag behind it.
+func CheckSpaceAndList(ctx context.Context, log logger.Logger, lister LVLister, lvg *v1alpha1.LVMVolumeGroup, poolName, lvName, sourceLVName string, size resource.Quantity, charge Charge, potentials thinpoollock.PotentialSource) ([]internal.LVData, error) {
+	if charge == nil {
+		charge = func(lv internal.LVData) int64 { return lv.LVSize.Value() }
 	}
-	return e.refs
-}
 
-// For a thin pool that grows with an OnDemand file device the limit is computed
-// from the larger of its current size and the size it can reach (potentials,
-// which may be nil).
-func CheckSpace(log logger.Logger, lister LVLister, potentials PotentialSource, lvg *v1alpha1.LVMVolumeGroup, poolName, lvName, sourceLVName string, size resource.Quantity) error {
 	var pool *v1alpha1.LVMVolumeGroupThinPoolStatus
 	for i := range lvg.Status.ThinPools {
 		if lvg.Status.ThinPools[i].Name == poolName {
@@ -159,23 +88,24 @@ func CheckSpace(log logger.Logger, lister LVLister, potentials PotentialSource, 
 		}
 	}
 	if pool == nil {
-		return fmt.Errorf("thin pool %s is not found in the status of the LVMVolumeGroup %s", poolName, lvg.Name)
+		return nil, fmt.Errorf("thin pool %s is not found in the status of the LVMVolumeGroup %s", poolName, lvg.Name)
 	}
 
 	vgName := lvg.Spec.ActualVGNameOnTheNode
 	for _, condition := range lvg.Status.Conditions {
 		if condition.Type == internal.TypeVGReady && condition.Status == metav1.ConditionFalse &&
 			(condition.Reason == internal.ReasonScanFailed || condition.Reason == internal.ReasonNodeNotDescribed) {
-			return fmt.Errorf("cannot allocate space in thin pool %s: VG %s is not ready (%s)", poolName, vgName, condition.Reason)
+			return nil, fmt.Errorf("cannot allocate space in thin pool %s: VG %s is not ready (%s)", poolName, vgName, condition.Reason)
 		}
 	}
-	lvs, cmd, _, err := lister.GetVGLVs(vgName)
+	lvs, cmd, _, err := lister.GetVGLogicalVolumes(ctx, vgName)
 	log.Debug(fmt.Sprintf("ran cmd: %s", cmd))
 	if err != nil {
-		return fmt.Errorf("unable to count the space allocated in thin pool %s of VG %s: %w", poolName, vgName, err)
+		return nil, fmt.Errorf("unable to count the space allocated in thin pool %s of VG %s: %w", poolName, vgName, err)
 	}
 
 	poolSize := pool.ActualSize
+	var vgUUID string
 	var allocated, current, sourceSize int64
 	for _, lv := range lvs {
 		if lv.VGName != vgName {
@@ -184,37 +114,39 @@ func CheckSpace(log logger.Logger, lister LVLister, potentials PotentialSource, 
 		// The phase can lag behind a device loss. A healthy pool in a
 		// partial VG can serve I/O but must not accept new allocations.
 		if utils.IsVGPartial(lv.VGAttr) {
-			return fmt.Errorf("cannot allocate space in thin pool %s: VG %s is partial", poolName, vgName)
+			return lvs, fmt.Errorf("cannot allocate space in thin pool %s: VG %s is partial", poolName, vgName)
 		}
 		if lv.LVName == poolName && utils.IsLVThinPool(lv.LVAttr) {
 			poolSize = lv.LVSize
+			vgUUID = lv.VGUuid
 		}
 		if sourceLVName != "" && lv.LVName == sourceLVName {
 			sourceSize = lv.LVSize.Value()
 		}
 		if lv.PoolName == poolName {
-			allocated += lv.LVSize.Value()
+			c := charge(lv)
+			allocated += c
 			if lv.LVName == lvName {
-				current = lv.LVSize.Value()
+				current = c
 			}
 		}
 	}
 
-	if potentials != nil {
-		if potential, ok := potentials.PotentialDataBytes(vgName, poolName); ok && potential > poolSize.Value() {
+	if potentials != nil && vgUUID != "" && vgUUID == lvg.Status.VGUuid {
+		if potential, ok := potentials.PotentialDataBytes(vgName, poolName, vgUUID); ok && potential > poolSize.Value() {
 			poolSize = *resource.NewQuantity(potential, resource.BinarySI)
 		}
 	}
 
 	limit, err := utils.GetThinPoolSpaceWithAllocationLimit(poolSize, pool.AllocationLimit)
 	if err != nil {
-		return fmt.Errorf("unable to apply allocationLimit %q of thin pool %s: %w", pool.AllocationLimit, poolName, err)
+		return lvs, fmt.Errorf("unable to apply allocationLimit %q of thin pool %s: %w", pool.AllocationLimit, poolName, err)
 	}
 
 	needed := max(size.Value(), sourceSize) - current
 	left := limit.Value() - allocated
 	if needed > 0 && left < needed {
-		return fmt.Errorf(
+		return lvs, fmt.Errorf(
 			"%w: thin pool %s of VG %s has %s allocated out of %s allowed by allocationLimit %s (pool size %s), %s left, %s requested",
 			ErrNotEnoughSpace,
 			poolName,
@@ -228,5 +160,5 @@ func CheckSpace(log logger.Logger, lister LVLister, potentials PotentialSource, 
 		)
 	}
 
-	return nil
+	return lvs, nil
 }

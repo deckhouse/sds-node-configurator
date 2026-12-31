@@ -52,6 +52,7 @@ func newTestScheduler(cl client.Client, c *cache.Cache) *scheduler {
 		log:            log,
 		cache:          c,
 		defaultDivisor: 1.0,
+		replicas:       testReplicaReader(),
 	}
 }
 
@@ -77,6 +78,7 @@ func readyLVGWithThinPool(name string, tpAllocated, tpAvailable int64) *snc.LVMV
 			ThinPools: []snc.LVMVolumeGroupThinPoolStatus{
 				{
 					Name:           "tp0",
+					Ready:          true,
 					AllocatedSize:  *resource.NewQuantity(tpAllocated, resource.BinarySI),
 					AvailableSpace: *resource.NewQuantity(tpAvailable, resource.BinarySI),
 				},
@@ -166,7 +168,7 @@ func thinFailedLLVOnDisk(name, specSize string, actualSize int64) *snc.LVMLogica
 }
 
 func newFakeClient(objects ...client.Object) client.Client {
-	return fake.NewClientBuilder().
+	return withReplicaIndex(fake.NewClientBuilder().WithRESTMapper(testRESTMapper())).
 		WithScheme(scheme.Scheme).
 		WithObjects(objects...).
 		WithIndex(&snc.LVMLogicalVolume{}, IndexFieldLLVLVGName, func(obj client.Object) []string {
@@ -338,6 +340,7 @@ func readyLVGOnNodesWithThinPool(name string, nodeNames []string, tpAllocated, t
 			ThinPools: []snc.LVMVolumeGroupThinPoolStatus{
 				{
 					Name:           "tp0",
+					Ready:          true,
 					AllocatedSize:  *resource.NewQuantity(tpAllocated, resource.BinarySI),
 					AvailableSpace: *resource.NewQuantity(tpAvailable, resource.BinarySI),
 				},
@@ -346,7 +349,7 @@ func readyLVGOnNodesWithThinPool(name string, nodeNames []string, tpAllocated, t
 	}
 }
 
-func readyLVGOnNodeWithThinPool(name, nodeName string, tpAllocated, tpAvailable int64) *snc.LVMVolumeGroup {
+func readyLVGOnNodeWithThinPool(name, nodeName string) *snc.LVMVolumeGroup {
 	return &snc.LVMVolumeGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec:       snc.LVMVolumeGroupSpec{ThinPools: []snc.LVMVolumeGroupThinPoolSpec{{Name: "tp0"}}},
@@ -360,8 +363,9 @@ func readyLVGOnNodeWithThinPool(name, nodeName string, tpAllocated, tpAvailable 
 			ThinPools: []snc.LVMVolumeGroupThinPoolStatus{
 				{
 					Name:           "tp0",
-					AllocatedSize:  *resource.NewQuantity(tpAllocated, resource.BinarySI),
-					AvailableSpace: *resource.NewQuantity(tpAvailable, resource.BinarySI),
+					Ready:          true,
+					AllocatedSize:  *resource.NewQuantity(tenGiB, resource.BinarySI),
+					AvailableSpace: *resource.NewQuantity(hundredGiB, resource.BinarySI),
 				},
 			},
 		},

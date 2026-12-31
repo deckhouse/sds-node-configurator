@@ -376,7 +376,7 @@ func TestCommands(t *testing.T) {
 }
 
 func TestPartialVGReportFields(t *testing.T) {
-	for _, field := range []string{"data_lv", "metadata_lv", "lv_parent", "vg_attr"} {
+	for _, field := range []string{"data_lv", "metadata_lv", "lv_parent", "vg_attr", "origin_uuid"} {
 		assert.Contains(t, strings.Split(allLVsArgs()[2], ","), field)
 	}
 	assert.Contains(t, strings.Split(vgLVsArgs("vg")[2], ","), "vg_attr")
@@ -394,18 +394,17 @@ func TestPartialVGReportFields(t *testing.T) {
 //
 //  2. the empty-args branch is preserved verbatim: no --config is
 //     injected and the resulting argv is identical to the legacy
-//     nsenter+lvm prefix. This guards against regressions for
-//     diagnostic invocations like `lvm version`;
+//     nsenter+lvm prefix;
 //
 //  3. the original args[1:] tail is preserved without reordering.
 //
 // The expected argv always begins with the fixed nsenter prefix
-// nsentrerExpendedArgs emits ("-t 1 -m -u -i -n -p -- internal.LVMCmd"),
-// so the test simply rebuilds the full slice and
+// nsentrerExpendedArgs emits ("-t 1 -m -u -i -n -p --" and
+// internal.LVMCmd), so the test simply rebuilds the full slice and
 // compares with assert.Equal — any future drift in either the prefix
 // or the --config placement fails loudly with a readable diff.
 func TestLvmStaticExtendedArgs(t *testing.T) {
-	configValue := internal.LVMGlobalFilter + " " + internal.LVMScanLVs + " " + internal.LVMArchiveRetention + " " + internal.LVMThinTools
+	configValue := internal.LVMGlobalFilter + " " + internal.LVMScanLVs + " " + internal.LVMArchiveRetention + " " + internal.LVMThinTools + " " + internal.LVMLogFormat
 	prefix := []string{"-t", "1", "-m", "-u", "-i", "-n", "-p", "--", internal.LVMCmd}
 
 	tests := []struct {
@@ -532,8 +531,8 @@ func TestLVMCommandKeepsModuleLVM(t *testing.T) {
 	args := []string{"lvs", "-o", "lv_name,vg_name", "--reportformat", "json"}
 
 	for name, cmd := range map[string]*exec.Cmd{
-		"without_context": lvmCommand(args),
-		"with_context":    lvmCommandContext(context.Background(), args),
+		"without_context": lvmCmd(args),
+		"with_context":    lvmCmdContext(context.Background(), args),
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, internal.NSENTERCmd, cmd.Path)
@@ -547,7 +546,7 @@ func TestLVMCommandKeepsModuleLVM(t *testing.T) {
 func TestModuleLVMRunsOnlyThroughLVMCommand(t *testing.T) {
 	allowedCallers := map[string]map[string]bool{
 		"LVMCmd":                {"lvmStaticExtendedArgs": true},
-		"lvmStaticExtendedArgs": {"lvmCommand": true, "lvmCommandContext": true},
+		"lvmStaticExtendedArgs": {"newLVMCommand": true},
 	}
 
 	agentRoot := filepath.Join("..", "..")
@@ -919,7 +918,13 @@ func TestVGCreateArgs(t *testing.T) {
 func TestLVChangeDelTagArgs(t *testing.T) {
 	assert.Equal(t,
 		[]string{"lvchange", "/dev/vg-data/linstor-thinpool", "--deltag", "linstor-pool"},
-		lvChangeDelTagArgs("vg-data", "linstor-thinpool", "linstor-pool"))
+		lvChangeDelTagArgs(internal.LVData{VGName: "vg-data", LVName: "linstor-thinpool"}, "linstor-pool"))
+	tag := CloneUIDTag("uid")
+	lv := internal.LVData{VGName: "vg", LVName: "lv", LVUuid: "uuid", LvTags: tag}
+	assert.Equal(t, []string{"lvchange", "--deltag", tag, "-S", `lv_name="lv" && lv_uuid="uuid" && lv_tags=["storage.deckhouse.io/cloneUID=uid"]`, "vg"}, lvChangeDelTagArgs(lv, tag))
+	lv.LVUuid = ""
+	_, err := NewCommands().LVChangeDelTag(t.Context(), lv, tag)
+	assert.Error(t, err)
 }
 
 func TestThinSnapshotArgs(t *testing.T) {
@@ -930,6 +935,7 @@ func TestThinSnapshotArgs(t *testing.T) {
 	}, got)
 	assert.NotContains(t, got, "-s")
 	assert.NotContains(t, got, "--snapshot")
+	assert.NotContains(t, got, "--permission", "the shared builder must not choose snapshot or clone access")
 
 	assert.Equal(t, []string{
 		"lvcreate", "--type", "thin", "-ay", "-kn", "-n", "pvc-2", "vg-data/snap-1", "-y",
@@ -1173,4 +1179,37 @@ func TestObjectDiagnosticsDropsNodeWideWarnings(t *testing.T) {
 		assert.NotEmpty(t, filter(quoting),
 			"a line embedding the warning is a diagnostic of its own")
 	})
+}
+
+func TestSnapshotAndClonePermissions(t *testing.T) {
+	var args []string
+	c := commands{newCommand: func(_ string, argv ...string) *exec.Cmd {
+		args = argv
+		return exec.Command("sh", "-c", "exit 0")
+	}}
+	for _, tc := range []struct {
+		name, permission string
+		run              func() (string, error)
+	}{
+		{"snapshot", "r", func() (string, error) {
+			return c.CreateThinLogicalVolumeSnapshot(context.Background(), "snap-1", "vg-data", "pvc-1", []string{"managed=true"})
+		}},
+		{"clone", "rw", func() (string, error) {
+			return c.CreateThinLogicalVolumeFromSource(context.Background(), "pvc-2", "vg-data", "snap-1", nil)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tc.run()
+			assert.NoError(t, err)
+			var permissions []string
+			for i, arg := range args {
+				if arg == "--permission" && i+1 < len(args) {
+					permissions = append(permissions, args[i+1])
+				}
+			}
+			assert.Equal(t, []string{tc.permission}, permissions)
+			assert.NotContains(t, args, "-s")
+			assert.NotContains(t, args, "--snapshot")
+		})
+	}
 }

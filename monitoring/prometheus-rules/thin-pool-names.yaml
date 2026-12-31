@@ -1,0 +1,14 @@
+- name: kubernetes.sds_node_configurator.thin_pool_names
+  rules:
+    - alert: D8SdsNodeConfiguratorThinPoolDuplicateNames
+      expr: max by (kind, name) (sds_node_configurator_thin_pool_duplicate_names) == 1
+      for: 5m
+      labels:
+        severity_level: "7"
+        tier: cluster
+      annotations:
+        summary: '{{ $labels.kind }} {{ $labels.name }} repeats a thin pool name'
+        description: |
+          {{ $labels.kind }} `{{ $labels.name }}` lists a thin pool name more than once in `spec.thinPools` (for an LVMVolumeGroupSet, in `spec.lvmVolumeGroupTemplate.thinPools`). The object keeps working and can still be edited, but the webhook refuses a user request to create an object with a repeated pool name: if this object is deleted and created again, or restored from a backup, the request is refused.
+
+          Remove the repeated pool name from the object: keep one entry per thin pool. For an LVMVolumeGroup of an LVMVolumeGroupSet (the set lists it in `status.createdLVMVolumeGroups`), remove it in the set's `spec.lvmVolumeGroupTemplate.thinPools` first: while the node of such an LVMVolumeGroup matches the set's `nodeSelector`, the controller keeps its thin pools in line with the template and would write the repeated name back. An LVMVolumeGroup of the set whose node no longer matches the selector does not follow the template: if the alert keeps firing for it once the template is fixed, remove the repeated name in that LVMVolumeGroup itself, or put its node back under the selector.

@@ -57,7 +57,8 @@ spec:
                 description: |-
                   Name of the volume snapshot on the node.
                   Optional: if omitted or empty, the agent uses the LLVS object name
-                  (`metadata.name`). Once set to a non-empty value, the field is immutable.
+                  (`metadata.name`). The value is fixed at creation, including when omitted:
+                  it cannot be added, removed or changed later. Omitted and empty are equivalent.
                   The name the agent uses, this field or `metadata.name`, must be a valid LVM logical volume name: up to 127 characters from a-z, A-Z, 0-9, +, _, . and -, not starting with a hyphen or with snapshot or pvmove, not `.` or `..`, and not containing a suffix LVM reserves for its internal volumes, such as _tdata or _tmeta.
                 maxLength: 127
                 type: string
@@ -88,6 +89,12 @@ spec:
             required:
             - lvmLogicalVolumeName
             type: object
+            x-kubernetes-validations:
+            - message: actualSnapshotNameOnTheNode is immutable from creation; omitted
+                and empty values are equivalent.
+              rule: '(has(self.actualSnapshotNameOnTheNode) ? self.actualSnapshotNameOnTheNode
+                : "") == (has(oldSelf.actualSnapshotNameOnTheNode) ? oldSelf.actualSnapshotNameOnTheNode
+                : "")'
           status:
             description: Describes the resource status.
             properties:
@@ -96,9 +103,13 @@ spec:
                 type: string
               actualThinPoolNameOnTheNode:
                 description: |-
-                  Name of the thin pool the snapshot is in, as LVM on the node reports it. A volume
-                  restored from the snapshot is created in this thin pool, whatever its
-                  `spec.thin.poolName` is. Empty until the agent has seen the snapshot in LVM.
+                  Name of the thin pool the snapshot resides in, the pool of the volume it was
+                  created from. Set when the snapshot is admitted and never changed. For a snapshot
+                  created before this field existed, the agent fills it in while the snapshot's
+                  volume is visible on the node; otherwise it remains empty.
+                  To restore this snapshot, set the new LVMLogicalVolume's `spec.thin.poolName`
+                  to the snapshot's pool. If it differs, the agent sets the volume's phase
+                  to `Failed` and names both pools in `status.reason`.
                 type: string
               actualVGNameOnTheNode:
                 description: Name of the Volume Group, where the snapshot resides
@@ -106,7 +117,7 @@ spec:
                 type: string
               conditions:
                 description: 'The latest observations of the resource state. Condition
-                  type: `Ready`.'
+                  types: `Ready` and `VolumePresent`.'
                 items:
                   properties:
                     lastTransitionTime:
@@ -144,6 +155,12 @@ spec:
                       description: |-
                         Condition type. `Ready` is `True` once the snapshot is in place, `False`
                         while it is not, and `Unknown` before anything has observed it.
+                        `VolumePresent` reports the presence of a Created snapshot's volume on its node
+                        after the last completed discovery pass: `True`/`Present` when it is found,
+                        `False`/`NotFound` when it is confirmed absent, and `Unknown` when the Volume Group
+                        is absent (`VolumeGroupNotFound`) or partial with the snapshot's pool affected
+                        by a missing disk or unknown (`VolumeGroupPartial`), or ownership is uncertain
+                        (`OwnershipUnknown`). It does not change the phase.
                       maxLength: 316
                       pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
                       type: string
@@ -158,6 +175,13 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              lvUUID:
+                description: |-
+                  LVM UUID (lv_uuid) of the snapshot volume, distinct from the UID of this
+                  resource. Recorded once on creation or when identifying a legacy snapshot,
+                  before adding a missing UID tag or removing the volume. A different UUID
+                  at the same name blocks tagging and removal.
+                type: string
               nodeName:
                 description: Name of the Kubernetes node the snapshot resides in.
                 type: string
@@ -168,6 +192,11 @@ spec:
                   conditions below still describe the previous one.
                 format: int64
                 type: integer
+              originUUID:
+                description: |-
+                  UUID of the source LV saved before lvcreate. The agent verifies the
+                  resulting snapshot's origin_uuid before reporting Created.
+                type: string
               phase:
                 description: |-
                   Current resource's phase.
@@ -175,8 +204,34 @@ spec:
                   Possible values:
 
                   - `Created`: Snapshot was created successfully.
-                  - `Pending`: Snapshot is being created.
-                  - `Failed`: An error occurred while creating the snapshot.
+                  - `Pending`: Snapshot is being created, or waits for a temporary cause to clear:
+                    its source LLV or the LVMVolumeGroup of the source is not found; the LLV is not
+                    the object `sourceRef` names, or it or its LVMVolumeGroup is not at the address
+                    the status records; the startup checks of the agent are not complete; its thin
+                    pool is not discovered, not ready (`ready` of the pool in `status.thinPools` of
+                    the LVMVolumeGroup), not measured, held by another operation of the agent, or its
+                    fresh measurement did not finish in time; the metadata of the pool are short of
+                    what the source maps while the agent extends them, or cannot be extended while the
+                    measurement does not tell whether what the source maps fits in what is free (LVM
+                    prints both as percentages, which leave each known only between two bounds) and the
+                    verdict of the pool is not `CriticalNotExtendable`; the
+                    allocation budget of the
+                    pool, its `allocationLimit`, is short of space for the source; the status of a
+                    snapshot of an earlier version names no thin pool while the agent does not see the
+                    volume of the source; a command creating the snapshot failed.
+                    The agent of the node in `nodeName` retries it for as long as the cause holds,
+                    with no time limit. A snapshot whose node is not written, and cannot be told
+                    because its source or the group of the source is not found, is written once and
+                    is not retried.
+                  - `Failed`: The snapshot is not created and is not retried: admission refused it,
+                    the metadata of its pool being `CriticalNotExtendable`, or not extendable and
+                    short, by the measurement, of the least the source maps; its source is not a thin volume; a logical
+                    volume of the snapshot's name exists without the tags of this snapshot; or the
+                    name is held by a historical logical volume, the record LVM keeps of a removed
+                    thin volume. A snapshot whose creating command may have run fails only once LVM
+                    shows no volume of it. `reason` names the cause.
+                    A snapshot taken later would capture a different moment, so a retry is a new
+                    LVMLogicalVolumeSnapshot.
                 enum:
                 - Created
                 - Pending
@@ -192,6 +247,39 @@ spec:
                 description: Snapshotted Logical Volume size on the node.
                 pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                 x-kubernetes-int-or-string: true
+              sourceRef:
+                description: |-
+                  The LVMLogicalVolume object the snapshot is taken of: its kind, name and UID.
+                  The agent writes it with `nodeName` and `actualVGNameOnTheNode` on the first
+                  pass that reaches the admission of the snapshot, including a pass that leaves
+                  the snapshot `Pending` on a temporary cause, and does not change it afterwards.
+                  Before every step of creation the agent checks that the LLV named by
+                  `spec.lvmLogicalVolumeName` is this object: an LLV recreated under the name is
+                  another object, and the snapshot waits for the one it was admitted for. It
+                  waits as well while the LVMVolumeGroup of the LLV is not at `nodeName` and
+                  `actualVGNameOnTheNode`: a group recreated under its name elsewhere. A snapshot
+                  whose status an agent of an earlier version wrote, admitted or not, gets it from
+                  the agent of its node once the address in its status matches the LLV, and waits
+                  until then.
+                properties:
+                  kind:
+                    description: Kind of the source object, always `LVMLogicalVolume`.
+                    enum:
+                    - LVMLogicalVolume
+                    type: string
+                  name:
+                    description: Name of the source LVMLogicalVolume.
+                    minLength: 1
+                    type: string
+                  uid:
+                    description: UID of the source LVMLogicalVolume object.
+                    minLength: 1
+                    type: string
+                required:
+                - kind
+                - name
+                - uid
+                type: object
               usedSize:
                 anyOf:
                 - type: integer
@@ -200,13 +288,41 @@ spec:
                   Space the snapshot Logical Volume maps on the node when the snapshot is created: its
                   Data% times its size. The snapshot is thin, so this counts the blocks it shares with
                   the origin as well, and it does not grow as the origin is written to. It is not the
-                  space that deleting the snapshot would free.
+                  space that deleting the snapshot would free. The agent omits this field until LVM
+                  reports Data%. A measured zero is published as `0`.
                 pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                 x-kubernetes-int-or-string: true
+              vgUUID:
+                description: |-
+                  UUID of the Volume Group containing the identified snapshot volume.
+                  A missing volume is only confirmed lost in this same, complete group.
+                type: string
             type: object
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: status.sourceRef cannot be changed or removed once set.
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.sourceRef) || (has(self.status)
+            && has(self.status.sourceRef) && self.status.sourceRef == oldSelf.status.sourceRef)'
+        - message: status.nodeName cannot be changed or removed once set.
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.nodeName) || oldSelf.status.nodeName
+            == "" || (has(self.status) && has(self.status.nodeName) && self.status.nodeName
+            == oldSelf.status.nodeName)'
+        - message: status.actualVGNameOnTheNode cannot be changed or removed once
+            set.
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.actualVGNameOnTheNode)
+            || oldSelf.status.actualVGNameOnTheNode == "" || (has(self.status) &&
+            has(self.status.actualVGNameOnTheNode) && self.status.actualVGNameOnTheNode
+            == oldSelf.status.actualVGNameOnTheNode)'
+        - message: status.actualLVNameOnTheNode can be set only together with status.nodeName
+            and status.actualVGNameOnTheNode.
+          rule: '!has(self.status) || !has(self.status.actualLVNameOnTheNode) || self.status.actualLVNameOnTheNode
+            == "" || (has(self.status.nodeName) && self.status.nodeName != "" && has(self.status.actualVGNameOnTheNode)
+            && self.status.actualVGNameOnTheNode != "")'
+        - message: status.sourceRef can be set only together with status.nodeName.
+          rule: '!has(self.status) || !has(self.status.sourceRef) || (has(self.status.nodeName)
+            && self.status.nodeName != "")'
     served: true
     storage: true
     subresources:

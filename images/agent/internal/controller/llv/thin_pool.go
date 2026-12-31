@@ -18,6 +18,7 @@ package llv
 
 import (
 	"context"
+	"fmt"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 
@@ -34,6 +35,37 @@ func (r *Reconciler) lockThinPool(ctx context.Context, llv *v1alpha1.LVMLogicalV
 	return r.thinPools.Lock(ctx, lvg.Spec.ActualVGNameOnTheNode, llv.Spec.Thin.PoolName)
 }
 
-func (r *Reconciler) checkThinPoolSpace(lvg *v1alpha1.LVMVolumeGroup, poolName, lvName, sourceLVName string, size resource.Quantity) error {
-	return thinpoolalloc.CheckSpace(r.log, r.commands, r.thinPools, lvg, poolName, lvName, sourceLVName, size)
+func (r *Reconciler) waitForThinPool(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, phase string) error {
+	reason := fmt.Sprintf("thin pool %s has an operation in progress; waiting", llv.Spec.Thin.PoolName)
+	r.log.Warn(fmt.Sprintf("the LVMLogicalVolume %s waits: %s. Retry in %s", llv.Name, reason, r.cfg.LLVRequeueInterval))
+	return r.llvCl.UpdatePhaseIfNeeded(ctx, llv, phase, reason)
+}
+
+// unlockAfterThinCreate keeps the allocation check exclusive while a detached
+// lvcreate may still allocate. The request returns at its deadline, but another
+// volume of the pool must not spend the same budget before that process exits.
+func (r *Reconciler) unlockAfterThinCreate(llv *v1alpha1.LVMLogicalVolume, lvg *v1alpha1.LVMVolumeGroup, unlock func()) {
+	if llv.Spec.Type != internal.Thin {
+		unlock()
+		return
+	}
+	thinpoolalloc.UnlockAfter(r.commandDone, "lvcreate:"+lvg.Spec.ActualVGNameOnTheNode+"/"+llv.Spec.ActualLVNameOnTheNode, unlock)
+}
+
+// checkThinPoolSpace checks that the pool has room for size and returns the
+// volumes of the group lvs listed for it (thinpoolalloc.CheckSpaceAndList).
+func (r *Reconciler) checkThinPoolSpace(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, poolName, lvName, sourceLVName string, size resource.Quantity) ([]internal.LVData, error) {
+	pass := r.cfg.PoolFigures()
+	return thinpoolalloc.CheckSpaceAndList(ctx, r.log, r.commands, lvg, poolName, lvName, sourceLVName, size, thinpoolalloc.MeasuredCharge(pass), r.thinPools)
+}
+
+// listedVolume returns the volume vgName/lvName of lvs, nil when lvs does not
+// list it.
+func listedVolume(lvs []internal.LVData, vgName, lvName string) *internal.LVData {
+	for i := range lvs {
+		if lvs[i].VGName == vgName && lvs[i].LVName == lvName {
+			return &lvs[i]
+		}
+	}
+	return nil
 }

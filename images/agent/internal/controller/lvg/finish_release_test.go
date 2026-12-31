@@ -36,6 +36,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/controller"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/repository"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
@@ -58,7 +59,7 @@ func (f *releaseFixture) takeOut() {
 // restart makes a new agent that knows only what the API server and the node have.
 func (f *releaseFixture) restart() *events.FakeRecorder {
 	recorder := events.NewFakeRecorder(10)
-	f.r = NewReconciler(f.r.cl, f.r.apiReader.(UncachedReader), logger.NewNop(), monitoring.GetMetrics(""), f.r.sdsCache, f.mc, recorder, f.r.cfg)
+	f.r = NewReconciler(f.r.cl, f.r.apiReader.(UncachedReader), logger.NewNop(), monitoring.GetMetrics(""), f.r.sdsCache, f.mc, recorder, f.r.cfg, NewPoolStatusSource(f.r.sdsCache, &thinpoolusage.Store{}))
 	return recorder
 }
 

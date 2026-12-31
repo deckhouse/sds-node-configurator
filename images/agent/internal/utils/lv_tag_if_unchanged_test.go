@@ -18,6 +18,8 @@ package utils
 
 import (
 	"context"
+	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
@@ -52,4 +54,28 @@ func TestLVChangeAddTagIfUnchanged_NeedsTheUUID(t *testing.T) {
 func TestAllLVsArgs_AskForTheUUID(t *testing.T) {
 	args := allLVsArgs()
 	assert.Contains(t, strings.Split(args[2], ","), "lv_uuid")
+}
+
+func TestRemoveLVRequiresMatchingIdentity(t *testing.T) {
+	lv := internal.LVData{VGName: "vg", LVName: "snap", LVUuid: "original", LvTags: "managed,uid=own"}
+	for _, match := range []bool{false, true} {
+		c := commands{newCommand: func(_ string, args ...string) *exec.Cmd {
+			i := slices.Index(args, "lvremove")
+			require.GreaterOrEqual(t, i, 0)
+			require.Equal(t, []string{"-y", "-S", `lv_name="snap" && lv_uuid="original" && lv_tags=["managed" && "uid=own"]`, "vg"}, args[len(args)-4:])
+			if match {
+				return exec.Command("echo", `Logical volume "snap" successfully removed`)
+			}
+			return exec.Command("true")
+		}}
+		_, err := c.RemoveLVIfUnchanged(t.Context(), lv)
+		if match {
+			require.NoError(t, err)
+		} else {
+			require.Error(t, err)
+		}
+	}
+	lv.LVUuid = ""
+	_, err := NewCommands().RemoveLVIfUnchanged(t.Context(), lv)
+	require.ErrorContains(t, err, "UUID")
 }

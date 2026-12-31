@@ -139,6 +139,16 @@ func TestDecideLVGReadyAndPhase(t *testing.T) {
 			wantReason: "ValidConditionStates",
 		},
 		{
+			name:      "a thin pool reached its address limit",
+			lvg:       lvgWith(falseCond(internal.TypeVGConfigurationApplied, internal.ReasonThinPoolAddressLimit)),
+			wantPhase: v1alpha1.PhaseReady, wantStatus: metav1.ConditionTrue, wantReason: "ValidConditionStates",
+		},
+		{
+			name:      "a dropped thin pool still holds volumes",
+			lvg:       lvgWith(falseCond(internal.TypeVGConfigurationApplied, internal.ReasonThinPoolHasVolumes)),
+			wantPhase: v1alpha1.PhaseReady, wantStatus: metav1.ConditionTrue, wantReason: "ValidConditionStates",
+		},
+		{
 			// A stage that says it has not reached a verdict is not evidence
 			// that the Volume Group is healthy. Reporting Ready here would let
 			// the scheduler place volumes on nobody's word.

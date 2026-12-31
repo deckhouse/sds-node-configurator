@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/deckhouse/sds-common-lib/logger"
+	snc "github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 	"github.com/deckhouse/sds-node-configurator/images/sds-common-scheduler-extender/pkg/consts"
 	srv "github.com/deckhouse/sds-replicated-volume/api/v1alpha1"
 )
@@ -1433,7 +1434,7 @@ func TestFilter_BoundPVCWithoutGrowthIgnoresPoolSpace(t *testing.T) {
 	// A 2Gi pool holding three 1Gi thin volumes, the restored one among them: 1Gi below zero.
 	cl := newFakeClient(
 		testLocalThinSC(scName, "lvg1", "tp0"), pv, bound, pending,
-		readyLVGOnNodeWithThinPool("lvg1", "node-a", 2*oneGiB, 0),
+		readyLVGOnNodeWithThinPoolSpace("lvg1", "node-a", 2*oneGiB, 0),
 		thinLLV("llv-source-1", "tp0", "1Gi", ""),
 		thinLLV("llv-source-2", "tp0", "1Gi", ""),
 		thinLLV(pvName, "tp0", "1Gi", ""),
@@ -1448,6 +1449,13 @@ func TestFilter_BoundPVCWithoutGrowthIgnoresPoolSpace(t *testing.T) {
 	assert.Empty(t, result.FailedNodes)
 
 	result = callFilter(t, s, ExtenderArgs{Pod: podWith("pvc-new"), NodeNames: &nodeNames})
-	assert.Contains(t, result.FailedNodes["node-a"], "does not have enough space for PVC",
+	assert.Contains(t, result.FailedNodes["node-a"], "pool lvg1/tp0: free -1Gi, the Pod's PVCs in it request 1Gi",
 		"a PVC that still needs its volume must keep being checked against the free space")
+}
+
+func readyLVGOnNodeWithThinPoolSpace(name, node string, allocated, available int64) *snc.LVMVolumeGroup {
+	group := readyLVGOnNodeWithThinPool(name, node)
+	group.Status.ThinPools[0].AllocatedSize = *resource.NewQuantity(allocated, resource.BinarySI)
+	group.Status.ThinPools[0].AvailableSpace = *resource.NewQuantity(available, resource.BinarySI)
+	return group
 }

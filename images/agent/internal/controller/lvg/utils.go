@@ -133,7 +133,8 @@ func foreignFinalizers(lvg *v1alpha1.LVMVolumeGroup) []string {
 }
 
 // declaredThinPoolTag is the LVM tag of a thin pool that the LVMVolumeGroup's
-// spec declares.
+// spec declares, the one the lvcreate of the pool carries
+// (utils.Commands.CreateThinPool).
 func declaredThinPoolTag(lvgName string) string {
 	return fmt.Sprintf("%s=%s", internal.LVMVolumeGroupTag, lvgName)
 }

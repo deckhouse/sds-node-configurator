@@ -280,6 +280,24 @@ serviceAccounts:
           - list
           - watch
       - apiGroups:
+          - storage.deckhouse.io
+        resources:
+          - replicatedvolumereplicas
+          - replicatedvolumesnapshots
+        verbs:
+          - get
+          - list
+          - watch
+      - apiGroups:
+          - snapshot.storage.k8s.io
+        resources:
+          - volumesnapshots
+          - volumesnapshotcontents
+        verbs:
+          - get
+          - list
+          - watch
+      - apiGroups:
           - deckhouse.io
         resources:
           - moduleconfigs

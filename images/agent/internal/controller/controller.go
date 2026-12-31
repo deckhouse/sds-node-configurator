@@ -115,6 +115,15 @@ type Reconciler[T client.Object] interface {
 	Reconcile(context.Context, ReconcileRequest[T]) (Result, error)
 }
 
+// Woken is a Reconciler that other workers of the agent ask to reconcile an
+// object outside the events of its watch, for a change the watch does not
+// see. AddReconciler watches its channel as well: an event on it enqueues the
+// object it names, past the predicates of the watch, which judge changes of
+// the object and have none to judge here.
+type Woken[T client.Object] interface {
+	Wakeups() <-chan event.TypedGenericEvent[T]
+}
+
 // DependencyWatcher is a Reconciler whose objects may wait for other resources to
 // appear. The sources it returns put such objects back in the queue.
 type DependencyWatcher interface {
@@ -179,7 +188,7 @@ func AddReconciler[T client.Object](
 
 	obj := reflect.New(t.Elem()).Interface().(T)
 
-	return c.Watch(
+	err = c.Watch(
 		source.Kind(
 			mgr.GetCache(),
 			obj,
@@ -225,6 +234,25 @@ func AddReconciler[T client.Object](
 			},
 		),
 	)
+	if err != nil {
+		return err
+	}
+
+	if wakeups := wakeupSource(reconciler); wakeups != nil {
+		return c.Watch(wakeups)
+	}
+
+	return nil
+}
+
+// wakeupSource is the source of the wakeups of a Woken reconciler, nil for
+// another one.
+func wakeupSource[T client.Object](reconciler Reconciler[T]) source.Source {
+	woken, ok := any(reconciler).(Woken[T])
+	if !ok {
+		return nil
+	}
+	return source.Channel(woken.Wakeups(), &handler.TypedEnqueueRequestForObject[T]{})
 }
 
 func AddDiscoverer(

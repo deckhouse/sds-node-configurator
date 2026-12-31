@@ -17,7 +17,9 @@ limitations under the License.
 package internal
 
 import (
+	"fmt"
 	"slices"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -51,8 +53,8 @@ var progressReasons = []string{
 }
 
 // NewEventRecorder returns the recorder a controller of the agent records the
-// condition transitions of its resources with. The manager offers only the
-// core/v1 recorder at this controller-runtime version.
+// condition transitions of its resources with. The manager's recorder sends
+// events.k8s.io/v1 Events, whose note withNoteLimit keeps within the limit.
 //
 // The shared helper records every move of a condition to False as a Warning,
 // which is right where False means broken. Here False also means "not there
@@ -61,7 +63,50 @@ var progressReasons = []string{
 // recorded. The move out of it still is: a volume that becomes Ready gets its
 // Normal Event, and one that fails gets its Warning.
 func NewEventRecorder(mgr manager.Manager, name string) conditions.EventRecorder {
-	return WithoutProgressEvents(mgr.GetEventRecorder(name))
+	return eventRecorderOver(mgr.GetEventRecorder(name))
+}
+
+// eventRecorderOver is what NewEventRecorder makes of the manager's recorder.
+func eventRecorderOver(rec conditions.EventRecorder) conditions.EventRecorder {
+	return WithoutProgressEvents(withNoteLimit(rec))
+}
+
+// maxEventNoteLen is the longest note, in bytes, the apiserver accepts on an
+// Event created through events.k8s.io/v1, which is how the manager's recorder
+// sends them. A longer one is rejected and the Event is lost.
+const maxEventNoteLen = 1024
+
+// withNoteLimit cuts the note of every Event to maxEventNoteLen. The notes the
+// agent builds itself carry object names and can be longer: the reason of a
+// snapshot deletion that waits on a foreign volume is. The full text stays
+// where the agent reports it besides the Event, in the status or the log.
+func withNoteLimit(rec conditions.EventRecorder) conditions.EventRecorder {
+	if rec == nil {
+		return nil
+	}
+	return noteLimit{rec}
+}
+
+type noteLimit struct{ rec conditions.EventRecorder }
+
+func (l noteLimit) Eventf(regarding, related runtime.Object, eventtype, reason, action, note string, args ...any) {
+	// The note goes on as an argument: formatted already, a % in it must not
+	// be read as a verb a second time.
+	l.rec.Eventf(regarding, related, eventtype, reason, action, "%s", truncateEventNote(fmt.Sprintf(note, args...)))
+}
+
+// truncateEventNote clips msg to maxEventNoteLen bytes without splitting a
+// rune and marks the cut with an ellipsis.
+func truncateEventNote(msg string) string {
+	if len(msg) <= maxEventNoteLen {
+		return msg
+	}
+	const ellipsis = "..."
+	cut := maxEventNoteLen - len(ellipsis)
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut] + ellipsis
 }
 
 // WithoutProgressEvents drops the Warning Events whose reason is one of

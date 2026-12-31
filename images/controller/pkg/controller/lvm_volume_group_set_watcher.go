@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -273,9 +274,7 @@ func setLVGSetFinalizer(ctx context.Context, cl client.Client, lvgSet *v1alpha1.
 	return nil
 }
 
-// shouldLVGSetWatcherReconcileLVGUpdateEvent lets through the changes of an
-// LVMVolumeGroup a set acts on: an edit of its spec, which the set brings back
-// to the template, and a change of its phase, which the set counts.
+// Only desired configuration and readiness phase changes need another pass.
 func shouldLVGSetWatcherReconcileLVGUpdateEvent(oldLVG, newLVG *v1alpha1.LVMVolumeGroup) bool {
 	oldUID, oldMarked := oldLVG.Labels[v1alpha1.LocalStorageClassUIDLabel]
 	newUID, newMarked := newLVG.Labels[v1alpha1.LocalStorageClassUIDLabel]
@@ -321,17 +320,13 @@ func reconcileLVMVolumeGroupSet(ctx context.Context, cl client.Client, lvgReader
 	if err := setLVGSetFinalizer(ctx, cl, lvgSet, true); err != nil {
 		return false, err
 	}
-	// Pending stands for a spec the controller has not acted on yet. The set is
-	// also reconciled on every change of its LVMVolumeGroups, and those passes
-	// must not take it out of Created and back.
-	if lvgSet.Status.Phase == "" || lvgSet.Status.ObservedGeneration != lvgSet.Generation {
-		err := updateLVMVolumeGroupSetPhaseIfNeeded(ctx, cl, lvgReader, recorder, log, lvgSet, v1alpha1.PhasePending, reasonWorkInProgress)
-		if err != nil {
-			return false, err
-		}
-	}
-
+	generationChanged := lvgSet.Status.ObservedGeneration != lvgSet.Generation
 	if lvgSet.Spec.Strategy == strategyPerBlockDevice {
+		if lvgSet.Status.Phase == "" || generationChanged {
+			if err := updateLVMVolumeGroupSetPhaseIfNeeded(ctx, cl, lvgReader, recorder, log, lvgSet, v1alpha1.PhasePending, reasonWorkInProgress); err != nil {
+				return false, err
+			}
+		}
 		return reconcileLVGSetPerBlockDevice(ctx, cl, lvgReader, recorder, log, metrics, lvgSet)
 	}
 
@@ -343,6 +338,19 @@ func reconcileLVMVolumeGroupSet(ctx context.Context, cl client.Client, lvgReader
 	log.Debug(fmt.Sprintf("successfully got nodes by the LVMVolumeGroupSet %s nodeSelector", lvgSet.Name))
 	log.Trace(fmt.Sprintf("nodes: %+v", nodes))
 
+	currentLVGs, err := getLVMVolumeGroupsForSet(ctx, cl, lvgReader, metrics, lvgSet, nodes)
+	if err != nil {
+		return false, err
+	}
+	// Pending stands for a spec the controller has not acted on yet. Passes
+	// triggered by children must not take the set out of Created and back.
+	if lvgSet.Status.Phase == "" || generationChanged {
+		err := updateLVMVolumeGroupSetPhaseIfNeeded(ctx, cl, lvgReader, recorder, log, lvgSet, v1alpha1.PhasePending, reasonWorkInProgress)
+		if err != nil {
+			return false, err
+		}
+	}
+
 	log.Debug(fmt.Sprintf("starts to validate the LVMVolumeGroupSet %s nodes", lvgSet.Name))
 	valid, reason := validateLVMVolumeGroupSetNodes(nodes)
 	if !valid {
@@ -350,11 +358,7 @@ func reconcileLVMVolumeGroupSet(ctx context.Context, cl client.Client, lvgReader
 		// No child is created here, so a stale list can only delay a status update.
 		// The groups the set already has stay where they are and are still
 		// counted; only the desired count drops to the nodes that match.
-		lvgs, err := GetLVMVolumeGroups(ctx, lvgReader, metrics)
-		if err != nil {
-			return false, err
-		}
-		err = updateLVMVolumeGroupSetLVGsIfNeeded(ctx, cl, lvgReader, log, lvgSet, lvgs, nodes)
+		err = updateLVMVolumeGroupSetLVGsIfNeeded(ctx, cl, lvgReader, log, lvgSet, currentLVGs, nodes)
 		if err != nil {
 			return false, err
 		}
@@ -369,7 +373,7 @@ func reconcileLVMVolumeGroupSet(ctx context.Context, cl client.Client, lvgReader
 	log.Debug(fmt.Sprintf("the LVMVolumeGroupSet %s nodes are valid", lvgSet.Name))
 
 	log.Debug(fmt.Sprintf("tries to provide LVMVolumeGroups by the LVMVolumeGroupSet %s", lvgSet.Name))
-	conflicts, err := provideLVMVolumeGroupsBySet(ctx, cl, lvgReader, log, metrics, lvgSet, nodes)
+	conflicts, err := provideLVMVolumeGroupsBySet(ctx, cl, lvgReader, log, lvgSet, nodes, currentLVGs)
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to provide LVMVolumeGroups by LVMVolumeGroupSet %s", lvgSet.Name), logger.Err(err))
 		updErr := updateLVMVolumeGroupSetPhaseIfNeeded(ctx, cl, lvgReader, recorder, log, lvgSet, phaseNotCreated, err.Error())
@@ -396,12 +400,12 @@ func reconcileLVMVolumeGroupSet(ctx context.Context, cl client.Client, lvgReader
 
 // provideLVMVolumeGroupsBySet brings the set's LVMVolumeGroups in line with it
 // and returns the groups the set must not take over.
-func provideLVMVolumeGroupsBySet(ctx context.Context, cl client.Client, lvgReader client.Reader, log logger.Logger, metrics monitoring.Metrics, lvgSet *v1alpha1.LVMVolumeGroupSet, nodes map[string]v1.Node) ([]string, error) {
+func provideLVMVolumeGroupsBySet(ctx context.Context, cl client.Client, lvgReader client.Reader, log logger.Logger, lvgSet *v1alpha1.LVMVolumeGroupSet, nodes map[string]v1.Node, currentLVGs map[string]v1alpha1.LVMVolumeGroup) ([]string, error) {
 	//nolint:gocritic
 	switch lvgSet.Spec.Strategy {
 	case strategyPerNode:
 		log.Debug(fmt.Sprintf("the LVMVolumeGroupSet %s has strategy %s, tries to provide the LVMVolumeGroups", lvgSet.Name, strategyPerNode))
-		conflicts, err := provideLVMVolumeGroupsPerNode(ctx, cl, lvgReader, log, metrics, lvgSet, nodes)
+		conflicts, err := provideLVMVolumeGroupsPerNode(ctx, cl, lvgReader, log, lvgSet, nodes, currentLVGs)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to provide LVMVolumeGroups by the LVMVolumeGroupSet %s with strategy %s", lvgSet.Name, strategyPerNode), logger.Err(err))
 			return nil, err
@@ -413,19 +417,36 @@ func provideLVMVolumeGroupsBySet(ctx context.Context, cl client.Client, lvgReade
 	}
 }
 
-func provideLVMVolumeGroupsPerNode(ctx context.Context, cl client.Client, lvgReader client.Reader, log logger.Logger, metrics monitoring.Metrics, lvgSet *v1alpha1.LVMVolumeGroupSet, nodes map[string]v1.Node) ([]string, error) {
-	// One direct list supplies both children and occupied names for all nodes.
-	// A cache missing a child could pick a different free name for the same
-	// node and VG, so a name conflict would not prevent a duplicate.
-	log.Debug("tries to get LVMVolumeGroups")
-	currentLVGs, err := GetLVMVolumeGroups(ctx, lvgReader, metrics)
+// getLVMVolumeGroupsForSet builds the child snapshot a pass provisions from and
+// counts in the status. A generation is not observed until this read succeeds.
+func getLVMVolumeGroupsForSet(ctx context.Context, cl client.Client, lvgReader client.Reader, metrics monitoring.Metrics, lvgSet *v1alpha1.LVMVolumeGroupSet, nodes map[string]v1.Node) (map[string]v1alpha1.LVMVolumeGroup, error) {
+	currentLVGs, err := GetLVMVolumeGroups(ctx, cl, metrics)
 	if err != nil {
-		log.Error("unable to get LVMVolumeGroups", logger.Err(err))
 		return nil, err
 	}
-	log.Debug("successfully got LVMVolumeGroups")
-	log.Trace(fmt.Sprintf("current LVMVolumeGroups: %+v", currentLVGs))
+	// Confirm a cache miss only before creating a child. A lagging cache may
+	// omit a child on this node while a smaller name has become free; creating
+	// under that name would duplicate the node's VG. Creation cannot use a
+	// conditional write to the missing object. On a LIST error nothing is created.
+	// One authoritative list supplies both missing children and occupied names
+	// for all selected nodes in this pass.
+	for nodeName := range nodes {
+		if matchConfiguredLVGWithExistingOne(configureLVGBySet(lvgSet, nodes[nodeName]), currentLVGs) == nil {
+			currentLVGs, err = GetLVMVolumeGroups(ctx, lvgReader, metrics)
+			if err != nil {
+				return nil, err
+			}
+			break
+		}
+	}
 
+	return currentLVGs, nil
+}
+
+// provideLVMVolumeGroupsPerNode brings every child to the template, creates the
+// missing ones and records them in the status. currentLVGs is updated in place
+// with what the pass wrote, so the caller sees the children it counted.
+func provideLVMVolumeGroupsPerNode(ctx context.Context, cl client.Client, lvgReader client.Reader, log logger.Logger, lvgSet *v1alpha1.LVMVolumeGroupSet, nodes map[string]v1.Node, currentLVGs map[string]v1alpha1.LVMVolumeGroup) ([]string, error) {
 	var conflicts []string
 	for _, nodeName := range slices.Sorted(maps.Keys(nodes)) {
 		configuredLVG := configureLVGBySet(lvgSet, nodes[nodeName])
@@ -439,6 +460,7 @@ func provideLVMVolumeGroupsPerNode(ctx context.Context, cl client.Client, lvgRea
 				log.Error(fmt.Sprintf("unable to update the LVMVolumeGroup %s", currentLVG.Name), logger.Err(err))
 				return nil, err
 			}
+			currentLVGs[currentLVG.Name] = *currentLVG
 			if updated {
 				log.Info(fmt.Sprintf("LVMVolumeGroup %s has been successfully updated", currentLVG.Name))
 			}
@@ -455,7 +477,7 @@ func provideLVMVolumeGroupsPerNode(ctx context.Context, cl client.Client, lvgRea
 
 		configuredLVG.Name = configureLVGNameFromSet(lvgSet, currentLVGs)
 		log.Debug(fmt.Sprintf("tries to create the LVMVolumeGroup %s", configuredLVG.Name))
-		err = createLVMVolumeGroup(ctx, cl, configuredLVG)
+		err := createLVMVolumeGroup(ctx, cl, configuredLVG)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to create the LVMVolumeGroup %s", configuredLVG.Name), logger.Err(err))
 			return nil, err
@@ -465,7 +487,7 @@ func provideLVMVolumeGroupsPerNode(ctx context.Context, cl client.Client, lvgRea
 	}
 
 	log.Debug(fmt.Sprintf("tries to update the LVMVolumeGroupSet %s status by its LVMVolumeGroups", lvgSet.Name))
-	err = updateLVMVolumeGroupSetLVGsIfNeeded(ctx, cl, lvgReader, log, lvgSet, currentLVGs, nodes)
+	err := updateLVMVolumeGroupSetLVGsIfNeeded(ctx, cl, lvgReader, log, lvgSet, currentLVGs, nodes)
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to update the LVMVolumeGroupSet %s status", lvgSet.Name), logger.Err(err))
 		return nil, err
@@ -520,24 +542,63 @@ func ownedByAnotherClass(existing *v1alpha1.LVMVolumeGroup, setLabels map[string
 // to the template. They are compared by value: the API server drops an empty
 // fileDevices list and writes sizes back in their canonical form.
 //
-// A template entry without a directory takes the one the LVMVolumeGroup already
-// stores for the entry of the same name (see inheritFileDeviceDirectories).
+// existing is the child as the pass read it, from the cache or from the LIST
+// that confirmed a cache miss. A child already in line with the template is
+// returned with no read and no write. Otherwise the child is written under
+// RetryOnConflict, and every attempt, the first one too, reads the child
+// again by name through cl and puts the template on what it read: the copy
+// of the pass may be older than the child. A child the cache does not show
+// yet, one the confirming LIST found, fails that read: the pass then writes
+// nothing to it and fails, and a later pass, once the cache shows the child,
+// brings it to the template.
+//
+// The pass chose the child by its node and its Volume Group name, the read
+// finds it by its resource name. The child may be gone and its name taken by
+// another LVMVolumeGroup, so the read one gets the template only while its
+// UID, node and Volume Group name are those of the chosen child; otherwise
+// nothing is written, the pass fails, and the next pass chooses the child
+// anew. A child the read finds already in line with the template, brought
+// there by another writer, is not written.
+//
+// On success existing holds the child as it now is, the one written or the
+// one the read found in line, and the result tells whether this call wrote
+// it.
 func updateLVMVolumeGroupByConfiguredFromSet(ctx context.Context, cl client.Client, existing, configured *v1alpha1.LVMVolumeGroup) (bool, error) {
-	fileDevices := inheritFileDeviceDirectories(configured.Spec.FileDevices, existing.Spec.FileDevices)
-
-	if equality.Semantic.DeepEqual(existing.Spec.ThinPools, configured.Spec.ThinPools) &&
-		equality.Semantic.DeepEqual(existing.Spec.BlockDeviceSelector, configured.Spec.BlockDeviceSelector) &&
-		equality.Semantic.DeepEqual(existing.Spec.FileDevices, fileDevices) &&
-		existing.Spec.ReleaseEmptyBlockDevices == configured.Spec.ReleaseEmptyBlockDevices {
+	if managedLVGFieldsEqual(existing, configured) {
 		return false, nil
 	}
 
-	existing.Spec.ThinPools = configured.Spec.ThinPools
-	existing.Spec.BlockDeviceSelector = configured.Spec.BlockDeviceSelector
-	existing.Spec.FileDevices = fileDevices
-	existing.Spec.ReleaseEmptyBlockDevices = configured.Spec.ReleaseEmptyBlockDevices
+	key := client.ObjectKeyFromObject(existing)
+	uid, nodeName, vgName := existing.UID, existing.Spec.Local.NodeName, existing.Spec.ActualVGNameOnTheNode
+	var target *v1alpha1.LVMVolumeGroup
+	written := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		target = &v1alpha1.LVMVolumeGroup{}
+		if err := cl.Get(ctx, key, target); err != nil {
+			return fmt.Errorf("unable to read the LVMVolumeGroup %s before bringing it to the template: %w", key.Name, err)
+		}
+		if target.UID != uid || target.Spec.Local.NodeName != nodeName || target.Spec.ActualVGNameOnTheNode != vgName || ownedByAnotherClass(target, configured.Labels) {
+			return fmt.Errorf("the LVMVolumeGroup %s is no longer the one the LVMVolumeGroupSet keeps for the Volume Group %s on the node %s", key.Name, vgName, nodeName)
+		}
+		if managedLVGFieldsEqual(target, configured) {
+			return nil
+		}
+		target.Spec.ThinPools = configured.Spec.ThinPools
+		target.Spec.BlockDeviceSelector = configured.Spec.BlockDeviceSelector
+		target.Spec.FileDevices = inheritFileDeviceDirectories(configured.Spec.FileDevices, target.Spec.FileDevices)
+		target.Spec.ReleaseEmptyBlockDevices = configured.Spec.ReleaseEmptyBlockDevices
+		if err := cl.Update(ctx, target); err != nil {
+			return err
+		}
+		written = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	*existing = *target
 
-	return true, cl.Update(ctx, existing)
+	return written, nil
 }
 
 // inheritFileDeviceDirectories returns the template's fileDevices with every
@@ -672,7 +733,7 @@ func configureLVGBySet(lvgSet *v1alpha1.LVMVolumeGroupSet, node v1.Node) *v1alph
 		Spec: v1alpha1.LVMVolumeGroupSpec{
 			ActualVGNameOnTheNode:    lvgSet.Spec.LVGTemplate.ActualVGNameOnTheNode,
 			BlockDeviceSelector:      lvgSet.Spec.LVGTemplate.BlockDeviceSelector,
-			ThinPools:                lvgSet.Spec.LVGTemplate.ThinPools,
+			ThinPools:                slices.Clone(lvgSet.Spec.LVGTemplate.ThinPools),
 			Type:                     lvgSet.Spec.LVGTemplate.Type,
 			FileDevices:              lvgSet.Spec.LVGTemplate.FileDevices,
 			ReleaseEmptyBlockDevices: lvgSet.Spec.LVGTemplate.ReleaseEmptyBlockDevices,
@@ -784,8 +845,11 @@ func updateLVMVolumeGroupSetPhaseIfNeeded(ctx context.Context, cl client.Client,
 		written = fresh
 		fresh.Status.Phase = phase
 		fresh.Status.Reason = reason
-		fresh.Status.ObservedGeneration = fresh.Generation
-		conditions.Set(&fresh.Status.Conditions, readyConditionForSetPhase(fresh.Generation, phase, reason))
+		// Acknowledge the generation this pass acted on. A status retry may read
+		// a newer spec, which no pass has applied yet: observing it here would
+		// keep its own pass from going through Pending.
+		fresh.Status.ObservedGeneration = lvgSet.Generation
+		conditions.Set(&fresh.Status.Conditions, readyConditionForSetPhase(lvgSet.Generation, phase, reason))
 	}, conditions.WithEvents(recorder, lvgSetConditions))
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to update the LVMVolumeGroupSet %s", lvgSet.Name), logger.Err(err))
@@ -805,4 +869,11 @@ func validateLVMVolumeGroupSetNodes(nodes map[string]v1.Node) (bool, string) {
 	}
 
 	return true, ""
+}
+
+func managedLVGFieldsEqual(existing, desired *v1alpha1.LVMVolumeGroup) bool {
+	return equality.Semantic.DeepEqual(existing.Spec.ThinPools, desired.Spec.ThinPools) &&
+		equality.Semantic.DeepEqual(existing.Spec.BlockDeviceSelector, desired.Spec.BlockDeviceSelector) &&
+		equality.Semantic.DeepEqual(existing.Spec.FileDevices, inheritFileDeviceDirectories(desired.Spec.FileDevices, existing.Spec.FileDevices)) &&
+		existing.Spec.ReleaseEmptyBlockDevices == desired.Spec.ReleaseEmptyBlockDevices
 }

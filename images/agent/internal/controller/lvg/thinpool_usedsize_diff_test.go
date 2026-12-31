@@ -22,37 +22,15 @@ import (
 	"github.com/stretchr/testify/assert"
 	"k8s.io/apimachinery/pkg/api/resource"
 
-	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
-	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
 )
 
 const gi = int64(1024 * 1024 * 1024)
 
-func usedSizeLVG(t *testing.T, actual, used int64) (v1alpha1.LVMVolumeGroup, internal.LVMVolumeGroupCandidate) {
+func usedSizeLVG(t *testing.T, actual, used int64) ([]v1alpha1.LVMVolumeGroupThinPoolStatus, []v1alpha1.LVMVolumeGroupThinPoolStatus) {
 	t.Helper()
-	tps := []internal.LVMVGStatusThinPool{{
-		Name:          "tp",
-		ActualSize:    *resource.NewQuantity(actual, resource.BinarySI),
-		UsedSize:      *resource.NewQuantity(used, resource.BinarySI),
-		AllocatedSize: *resource.NewQuantity(actual, resource.BinarySI),
-		Ready:         true,
-	}}
-	candidate := internal.LVMVolumeGroupCandidate{
-		AllocatedSize:   *resource.NewQuantity(actual, resource.BinarySI),
-		VGSize:          *resource.NewQuantity(2*actual, resource.BinarySI),
-		VGFree:          *resource.NewQuantity(actual, resource.BinarySI),
-		StatusThinPools: tps,
-	}
-	statusTPs, err := convertStatusThinPools(v1alpha1.LVMVolumeGroup{}, tps)
-	assert.NoError(t, err)
-	lvg := v1alpha1.LVMVolumeGroup{Status: v1alpha1.LVMVolumeGroupStatus{
-		AllocatedSize: candidate.AllocatedSize,
-		VGSize:        candidate.VGSize,
-		VGFree:        candidate.VGFree,
-		ThinPools:     statusTPs,
-	}}
-	return lvg, candidate
+	rows := []v1alpha1.LVMVolumeGroupThinPoolStatus{{Name: "tp", ActualSize: *resource.NewQuantity(actual, resource.BinarySI), UsedSize: *resource.NewQuantity(used, resource.BinarySI), AllocatedSize: *resource.NewQuantity(actual, resource.BinarySI), Ready: true}}
+	return rows, append([]v1alpha1.LVMVolumeGroupThinPoolStatus(nil), rows...)
 }
 
 func TestHasLVMVolumeGroupDiff_ThinPoolUsedSize(t *testing.T) {
@@ -67,27 +45,35 @@ func TestHasLVMVolumeGroupDiff_ThinPoolUsedSize(t *testing.T) {
 		diff bool
 	}{
 		{name: "unchanged", from: published, to: published, diff: false},
-		{name: "below_one_percent_of_the_pool", from: published, to: published + onePercent - 1, diff: false},
+		{name: "written_within_the_same_cell", from: published, to: published + 1024*1024, diff: false},
+		{name: "freed_within_the_same_cell", from: 2 * gi, to: 2*gi - 1024*1024, diff: false},
+		{name: "below_one_percent_of_the_pool", from: published, to: published + onePercent - 1, diff: true},
 		{name: "one_percent_of_the_pool", from: published, to: published + onePercent, diff: true},
 		{name: "a_gibibyte_written_into_a_10Gi_pool", from: published, to: 1212222013, diff: true},
 		{name: "freed_by_one_percent", from: 2 * gi, to: 2*gi - onePercent, diff: true},
-		{name: "freed_by_less_than_one_percent", from: 2 * gi, to: 2*gi - onePercent + 1, diff: false},
+		{name: "freed_by_less_than_one_percent", from: 2 * gi, to: 2*gi - onePercent + 1, diff: true},
 		{name: "the_pool_got_full", from: published, to: actual, diff: true},
-		{name: "a_near_full_pool_reaching_full", from: actual - 1024*1024, to: actual, diff: true},
+		{name: "a_near_full_pool_already_published_as_full", from: actual - 1024*1024, to: actual, diff: false},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			lvg, candidate := usedSizeLVG(t, actual, tc.from)
-			candidate.StatusThinPools[0].UsedSize = *resource.NewQuantity(tc.to, resource.BinarySI)
-			assert.Equal(t, tc.diff, hasLVMVolumeGroupDiff(logger.NewNop(), lvg, candidate, nil))
+			candidate[0].UsedSize = *resource.NewQuantity(tc.to, resource.BinarySI)
+			measured := func(string) bool { return true }
+			assert.NoError(t, roundOccupancyToCells(lvg, measured))
+			assert.NoError(t, roundOccupancyToCells(candidate, measured))
+			if tc.to == actual {
+				assert.Equal(t, actual, candidate[0].UsedSize.Value())
+			}
+			assert.Equal(t, tc.diff, hasStatusPoolDiff(lvg, candidate))
 		})
 	}
 
 	t.Run("a_small_change_goes_out_with_any_other_change", func(t *testing.T) {
 		lvg, candidate := usedSizeLVG(t, actual, published)
-		candidate.StatusThinPools[0].UsedSize = *resource.NewQuantity(published+1024*1024, resource.BinarySI)
-		candidate.StatusThinPools[0].AllocatedSize = *resource.NewQuantity(actual+gi, resource.BinarySI)
-		assert.True(t, hasLVMVolumeGroupDiff(logger.NewNop(), lvg, candidate, nil))
+		candidate[0].UsedSize = *resource.NewQuantity(published+1024*1024, resource.BinarySI)
+		candidate[0].AllocatedSize = *resource.NewQuantity(actual+gi, resource.BinarySI)
+		assert.True(t, hasStatusPoolDiff(lvg, candidate))
 	})
 }

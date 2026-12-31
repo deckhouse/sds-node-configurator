@@ -104,6 +104,7 @@ type pendingChange struct {
 }
 
 type lvmChange struct {
+	started   time.Time
 	command   string
 	keys      []string
 	exited    bool
@@ -113,37 +114,53 @@ type lvmChange struct {
 // runChange runs cmd within the deadline of c, or of ctx if it is sooner. keys are the
 // Volume Group and the devices the command changes.
 func (c commands) runChange(ctx context.Context, cmd *exec.Cmd, keys ...string) (stdout, stderr bytes.Buffer, err error) {
-	deadline := c.changeDeadline
+	deadline := c.deadline
 	if deadline <= 0 {
 		deadline = defaultChangeDeadline
 	}
 	ctx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
-	return runChangeDetached(ctx, cmd, lvmSubcommand(cmd), keys)
+	return runChangeDetached(ctx, cmd, lvmSubcommand(cmd), keys, nil)
 }
 
-func runChangeDetached(ctx context.Context, cmd *exec.Cmd, command string, keys []string) (stdout, stderr bytes.Buffer, err error) {
+// release belongs to the invocation, not the VG barrier. A pool lock can
+// be released after Wait, without waiting for a scan that may need the pool.
+func runChangeDetached(ctx context.Context, cmd *exec.Cmd, command string, keys []string, release func()) (stdout, stderr bytes.Buffer, err error) {
 	out := &scanOutcome{}
 	cmd.Stdout = &out.stdout
 	cmd.Stderr = &out.stderr
-	if err := lvmChanges.start(ctx, cmd, keys); err != nil {
+	change := &lvmChange{command: command, keys: keys}
+	if err := lvmChanges.start(ctx, cmd, change); err != nil {
+		if release != nil {
+			release()
+			return stdout, stderr, fmt.Errorf("%w: %w", ErrCommandNotStarted, err)
+		}
 		return stdout, stderr, err
 	}
 
-	change := &lvmChange{command: command, keys: keys}
 	done := make(chan struct{})
 	go func() {
 		out.err = cmd.Wait()
-		// First the outcome: once the keys are free, Succeeded is asked for it.
-		close(done)
+		if release == nil {
+			// Publish Succeeded before a confirming scan can clear pending.
+			close(done)
+		}
 		lvmChanges.exit(change)
+		if release != nil {
+			release()
+			close(done)
+		}
 	}()
 
 	select {
 	case <-done:
 	case <-ctx.Done():
 		if lvmChanges.abandon(change) {
-			return stdout, stderr, &PendingChangeError{command: command, done: done, outcome: out}
+			pending := &PendingChangeError{command: command, done: done, outcome: out}
+			if release != nil {
+				return stdout, stderr, errors.Join(pending, ctx.Err())
+			}
+			return stdout, stderr, pending
 		}
 		<-done
 	}
@@ -152,7 +169,8 @@ func runChangeDetached(ctx context.Context, cmd *exec.Cmd, command string, keys 
 
 // start checks the keys and starts cmd in one step: otherwise another command on them
 // could be abandoned in between, and cmd would run after it on what was read before it.
-func (r *changeRegistry) start(ctx context.Context, cmd *exec.Cmd, keys []string) error {
+func (r *changeRegistry) start(ctx context.Context, cmd *exec.Cmd, change *lvmChange) error {
+	keys := change.keys
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -163,23 +181,46 @@ func (r *changeRegistry) start(ctx context.Context, cmd *exec.Cmd, keys []string
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
 	for _, key := range keys {
 		a := r.activity[key]
 		a.running++
 		r.activity[key] = a
+	}
+	change.started = time.Now()
+	if err := cmd.Start(); err != nil {
+		for _, key := range keys {
+			a := r.activity[key]
+			a.running--
+			if a.running == 0 && a.lastExit.IsZero() {
+				delete(r.activity, key)
+			} else {
+				r.activity[key] = a
+			}
+		}
+		return err
 	}
 	return nil
 }
 
 // check is called with mu held.
 func (r *changeRegistry) check(keys []string) error {
+	var earliest *lvmChange
+	var completed *pendingChange
 	for _, key := range keys {
 		if p, ok := r.pending[key]; ok {
-			return pendingError(p.command)
+			completed = p
+			for change := range p.running {
+				if earliest == nil || change.started.Before(earliest.started) {
+					earliest = change
+				}
+			}
 		}
+	}
+	if earliest != nil {
+		return pendingError(earliest.command)
+	}
+	if completed != nil {
+		return pendingError(completed.command)
 	}
 	return nil
 }
@@ -295,7 +336,7 @@ func ConfirmLVMRead(started time.Time) {
 
 // LVMChangeCommands are the subcommands ChangeOutstanding is asked about.
 var LVMChangeCommands = []string{
-	"lvchange", "lvcreate", "lvextend", "lvremove", "pvcreate", "pvremove", "pvresize",
+	"lvchange", "lvconvert", "lvcreate", "lvextend", "lvremove", "pvcreate", "pvremove", "pvresize",
 	"vgchange", "vgcreate", "vgextend", "vgreduce", "vgremove",
 }
 

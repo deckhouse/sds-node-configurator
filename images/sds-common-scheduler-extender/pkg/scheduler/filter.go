@@ -186,7 +186,7 @@ func (s *scheduler) filter(w http.ResponseWriter, r *http.Request) {
 	// and the reservations below see the same list, and a Pod with many PVCs of
 	// one class does not read it once per PVC.
 	cl := withLocalStorageClassSnapshot(s.client)
-	filteredNodes, err := filterNodes(ctx, servingLog, cl, s.cache, &nodeNames, nodes, managedPVCs, scUsedByPVCs, pvcRequests)
+	filteredNodes, err := filterNodes(ctx, servingLog, cl, s.replicas, s.cache, &nodeNames, nodes, managedPVCs, scUsedByPVCs, pvcRequests)
 	if err != nil {
 		servingLog.Error("unable to filter the nodes", logger.Err(err))
 		writeFailAllNodesResponse(w, servingLog, nodeNames, fmt.Sprintf("unable to filter nodes: %s", err))
@@ -281,6 +281,7 @@ func filterNodes(
 	ctx context.Context,
 	log logger.Logger,
 	cl client.Client,
+	replicas *volumeReplicaReader,
 	schedulerCache *cache.Cache,
 	nodeNames *[]string,
 	nodes map[string]metav1.Object,
@@ -316,6 +317,10 @@ func filterNodes(
 	}
 
 	podReservationIDs := reservationIDs(localPVCs)
+
+	// Where the replicas of each replicated PVC lie or will lie does not depend on the node: it is
+	// resolved once, before the nodes are checked.
+	placements := resolveReplicatedPlacements(ctx, log, cl, replicas, replicatedPVCs, scUsedByPVCs, pvcRequests)
 
 	result := &ExtenderFilterResult{
 		NodeNames:   &[]string{},
@@ -354,7 +359,7 @@ func filterNodes(
 				if node == nil {
 					failReasons = append(failReasons, fmt.Sprintf("[replicated] node %s not found", nodeName))
 				} else {
-					ok, reason, replicatedClaims := filterNodeForReplicatedPVCs(ctx, log, cl, nodeName, node, replicatedPVCs, scUsedByPVCs, pvcRequests)
+					ok, reason, replicatedClaims := filterNodeForReplicatedPVCs(ctx, log, cl, schedulerCache, nodeName, node, placements, claims, podReservationIDs)
 					if !ok && reason != "" {
 						failReasons = append(failReasons, fmt.Sprintf("[replicated] %s", reason))
 					}
@@ -435,7 +440,13 @@ func filterNodeForLocalPVCs(
 // replicated alike. The Pod's own local reservations are left out: the request is about to
 // replace them. Every other reservation counts, a replicated PVC's own one included: it is
 // made under ns/name while sds-replicated-volume places a diskful replica and lives until
-// Bound or its TTL. Claims are checked in PVC name order, so the reason is stable.
+// Bound or its TTL. Claims are checked in PVC name order, so the reason is stable: it names
+// the first pool short of space, its free space, and what each PVC of the Pod asks of it.
+//
+// A pool claimed by a PVC whose data source lies in another namespace is named in no reason, nor
+// are its free space or the error reading it: such a pool may be the one holding the source data,
+// and the PVC owner, who reads the reasons in the Pod's events, may have no access to that
+// namespace (see getDerivedDataLocations). The reason says only what the Pod's PVCs request.
 func checkPodClaims(
 	ctx context.Context,
 	log logger.Logger,
@@ -448,8 +459,12 @@ func checkPodClaims(
 	slices.SortFunc(claims, func(a, b poolClaim) int { return strings.Compare(a.pvc, b.pvc) })
 
 	podClaims := make(map[cache.StoragePoolKey]int64, len(claims))
+	undisclosed := make(map[cache.StoragePoolKey]bool, len(claims))
 	for _, c := range claims {
 		podClaims[c.key] += c.size
+		if c.sourceInAnotherNamespace {
+			undisclosed[c.key] = true
+		}
 	}
 
 	checked := make(map[cache.StoragePoolKey]bool, len(podClaims))
@@ -465,23 +480,41 @@ func checkPodClaims(
 			continue
 		}
 
-		hasSpace, err := checkPoolHasSpace(ctx, cl, schedulerCache, c.key, podClaims[c.key], podReservationIDs...)
+		spaceInfo, err := getAvailableSpace(ctx, cl, schedulerCache, c.key, podReservationIDs...)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to check space for %s", c.key.String()), logger.Err(err))
+			if undisclosed[c.key] {
+				return false, "error checking space in a pool of a PVC whose data source is in another namespace"
+			}
 			return false, fmt.Sprintf("error checking space for LVG %s: %v", c.key.LVGName, err)
 		}
-		if hasSpace {
+		if spaceInfo.AvailableSpace >= podClaims[c.key] {
 			continue
 		}
 
-		log.Trace(fmt.Sprintf("%s does not have enough space for the Pod's PVCs (requested: %s)", c.key.String(), resource.NewQuantity(podClaims[c.key], resource.BinarySI)))
-		if podClaims[c.key] > c.size {
-			return false, fmt.Sprintf("LVMVolumeGroup %s does not have enough space for PVC %s and the Pod's other PVCs in it", c.key.LVGName, c.pvc)
+		requests := make([]string, 0, len(claims))
+		for _, other := range claims {
+			if other.key == c.key {
+				requests = append(requests, fmt.Sprintf("%s %s", other.pvc, formatSize(other.size)))
+			}
 		}
-		return false, fmt.Sprintf("LVMVolumeGroup %s does not have enough space for PVC %s", c.key.LVGName, c.pvc)
+		log.Trace(fmt.Sprintf("%s does not have enough space for the Pod's PVCs (requested: %s)", c.key.String(), formatSize(podClaims[c.key])))
+		reason := fmt.Sprintf("pool %s: free %s, the Pod's PVCs in it request %s (%s)",
+			c.key.String(), formatSize(spaceInfo.AvailableSpace), formatSize(podClaims[c.key]), strings.Join(requests, ", "))
+		if undisclosed[c.key] {
+			log.Debug(reason)
+			return false, fmt.Sprintf("pool of a PVC whose data source is in another namespace: not enough free space, the Pod's PVCs in it request %s (%s)",
+				formatSize(podClaims[c.key]), strings.Join(requests, ", "))
+		}
+		return false, reason
 	}
 
 	return true, ""
+}
+
+// formatSize renders a size in bytes the way Kubernetes renders a binary quantity: 10Gi.
+func formatSize(size int64) string {
+	return resource.NewQuantity(size, resource.BinarySI).String()
 }
 
 // reservationIDs returns the reservation IDs of the PVCs, ns/name each.

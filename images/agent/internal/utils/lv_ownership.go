@@ -124,7 +124,7 @@ func lvOwnerTags(tags string) (llvs []string, snapshot bool) {
 		switch key {
 		case v1alpha1.LLVNameTag:
 			llvs = append(llvs, value)
-		case v1alpha1.LLVSNameTag:
+		case v1alpha1.LLVSNameTag, v1alpha1.LLVSUIDTag:
 			snapshot = true
 		}
 	}

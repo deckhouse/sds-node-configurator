@@ -95,6 +95,9 @@ type LVMVolumeGroupSpec struct {
 	// +crd-enricher:unset:properties.matchExpressions.items.properties.values.x-kubernetes-list-type
 	BlockDeviceSelector *metav1.LabelSelector `json:"blockDeviceSelector,omitempty"`
 	// Desired thin pool configuration.
+	//
+	// LVM chooses the chunk size of a new pool as lvcreate does without a chunk or metadata size.
+	// The actual chunk size is in status.thinPools[].chunkSize.
 	// +optional
 	// +kubebuilder:validation:MaxItems=256
 	ThinPools []LVMVolumeGroupThinPoolSpec `json:"thinPools"`
@@ -476,35 +479,181 @@ type LVMVolumeGroupFileDevice struct {
 type LVMVolumeGroupThinPoolStatus struct {
 	// Thin pool name.
 	Name string `json:"name"`
-	// Size the thin pool's data can reach right now by growing an OnDemand file
-	// device: its current data size, what its volumes are already promised, and
-	// its share of the free space of the filesystem (above the reserve). Set
-	// only for a pool in a Volume Group with an OnDemand file device;
-	// availableSpace is computed from it.
+	// Estimated data capacity of an OnDemand pool including its share of filesystem
+	// space above the reserve, after accounting for metadata and its spare. The
+	// agent keeps this value while the estimate is less than 1 GiB above it and
+	// has not fallen below it. New values round down to 64 MiB, never below
+	// `actualSize`. After a restart the previous value can remain until the first
+	// calculation. Admission uses only the current calculation or `actualSize`.
 	// +optional
 	PotentialSize resource.Quantity `json:"potentialSize,omitzero"`
 	// Thin pool capacity.
 	ActualSize resource.Quantity `json:"actualSize"`
-	// Thin pool used size.
+	// Occupied size of the thin pool's data. The agent measures it from the percentage LVM
+	// reports for the pool in its reads of LVM on the node. It is an upper bound as of the agent's
+	// last measurement recorded in this field: not less than what the pool held then, and above
+	// it by no more than the agent's publication step plus 0.02% of `actualSize`. The precision
+	// of the measurement may change; the bound does not. It does not hold after the metadata of
+	// the Volume Group was restored by hand (`vgcfgrestore --force`) while the pool was active:
+	// the kernel may then use a larger pool than LVM records, and the field can be lower than
+	// the occupancy until the pool is deactivated.
+	//
+	// While the pool is not measured — it is inactive, suspended or needs a check, a data,
+	// metadata or, while only the thin volumes of the pool are active, thin volume of it is
+	// suspended, it is partial because a physical volume of its Volume Group is missing, or
+	// its reading cannot be interpreted (see ready) — the field keeps the value published
+	// before.
 	UsedSize resource.Quantity `json:"usedSize"`
-	// Total requested size of logical volumes in the thin pool.
+	// Total size charged to the thin pool's volume budget. Successfully measured active
+	// thin volumes protected from writes count by their occupied size, rounded up to the
+	// publication step; all other volumes, including unmeasured snapshots, count by their
+	// declared size.
 	// +optional
 	AllocatedSize resource.Quantity `json:"allocatedSize"`
-	// Space left for new thin volumes and snapshots: the pool size multiplied by allocationLimit, minus allocatedSize. This is not the physical free space of the pool (see usedSize) and can be negative.
+	// Remaining allocation budget: `potentialSize` when set, otherwise `actualSize`,
+	// multiplied by `allocationLimit`, minus `allocatedSize`. This value can be
+	// negative or exceed the physical free space of the pool.
 	// +optional
 	AvailableSpace resource.Quantity `json:"availableSpace"`
-	// Overprovisioning limit applied to the thin pool, taken from the spec.
+	// Overprovisioning limit applied to the thin pool, taken from the spec. The agent
+	// sizes metadata for a pool it creates or extends towards the allocation budget;
+	// a pool it creates without room for it keeps a metadata deficit.
 	// +optional
 	// +kubebuilder:default="150%"
 	// +kubebuilder:validation:Pattern=`^[1-9][0-9]{2,3}%$`
 	AllocationLimit string `json:"allocationLimit"`
-	// Thin pool health status.
+	// Thin pool health status. False for a pool LVM reports failed (health `F` in
+	// `lv_attr`), whether the kernel status of the pool is `Fail` or cannot be read. False
+	// also when the pool is suspended or needs a check, its data or metadata volume is
+	// suspended, LVM reports it partial because a physical volume of its Volume Group is
+	// missing while a device of the pool is active, its own or the one under its thin
+	// volumes, or its reading cannot be interpreted: the agent does not measure it, message
+	// explains why, usedSize and metadataUsedSize keep the values published before, if any,
+	// and metadataVerdict keeps a `CriticalNotExtendable` published before and is Unknown
+	// otherwise. The same holds for a pool whose own device is not active, with only its thin
+	// volumes active, while one of those volumes is suspended, though the LVM line of the
+	// pool then prints its usage and shows no suspension: LVM reports a suspended pool and a
+	// volume suspended alone the same way in this state. Such a state remains after an
+	// interrupted LVM operation until the suspended device is resumed (`dmsetup resume`). An
+	// inactive pool, a partial one with no device of the pool active included, is not
+	// measured either, but inactivity alone does not make the field false. A thin volume
+	// whose state LVM cannot tell (`X` in `lv_attr`) counts as one holding the device of the
+	// pool: it makes the field false only for a partial pool with neither a device of its
+	// own nor usage printed. A pool whose usage LVM prints is measured with such a volume,
+	// which stays unmeasured, unless one of the states above holds.
 	// +optional
 	Ready bool `json:"ready"`
-	// Information about the status.
+	// Information about the pool status. May be non-empty even when ready is true;
+	// in that case it is a warning, for example about insufficient metadata or
+	// a pool size below the requested size. Pool readiness is determined by ready.
 	// +optional
 	Message string `json:"message"`
+	// Size of the thin pool metadata the kernel addresses: the hidden logical volume
+	// `<pool>_tmeta`, which maps the blocks of the pool's volumes onto its data, at the size
+	// LVM reports for it in whole blocks of 4 KiB, and at most 16256.25 MiB, the most the
+	// kernel takes. Above 16192 MiB, to which LVM crops the metadata of a pool it creates or
+	// converts, the kernel addresses either 16192 MiB or that size, and the field holds the
+	// larger. The agent publishes it from its reads of LVM. It changes only when the metadata
+	// is extended; LVM caps its size.
+	//
+	// No value means that the agent of this version does not publish it.
+	// +optional
+	MetadataSize *resource.Quantity `json:"metadataSize,omitempty"`
+	// How much of `metadataSize` is occupied. The agent measures it from the percentage LVM
+	// reports for the metadata of the pool in its reads of LVM on the node. It is an upper bound as
+	// of the agent's last measurement recorded in this field: not less than what the metadata
+	// held then, and above it by no more than the agent's publication step plus 0.02% of
+	// `metadataSize`, or plus 0.42% of it for metadata above 16192 MiB. The bound does not hold
+	// after the metadata of the Volume Group was restored by hand (`vgcfgrestore --force`) while
+	// the pool was active: the kernel may then use larger metadata than LVM records, and the
+	// field can be lower than the occupancy until the pool is deactivated.
+	//
+	// While the pool is not measured — it is inactive, suspended or needs a check, a data,
+	// metadata or, while only the thin volumes of the pool are active, thin volume of it is
+	// suspended, it is partial because a physical volume of its Volume Group is missing, or
+	// its reading cannot be interpreted (see ready) — the field keeps the value published
+	// before, and metadataVerdict keeps a `CriticalNotExtendable` published before and is Unknown
+	// otherwise; ready is then false, unless the pool is just inactive. No value means that
+	// the agent of this version does not publish it, or that it has not measured the pool
+	// yet.
+	// +optional
+	MetadataUsedSize *resource.Quantity `json:"metadataUsedSize,omitempty"`
+	// Verdict on the thin pool metadata. The agent publishes it from periodic measurements of the node.
+	//
+	// - `CriticalNotExtendable`: the metadata is at least 80% occupied, and the agent cannot extend it by one extent: the Volume Group has no room for an extent of the metadata together with the growth of the metadata spare, which LVM grows to the largest thin pool metadata of the Volume Group on an extension; `metadataSize` is less than an extent below the size LVM allows; or a command extending the metadata failed for another reason than a lack of free space and no extension has succeeded since (`metadataExtensionFailedAt` is set). A new volume or snapshot in this pool may exhaust the metadata, and then writes to the volumes of the pool fail wherever they need a new chunk or go to a chunk shared with a snapshot. The agent keeps this verdict while it cannot judge the pool again — the pool is not measured or is missing from the node — until a measurement judges it.
+	// - `Normal`: there is no such verdict: the metadata is less than 80% occupied, or the agent can still extend it.
+	// - `Unknown`: the agent computes the verdict but could not measure the metadata occupancy, because the pool is not measured or is missing from the node, or could not tell whether an extension fits, because the Volume Group has not been read again since a command extending thin pool metadata for their occupancy or for a snapshot changed it. A `CriticalNotExtendable` published before stays in its place.
+	// - Empty: the agent of this version does not compute the verdict; the field is published in the API before agents fill it.
+	//
+	// The thresholds of 80% here and of 50% in `metadataExtensionFailedAt` compare the upper
+	// bound of the occupancy the agent takes from the percentage LVM prints, before it is
+	// rounded up to the publication step: metadata just below a threshold can count as
+	// reaching it.
+	//
+	// Together with `metadataSize`, `metadataUsedSize` and `status.vgFree` it tells what to
+	// do: extend the Volume Group, or free metadata by deleting snapshots.
+	//
+	// Like the other figures of the thin pool, it is current only while the `AgentReady`
+	// condition of the LVMVolumeGroup is `True`.
+	// +optional
+	// +kubebuilder:validation:Enum=Unknown;Normal;CriticalNotExtendable;""
+	MetadataVerdict string `json:"metadataVerdict,omitempty"`
+	// When a command extending the thin pool metadata failed and no extension has succeeded
+	// since: the time of the first such failure. A failed command is one that ran and exited
+	// with an error other than a lack of free space in the Volume Group, after which the
+	// metadata was not read back at the size of the step. A refusal for want of free space is
+	// no failure: the next measurement divides the free space of the Volume Group again. Any
+	// other attempt, one that did not run to an exit (not started, past its deadline,
+	// cancelled) or one that exited without an error but left the metadata below the size of
+	// the step, neither sets nor clears the field.
+	//
+	// The agent clears it when an extension succeeds, and when a pass that measured the
+	// metadata occupancy on an LVM scan started at least a second after the time the field
+	// records, which keeps whole seconds, so surely after the failure, finds the metadata
+	// less than 50% occupied and not below what the allocations of the pool
+	// require. While the metadata is below that, only a successful
+	// extension clears it, or a measurement once the requirement has come down to the
+	// metadata: a lower `allocationLimit`, or deleted volumes that had allocated more than it
+	// allows. A pass that did not measure the pool leaves it as it is. Kept in the status,
+	// the failure outlasts a restart of the agent. When the Volume Group is recreated under
+	// the same name, the agent clears the field of every pool in the same status update that
+	// records the new `status.vgUUID`.
+	//
+	// While it is set, a snapshot that needs more metadata than the pool can have free fails
+	// rather than waits for an extension; a snapshot for which the measurement does not tell
+	// whether its need fits in the free metadata, both known only between two bounds from the
+	// percentages LVM prints, waits in `Pending`. Metadata at least 80% occupied is
+	// `CriticalNotExtendable` even when the Volume Group has room for an extension, and that
+	// verdict refuses a snapshot whatever its source maps, before the bounds are compared.
+	// The error of the command is in the agent log.
+	// +optional
+	MetadataExtensionFailedAt *metav1.Time `json:"metadataExtensionFailedAt,omitempty"`
+	// Chunk size of the thin pool as LVM reports it: the unit in which the pool allocates
+	// data and copies it on a write after a snapshot. Fixed when the pool is created.
+	// No value means that the agent of this version does not publish it.
+	// +optional
+	ChunkSize *resource.Quantity `json:"chunkSize,omitempty"`
+	// The largest `actualSize` this pool can reach with its `chunkSize`: beyond it the pool
+	// metadata, which LVM caps in size, could not map all the data. The agent does not grow
+	// the pool past it and reports the refusal on the `VGConfigurationApplied` condition.
+	// This limits the pool's own size, not how much its volumes may request: that is `allocationLimit`.
+	// No value means that the agent of this version does not publish it.
+	// +optional
+	MaxAddressableSize *resource.Quantity `json:"maxAddressableSize,omitempty"`
 }
+
+// Values of LVMVolumeGroupThinPoolStatus.MetadataVerdict. An empty value means that
+// the agent does not compute the verdict.
+const (
+	ThinPoolMetadataVerdictUnknown               = "Unknown"
+	ThinPoolMetadataVerdictNormal                = "Normal"
+	ThinPoolMetadataVerdictCriticalNotExtendable = "CriticalNotExtendable"
+)
+
+// LVMVolumeGroupConditionAgentReady is written by the controller from the readiness
+// of the node's agent pod. True means the agent publishes current measurements for
+// the node and has completed discovery, including checking snapshot volumes.
+const LVMVolumeGroupConditionAgentReady = "AgentReady"
 
 // +k8s:deepcopy-gen=true
 type LVMVolumeGroupThinPoolSpec struct {
@@ -527,9 +676,14 @@ type LVMVolumeGroupThinPoolSpec struct {
 	// +kubebuilder:validation:Type=""
 	// +kubebuilder:validation:Pattern=`^[0-9]+(\.[0-9]+)?(E|P|T|G|M|k|Ei|Pi|Ti|Gi|Mi|Ki)?$|^[1-9][0-9]?%$|100%`
 	Size string `json:"size"`
-	// Overprovisioning limit of the thin pool: the total size of the thin volumes and snapshots in the pool may not exceed the pool size multiplied by this value. `100%` disables overprovisioning.
+	// Overprovisioning limit of the thin pool: the total size counted against the allocation budget for thin volumes and snapshots may not exceed the pool size multiplied by this value. `100%` sets the calculated budget equal to the pool data size; it does not prevent physical pool exhaustion from subsequent copy-on-write growth of snapshot data when the source is overwritten. See snapshot accounting in the FAQ: https://deckhouse.io/modules/sds-node-configurator/faq.html#read-only-snapshots.
 	//
 	// The value can be changed at any time. Lowering it below the size already allocated keeps the existing volumes but refuses new volumes, expansions and snapshots in the pool.
+	// The agent sizes metadata for a pool it creates or extends towards the
+	// allocation budget at this limit; a pool it creates without room for it keeps
+	// a metadata deficit.
+	//
+	// When `thinPools` names a pool in more than one entry, as an older object may, the limit of the last of them is the limit of the pool: the agent sizes the metadata of the pool by it, and `status.thinPools` of the LVMVolumeGroup, standalone or created by an LVMVolumeGroupSet, reports it in the row of a pool the agent finds on the node; the row kept for a pool missing from the node keeps the limit it had. The size of each entry still applies in its turn.
 	// +optional
 	// +kubebuilder:default="150%"
 	// +kubebuilder:validation:Pattern=`^[1-9][0-9]{2,3}%$`

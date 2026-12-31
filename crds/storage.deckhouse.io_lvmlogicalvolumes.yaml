@@ -143,7 +143,10 @@ spec:
                   Volume.
                 properties:
                   poolName:
-                    description: Name of the used thin pool.
+                    description: |-
+                      Name of the thin pool. When restoring from an LVMLogicalVolumeSnapshot,
+                      specify the snapshot's pool (`status.actualThinPoolNameOnTheNode`).
+                      If the pools differ, the agent sets this LVMLogicalVolume to `Failed`.
                     minLength: 1
                     pattern: ^.*$
                     type: string
@@ -279,6 +282,11 @@ spec:
                   conditions below still describe the previous one.
                 format: int64
                 type: integer
+              originUUID:
+                description: |-
+                  UUID of the LVM source saved before creating a clone or restoring a
+                  snapshot. The agent checks the resulting volume's origin_uuid against it.
+                type: string
               phase:
                 description: Current resource's phase.
                 enum:
@@ -290,6 +298,55 @@ spec:
                 type: string
               reason:
                 description: Reason of the phase.
+                type: string
+              usedSize:
+                anyOf:
+                - type: integer
+                - type: string
+                description: |-
+                  Occupied size of a thin Logical Volume: the sum of the whole chunks its thin pool has
+                  mapped for the volume, capped at the size of the volume. The pool maps a chunk whole on
+                  the first write to any part of it. When the size of the volume is not a multiple of the
+                  pool's chunk, its last chunk lies partly past the end of the volume, where nothing can
+                  be written: a volume written in full occupies its size, while its pool spends less than
+                  a chunk more on it. That difference is part of the occupied size of the pool,
+                  `status.thinPools[].usedSize` of the LVMVolumeGroup, not of the volume.
+
+                  The agent measures the mapping from the percentage LVM reports for the volume in its
+                  reads of LVM on the node, of the size of the volume rounded up to whole chunks, and takes the
+                  size of the volume from its reads of LVM. The value is an upper bound for the pair it
+                  is computed from: not less than the sum of the whole chunks the pool mapped for the
+                  volume in the measurement that gave the value, capped at the size of the volume in the
+                  LVM read the agent computed it with, and above that by no more than the agent's
+                  publication step plus 0.02% of the size of the volume. The precision of the
+                  measurement may change; the bound does not. A volume reduced by hand on the node
+                  (`lvreduce`) can keep chunks mapped past its new end. LVM reports it as a full volume
+                  when the chunks it maps add up to more than its new size rounded up to whole chunks:
+                  the value is then its size, below what the pool maps for it, and snapshot admission
+                  counts the volume as mapping no more than that. The agent computes the value
+                  from periodic measurements, not only on creation and resize, and writes it only when it
+                  differs from the published one. It is not bounded by `status.actualSize`: that field is
+                  written separately and may show another size, or not be set at all.
+
+                  No value means that the size is not known: the agent of this version does not publish
+                  it, the volume is not measured yet, the Logical Volume is not active (LVM reports no
+                  occupancy for an inactive volume), the volume or its thin pool is not measured — it is
+                  suspended, its pool needs a check or is partial because a physical volume of its Volume
+                  Group is missing, or what LVM reports cannot be interpreted — or the volume is `Thick`. `0` is a volume measured empty.
+
+                  The value may lag behind the volume: behind writes to it, behind its extension, behind
+                  the agent's reads of LVM and behind the write of the status itself. The value is
+                  current only while the `AgentReady` condition of the LVMVolumeGroup named in
+                  `spec.lvmVolumeGroupName` is `True`; the field has no freshness mark of its own.
+
+                  Not the same as `status.usedSize` of an LVMLogicalVolumeSnapshot, which is recorded
+                  once, when the snapshot is created, and rounded down.
+                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                x-kubernetes-int-or-string: true
+              verifiedLVUUID:
+                description: |-
+                  UUID of a verified clone waiting for extension when its source is
+                  being deleted. LVM clears origin_uuid after deleting the source.
                 type: string
               vgUUID:
                 description: UUID of the Volume Group the Logical Volume resides in.

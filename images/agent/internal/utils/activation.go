@@ -156,6 +156,11 @@ func IsLVActive(attr string) bool {
 	return len(attr) > lvAttrActiveIndex && attr[lvAttrActiveIndex] == lvAttrActiveChar
 }
 
+// IsLVWriteProtected reports the exact read-only permission attribute of an LV.
+func IsLVWriteProtected(attr string) bool {
+	return len(attr) > 1 && attr[1] == 'r'
+}
+
 func IsLVThinPool(attr string) bool {
 	return len(attr) > 0 && attr[0] == lvAttrTypeThinPool
 }
@@ -352,7 +357,7 @@ func ActivateAllManagedVGs(ctx context.Context, log logger.Logger, commands Comm
 	// rawfile-backed PersistentVolume — carries
 	// storage.deckhouse.io/enabled=true, and `vgchange -ay` over it while the
 	// guest is live gives the same extents two writers. Before spec.fileDevices
-	// removed `loop` from LVMGlobalFilter this could not happen, because lvm.static
+	// removed `loop` from LVMGlobalFilter this could not happen, because the agent's lvm
 	// could not see such a Volume Group at all; ClassifyLoopVGs is what restores
 	// that guarantee. See utils/loopvg.go.
 	type pvsResult struct {

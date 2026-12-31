@@ -32,6 +32,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/mock_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 )
 
 const (
@@ -41,8 +42,10 @@ const (
 
 func reconcilerWithClusterTag(mc *mock_utils.MockCommands, clusterTag string) *Reconciler {
 	cl := test_utils.NewFakeClient(&v1alpha1.LVMVolumeGroup{}, &v1alpha1.LVMLogicalVolume{})
-	return NewReconciler(cl, UncachedReader{Reader: cl}, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), mc, nil,
-		ReconcilerConfig{NodeName: "test_node", CmdDeadlineDuration: 30 * time.Second, ClusterTag: clusterTag})
+	sdsCache := cache.New()
+	return NewReconciler(cl, UncachedReader{Reader: cl}, logger.NewNop(), monitoring.GetMetrics(""), sdsCache, mc, nil,
+		ReconcilerConfig{NodeName: "test_node", CmdDeadlineDuration: 30 * time.Second, ClusterTag: clusterTag},
+		NewPoolStatusSource(sdsCache, &thinpoolusage.Store{}))
 }
 
 func TestEnsureClusterTag_TagsAnUntaggedVG(t *testing.T) {

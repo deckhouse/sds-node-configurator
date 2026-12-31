@@ -29,6 +29,7 @@ import (
 	"syscall"
 	"time"
 
+	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"github.com/spf13/cobra"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -106,6 +107,7 @@ var resourcesSchemeFuncs = []func(*runtime.Scheme) error{
 	corev1.AddToScheme,
 	storagev1.AddToScheme,
 	d8commonapi.AddToScheme,
+	snapshotv1.AddToScheme,
 }
 
 var config = &Config{
@@ -276,7 +278,7 @@ func subMain(ctx context.Context) error {
 	schedulerCache := cache.NewCache(log, defaultCleanupInterval)
 	mainLog.Info("scheduler cache was initialized")
 
-	schedulerHandler, err := scheduler.NewHandler(ctx, mgr.GetClient(), log, schedulerCache, config.DefaultDivisor, config.ModuleV2Enabled)
+	schedulerHandler, err := scheduler.NewHandler(ctx, mgr.GetClient(), mgr.GetFieldIndexer(), log, schedulerCache, config.DefaultDivisor, config.ModuleV2Enabled)
 	if err != nil {
 		mainLog.Error("unable to create http.Handler of the scheduler extender", logger.Err(err))
 		return err

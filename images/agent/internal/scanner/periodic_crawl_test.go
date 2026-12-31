@@ -135,7 +135,7 @@ func TestInitialCrawlRetriesBeforePublishing(t *testing.T) {
 			assert.Zero(t, r.fills.Load())
 			assert.Zero(t, r.passes.Load())
 			advance(10 * time.Second)
-			require.Equal(t, int32(1), r.passes.Load())
+			require.Equal(t, int32(2), r.passes.Load(), "first discovery and its readiness scan")
 			startup := string(out.Contents())
 			require.Regexp(t, devicemapInitialCrawlLogPattern, startup)
 			require.Regexp(t, `"level":"info"[^\n]*initial crawl found 1 block devices`, startup)

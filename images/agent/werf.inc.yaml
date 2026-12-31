@@ -74,6 +74,8 @@ shell:
   setup:
     {{- include "auth for private go modules" . | nindent 4 }}
     - cd /src/images/{{ $.ImageName }}/cmd
+    - export GOTOOLCHAIN=auto
+    - GOPROXY=$(cat /run/secrets/GOPROXY) go version
     - GOPROXY=$(cat /run/secrets/GOPROXY) go mod download
     - export GOOS=linux GOARCH=amd64 CGO_ENABLED=0
     - |

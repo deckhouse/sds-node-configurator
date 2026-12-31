@@ -19,8 +19,10 @@ package repository
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -153,9 +155,9 @@ func (lvgCl *LVGClient) UpdateLVGConditionIfNeeded(
 // UpdatePartialVGStatus changes pool health and VGReady together, without
 // publishing capacity or dropping devices based on an incomplete scan.
 func (lvgCl *LVGClient) UpdatePartialVGStatus(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, candidate internal.LVMVolumeGroupCandidate, reason, message string) error {
-	pools := make(map[string]internal.LVMVGStatusThinPool, len(candidate.StatusThinPools))
+	pools := make(map[string]internal.ThinPoolInput, len(candidate.StatusThinPools))
 	for _, pool := range candidate.StatusThinPools {
-		pools[pool.Name] = pool
+		pools[pool.LV.LVName] = pool
 	}
 	return updateStatus(ctx, lvgCl.apiReader, lvgCl.cl, lvg, func(fresh *v1alpha1.LVMVolumeGroup) {
 		if fresh.UID != lvg.UID || fresh.Spec.ActualVGNameOnTheNode != candidate.ActualVGNameOnTheNode ||
@@ -234,4 +236,47 @@ func (lvgCl *LVGClient) DeleteLVMVolumeGroup(
 	}
 
 	return nil
+}
+
+// UpdateLVGStatusIfCurrent keeps a measurement tied to the object, node and VG
+// it observed. Conflict retries must not write to a replacement object.
+func (lvgCl *LVGClient) UpdateLVGStatusIfCurrent(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, mutate func(*v1alpha1.LVMVolumeGroup)) (bool, error) {
+	var written *v1alpha1.LVMVolumeGroup
+	err := updateStatus(ctx, lvgCl.apiReader, lvgCl.cl, lvg, func(fresh *v1alpha1.LVMVolumeGroup) {
+		written = nil
+		if !SameLVGIdentity(lvg, fresh, lvgCl.currentNodeName) {
+			return
+		}
+		mutate(fresh)
+		written = fresh
+	}, conditions.WithEvents(lvgCl.recorder, internal.LVGConditions, internal.LVGEventConditionTypes...))
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil || written == nil {
+		return false, err
+	}
+	lvg.Status = written.Status
+	lvg.ResourceVersion = written.ResourceVersion
+	return true, nil
+}
+
+// UpdateLVGConditionIfCurrent writes a condition for an observed object. A
+// configuration verdict additionally requires the spec that produced it.
+func (lvgCl *LVGClient) UpdateLVGConditionIfCurrent(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, status v1.ConditionStatus, conType, reason, message string) error {
+	_, err := lvgCl.UpdateLVGStatusIfCurrent(ctx, lvg, func(fresh *v1alpha1.LVMVolumeGroup) {
+		if conType == internal.TypeVGConfigurationApplied && (fresh.Generation != lvg.Generation || !fresh.DeletionTimestamp.IsZero() || !reflect.DeepEqual(fresh.Spec, lvg.Spec)) {
+			return
+		}
+		conditions.Set(&fresh.Status.Conditions, v1.Condition{Type: conType, Status: status, ObservedGeneration: fresh.Generation, Reason: reason, Message: conditions.TruncateMessage(message)})
+	})
+	return err
+}
+
+// SameLVGIdentity ties an observation to its object, node and physical VG.
+func SameLVGIdentity(expected, fresh *v1alpha1.LVMVolumeGroup, node string) bool {
+	return fresh.UID == expected.UID &&
+		fresh.Spec.Local.NodeName == node &&
+		fresh.Spec.Local.NodeName == expected.Spec.Local.NodeName &&
+		fresh.Spec.ActualVGNameOnTheNode == expected.Spec.ActualVGNameOnTheNode
 }

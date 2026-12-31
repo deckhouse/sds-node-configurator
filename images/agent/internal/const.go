@@ -45,7 +45,6 @@ const (
 	DMSetupCmd                   = "/var/lib/deckhouse/sds/bin/dmsetup"
 	LSBLKCmd                     = "/var/lib/deckhouse/sds/bin/lsblk.dynamic"
 	LVMCmd                       = "/var/lib/deckhouse/sds/bin/lvm"
-	LVMDidExecEnv                = "LVM_DID_EXEC=1"
 	ThinDumpCmd                  = "thin_dump"
 
 	// The commands below are the node's own, not the module's. Everything above
@@ -128,6 +127,19 @@ const (
 	// This only affects new metadata-changing operations; existing
 	// archives must be pruned manually on impacted nodes.
 	LVMArchiveRetention = `backup/retain_min=10 backup/retain_days=7`
+
+	// LVMLogFormat fixes the format of the messages lvm logs to its own
+	// defaults: two spaces in front of each, no name of the command, no
+	// indent. The agent tells outcomes apart by the lines lvm prints to stderr
+	// (a refusal for want of room, a resize that changed nothing, the warning
+	// of a duplicate Volume Group name) and reads them as starting with
+	// whitespace, so these three settings must not come from lvm.conf of the
+	// node: a log/prefix set there would come before every such line, and
+	// they would not be recognized. The other settings of the log section are
+	// not fixed. command_names=0 is given although, by the source of lvm2
+	// 2.03.42, --config already resets it in the command itself: the
+	// processes lvm starts read it again from the configuration.
+	LVMLogFormat = `log/prefix="  " log/command_names=0 log/indent=0`
 
 	// LVMScanLVs keeps lvm from looking for Physical Volumes inside Logical
 	// Volumes. It is LVM's own default, and it is what keeps a guest's Physical
@@ -223,6 +235,9 @@ const (
 	// a healthy LVMVolumeGroup take it out of service and stop the scheduler from
 	// placing new volumes on it.
 	ReasonFileDeviceNotApplied = "FileDeviceNotApplied"
+
+	// ReasonThinPoolAddressLimit keeps serving storage whose requested capacity exceeds its fixed chunk addressing.
+	ReasonThinPoolAddressLimit = "ThinPoolAddressLimit"
 	// ReasonFileDeviceGrowFailed is set when growing a spec.fileDevices entry in
 	// place did not go through — the filesystem had no room for the larger
 	// backing file, losetup could not refresh the device's capacity, pvresize
@@ -255,11 +270,14 @@ const (
 	ReasonCacheStale = "CacheStale"
 	// ReasonVGCheckFailed is set when the agent cannot read the node's Volume
 	// Groups at all and therefore refuses to decide whether one has to be
-	// created. Unlike ReasonCacheStale this does not clear itself — lvm.static is
+	// created. Unlike ReasonCacheStale this does not clear itself — the agent's lvm is
 	// missing, nsenter is broken, /etc/lvm is unreadable — and the two must not
 	// be reported as the same thing, or the operator waits for a cache that is
 	// not the problem.
 	ReasonVGCheckFailed = "VGCheckFailed"
+	// ReasonWaitingForThinPoolStatus holds VGReady at Unknown until the figures
+	// publisher has written a row for every thin pool discovered in LVM.
+	ReasonWaitingForThinPoolStatus = "WaitingForThinPoolStatus"
 	// ReasonVGNameTakenOnNode is set when vgcreate refuses because /dev/<vg>
 	// exists on the node while LVM sees no Volume Group of that name: the
 	// directory is left from a Volume Group that was removed by hand. It does not

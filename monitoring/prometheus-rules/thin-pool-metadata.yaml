@@ -1,0 +1,180 @@
+# The alerts on the metadata occupancy and the write stop of a thin pool read
+# the last value the agent reported within the last 10 minutes, not only the
+# current one. A restart of the agent takes its target away, and Prometheus
+# marks the series stale at once: without the window, every such alert would
+# resolve with each restart and start its `for` anew when the agent is back. The
+# labels of the series stay the same across a restart: the PodMonitor drops the
+# pod label, and the agent runs in the network of the node, so its instance does
+# not change. The alert resolves on the next evaluation once the agent reports
+# the pool out of its state. A pool the agent cannot measure (it cannot be read,
+# is inactive or has failed) is still reported: while the agent runs, its
+# occupancy series keep the last measurement, so the three occupancy alerts stay
+# while it is so. After a restart of the agent, the metadata percentage is
+# restored from the LVMVolumeGroup status: its metadataUsedSize as a share of its
+# metadataSize, taken at no more than 16192 MiB, rounded up to hundredths, at
+# most 100%. Its verdict
+# series is the metadataVerdict of its row of the status, not judged again: the
+# agent keeps a CriticalNotExtendable published for the pool until a
+# measurement judges it again, so the Critical alert stays as well, and with
+# any other verdict the pool, Unknown, has no verdict series. The verdict is
+# all in the status, so a restart of the agent does not change it. Write stops are reported
+# only for an active pool the agent reads, a failed one included, so for a pool
+# that cannot be read or is inactive the two write-stop alerts hold for 10
+# minutes after the last report. When the agent stops reporting a pool (the pool
+# or its LVMVolumeGroup is deleted, or the agent is gone), the alert holds for
+# 10 minutes after the last report; an agent that stays gone is what
+# D8SdsNodeConfiguratorAgentUnavailable and
+# D8SdsNodeConfiguratorAgentUnavailableWithPoolsAtRisk report. The verdict and
+# the requirement (the Critical alert and the LVMSizeLimit one) of a pool
+# missing from the node are judged on its row of status.thinPools, and go on as
+# long as the row stays: a pool still in spec.thinPools keeps it when it is
+# gone from the Volume Group of the same UUID, and every row of a group stays
+# while the agent does not find the Volume Group, that of a pool removed from
+# spec.thinPools among them. The row of a removed pool goes once the agent sees
+# the Volume Group and does not find the pool in it. The row of a pool missing
+# from the node keeps a CriticalNotExtendable published for it, and holds
+# Unknown for any other verdict: only a measurement of the pool judges it. Its
+# occupancy series go with the pool from the measurement pass, so the three
+# occupancy alerts resolve 10 minutes after the last report.
+- name: kubernetes.sds_node_configurator.thin_pool_metadata
+  rules:
+    - alert: D8SdsNodeConfiguratorThinPoolMetadataFreeSpace
+      expr: last_over_time(sds_node_configurator_lvm_thin_pool_metadata_used_percent[10m]) >= 50
+      for: 10m
+      labels:
+        severity_level: "8"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: Thin pool metadata has stayed at least 50% occupied for 10 minutes
+        description: |
+          The metadata of thin pool `{{ $labels.volume_group }}/{{ $labels.thin_pool }}` on node `{{ $labels.node }}` is {{ $value | printf "%.1f" }}% occupied and has been at least 50% occupied for 10 minutes. From 50% the agent extends the metadata of a pool of `spec.thinPools` by a step, to twice its size and at least what its allocations require, never past the LVM limit, which brings the occupancy down; metadata that stays this occupied did not get its step or all of it, or reached the LVM limit. The alert reports the occupancy, not the outcome of a command: it does not tell whether a step was tried or failed. This is an early warning: `D8SdsNodeConfiguratorThinPoolMetadataUsage90` and `D8SdsNodeConfiguratorThinPoolMetadataUsage95` fire for this pool as its metadata fills up, and `D8SdsNodeConfiguratorThinPoolMetadataCritical` once it is at least 80% occupied and cannot be extended. If the metadata fills up, writes to the volumes of the pool fail wherever they need a new chunk or go to a chunk shared with a snapshot.
+
+          Possible causes, and where to check each: the LVMVolumeGroup of the pool (`d8 k get lvg -o yaml`), its row in `status.thinPools` above all.
+          - The step does not fit the free space of the Volume Group: compare `status.vgFree` with an extent of the group (`status.extentSize`) and with the growth of the metadata and of the metadata spare LVM keeps beside them, which a step of any pool grows to the largest thin pool metadata of the group. When several pools of the group are at least 50% occupied, they share its free space, and a pool may get less than its whole step. The `Metadata deficit: …` part of the `message` of the pool names the lack of free space only while the metadata are below what the allocations of the pool require; the `message` also names it after a step LVM refused for want of free space, or took leaving the metadata spare short, whether or not the metadata cover that. Add a device to the LVMVolumeGroup or grow its LUN, or delete snapshots and volumes the pool no longer needs.
+          - A command extending the metadata failed: `metadataExtensionFailedAt` of the pool is set, and its `message` names the failure; the error of `lvextend` is in the agent log on the node. LVM refusing the step for want of free space is not such a failure but the cause above.
+          - The metadata has reached the LVM limit: `metadataSize` of the pool is less than an extent below the 16192 MiB LVM allows for thin pool metadata. No Volume Group space helps: delete snapshots and volumes the pool no longer needs, or move volumes to other thin pools.
+          - The agent does not measure the pool, or the pool is not ready: it cannot be read, is inactive or has failed, or its `ready` is `false` for another reason its `message` names. While the agent runs, a pool it does not measure keeps the occupancy of its last measurement; after a restart of the agent, the occupancy is restored from the status: `metadataUsedSize`, rounded up to its cell, as a share of `metadataSize` taken at no more than 16192 MiB, rounded up to hundredths, at most 100%. The agent extends the metadata of no such pool until it measures it, ready, again.
+          - The pool is not in `spec.thinPools` of its LVMVolumeGroup: the agent reports its occupancy but does not extend its metadata.
+          - An LVM scan the agent gave up on holds `vgs`: a Volume Group changed by a metadata step for the occupancy or for a snapshot cannot be read again, and nothing in it is extended until the scan is released; `D8SdsNodeConfiguratorLVMScanAbandoned` reports the scan.
+
+          `sds_node_configurator_thin_pool_metadata_deficit_bytes` is no sign of the lack of free space or of the LVM limit here: it shows how far the metadata is below what the allocations of the pool require, and this alert also fires for a pool whose metadata covers that.
+
+          The alert reads the last value the agent reported within the last 10 minutes: the window covers the scrapes a restart of the agent misses, so the missed scrapes neither resolve the alert nor start its `for` anew, and it resolves on the next evaluation once the agent reports the occupancy below 50%. When the agent stops reporting the pool (the pool or its LVMVolumeGroup is deleted, the pool is gone from the node, or the agent is gone), the alert resolves 10 minutes after the last report.
+    - alert: D8SdsNodeConfiguratorThinPoolMetadataLVMSizeLimit
+      expr: sds_node_configurator_thin_pool_metadata_required_bytes > 16978542592
+      for: 5m
+      labels:
+        severity_level: "8"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: Thin pool metadata requirement exceeds the LVM metadata limit
+        description: |
+          Thin pool `{{ $labels.volume_group }}/{{ $labels.thin_pool }}` on node `{{ $labels.node }}` requires {{ humanize1024 $value }}B of metadata to cover its effective allocation limit, more than the 16192 MiB LVM allows for thin pool metadata. Extra Volume Group space cannot cover it. This is an early warning about the requirement: it does not tell whether the pool still takes writes.
+
+          The requirement follows the larger of two figures: what `allocationLimit` lets the volumes and snapshots of the pool allocate, and what they have already allocated. Which one sets it decides the fix:
+          - the limit is the larger: lower `allocationLimit` of the pool as far as `100%`, checking whether the requirement fits at that limit;
+          - the allocated total is the larger: lowering the limit does not reduce it; delete volumes and snapshots the pool no longer needs, or move volumes to another pool.
+
+          The requirement may stay beyond the limit even at an `allocationLimit` of `100%` with what the pool has already allocated, and a pool large for its chunk may be so with no volumes at all, as at `100%` it needs 96 bytes of metadata per chunk. Then no `allocationLimit` and no Volume Group space brings it within the limit: move volumes to other thin pools, delete volumes the pool no longer needs, and place new volumes in pools whose metadata covers them. Once the metadata cannot be extended further, the message of a pool the agent finds on the node says so.
+
+          A pool missing from the node is judged on its row in `status.thinPools`, so it may keep this alert: a pool still in `spec.thinPools` that is gone from the Volume Group of the same UUID keeps its row with its last published sizes, and its `message` reads `Unable to find ThinPool <name>`; when the agent does not find the Volume Group itself, every row of the group keeps its last published sizes, and its `message` reads `Unable to find VG <name> …`. The message then does not explain this alert, and the figures are not current: find out why the pool or the Volume Group is missing. A pool removed from `spec.thinPools` loses its row, and the alert resolves, once the agent sees the Volume Group and does not find the pool in it; while the agent does not find the Volume Group, that row stays like the others.
+    - alert: D8SdsNodeConfiguratorThinPoolMetadataCritical
+      expr: last_over_time(sds_node_configurator_thin_pool_metadata_verdict_critical[10m]) == 1
+      for: 5m
+      labels:
+        severity_level: "3"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: Thin pool metadata is nearly full and cannot be extended
+        description: |
+          The metadata of thin pool `{{ $labels.volume_group }}/{{ $labels.thin_pool }}` on node `{{ $labels.node }}` is at least 80% occupied, and the agent cannot extend it by one extent: the Volume Group has no room for an extent of the metadata together with the growth of the metadata spare, which LVM grows on any extension to the largest thin pool metadata of the group; the metadata is less than an extent below the LVM limit; or a command extending the metadata (`lvextend --poolmetadatasize`) failed for another reason than a lack of free space and no extension has succeeded since. The LVMVolumeGroup reports `metadataVerdict: CriticalNotExtendable` for the pool, and the alert follows that verdict. Snapshot admission measures the source and its pool afresh, and a new snapshot in such a pool fails once an admission pass that measured the source reaches the verdict; until then, while the pool is reported with `ready=false` or the source is not measured yet, the snapshot waits in `Pending`, as for any temporary cause. A pool the agent cannot measure keeps the verdict, and a new snapshot in it fails as well, unless the pool is reported with `ready=false` or the agent does not find it on the node: then the snapshot waits for the pool. Whatever the verdict, a new snapshot also waits in `Pending`, with `Waiting for pool measurement` in `status.reason`, while the fresh `lvs` that measures the pool for admission still runs from an earlier call or does not answer within its deadline. When the metadata fills up, writes to the volumes of the pool fail wherever they need a new chunk or go to a chunk shared with a snapshot.
+
+          Add a device to the LVMVolumeGroup or grow its LUN so the agent can extend the metadata, or delete snapshots and volumes the pool no longer needs. When `metadataExtensionFailedAt` of the pool is set, the command extending the metadata fails for another reason than a lack of free space, which records nothing and is divided anew on the next measurement: find the error of `lvextend` in the agent log on the node (`sds_node_configurator_thin_pool_metadata_extensions_total{result="command_error"}` counts the attempts whose command reported an error, a refusal for want of free space and a warning of LVM that the metadata spare has no room to grow included) and remove its cause; the agent retries on every measurement pass. The field keeps the time of the first failure since the last successful extension and outlasts a restart of the agent; after a restart, the `message` of the pool names the failure only while the agent measures the pool and the metadata have room to grow, in the Volume Group and under the LVM limit.
+
+          The alert reads the last value the agent reported within the last 10 minutes: the window covers the scrapes a restart of the agent misses, so the missed scrapes do not resolve the alert, and it resolves on the next evaluation once the agent reports the pool out of this state. A pool that cannot be read, an inactive pool and a failed pool keep the `CriticalNotExtendable` published for them until a measurement judges them again, and the agent reports that verdict, so the alert stays while it is so, after a restart of the agent too; the agent does not judge the figures of the status again. A pool whose verdict is `Unknown` has no series for this alert. When the agent stops reporting the pool (the pool or its LVMVolumeGroup is deleted, or the agent is gone), the alert resolves 10 minutes after the last report. A pool missing from the node keeps a `CriticalNotExtendable` its row in `status.thinPools` holds for as long as the row stays: a pool still in `spec.thinPools` that is gone from the Volume Group of the same UUID keeps its row with its last published figures, and its `message` reads `Unable to find ThinPool <name>`; while the agent does not find the Volume Group, every row of the group does so with `Unable to find VG <name> …`, that of a pool removed from `spec.thinPools` among them. The row of a removed pool goes once the agent sees the Volume Group and does not find the pool in it.
+    - alert: D8SdsNodeConfiguratorThinPoolMetadataUsage90
+      expr: last_over_time(sds_node_configurator_lvm_thin_pool_metadata_used_percent[10m]) >= 90
+      for: 5m
+      labels:
+        severity_level: "2"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: Thin pool metadata is 90% full
+        description: |
+          The metadata of thin pool `{{ $labels.volume_group }}/{{ $labels.thin_pool }}` on node `{{ $labels.node }}` is {{ $value | printf "%.1f" }}% occupied. When it fills up, writes to the volumes of the pool fail wherever they need a new chunk or go to a chunk shared with a snapshot.
+
+          Add a device to the LVMVolumeGroup or grow its LUN so the agent can extend the metadata, or delete snapshots and volumes the pool no longer needs.
+
+          The alert reads the last value the agent reported within the last 10 minutes: the window covers the scrapes a restart of the agent misses, so the missed scrapes do not resolve the alert, and it resolves on the next evaluation once the agent reports the pool out of this state. While the agent runs, a pool that cannot be read, an inactive pool and a failed pool keep the occupancy of their last measurement, so the alert stays while it is so. After a restart of the agent, the occupancy of such a pool is restored from the LVMVolumeGroup status: its `metadataUsedSize` as a share of its `metadataSize`, taken at no more than 16192 MiB, rounded up to hundredths, at most 100%. When the agent stops reporting the pool (the pool or its LVMVolumeGroup is deleted, or the agent is gone), the alert resolves 10 minutes after the last report.
+    - alert: D8SdsNodeConfiguratorThinPoolMetadataUsage95
+      expr: last_over_time(sds_node_configurator_lvm_thin_pool_metadata_used_percent[10m]) >= 95
+      for: 5m
+      labels:
+        severity_level: "1"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: Thin pool metadata is 95% full; deleting snapshots still helps now
+        description: |
+          The metadata of thin pool `{{ $labels.volume_group }}/{{ $labels.thin_pool }}` on node `{{ $labels.node }}` is {{ $value | printf "%.1f" }}% occupied. This is the last moment when deleting snapshots or volumes still frees metadata: once the metadata is full, the pool turns read-only, writes to its volumes fail wherever they need a new chunk or go to a chunk shared with a snapshot, and the kernel rejects every message to the pool, deletion of thin volumes and snapshots included.
+
+          Act now: delete snapshots and volumes the pool no longer needs, or add a device to the LVMVolumeGroup or grow its LUN so the agent can extend the metadata.
+
+          The alert reads the last value the agent reported within the last 10 minutes: the window covers the scrapes a restart of the agent misses, so the missed scrapes do not resolve the alert, and it resolves on the next evaluation once the agent reports the pool out of this state. While the agent runs, a pool that cannot be read, an inactive pool and a failed pool keep the occupancy of their last measurement, so the alert stays while it is so. After a restart of the agent, the occupancy of such a pool is restored from the LVMVolumeGroup status: its `metadataUsedSize` as a share of its `metadataSize`, taken at no more than 16192 MiB, rounded up to hundredths, at most 100%. When the agent stops reporting the pool (the pool or its LVMVolumeGroup is deleted, or the agent is gone), the alert resolves 10 minutes after the last report.
+    - alert: D8SdsNodeConfiguratorThinPoolOutOfMetadataSpace
+      expr: last_over_time(sds_node_configurator_thin_pool_write_stopped{cause="out_of_metadata_space"}[10m]) == 1
+      for: 1m
+      labels:
+        severity_level: "1"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: Thin pool is read-only and fails writes that need a new chunk
+        description: |
+          Thin pool `{{ $labels.volume_group }}/{{ $labels.thin_pool }}` on node `{{ $labels.node }}` is read-only without the `needs_check` flag: writes to its volumes fail wherever they need a new chunk or go to a chunk shared with a snapshot. Deleting snapshots or volumes no longer helps, because the kernel rejects every message to the pool, deletion included. The agent reports this state by the mode alone: the kernel puts a pool in this mode when its metadata runs out, but a pool whose device-mapper table sets `read_only` is in the same mode with its metadata not full, and growing the metadata does not return such a pool to writes.
+
+          When the metadata is full, grow it: give the Volume Group room (add a device to the LVMVolumeGroup or grow its LUN) so the agent extends the metadata, or extend it by hand with `lvextend --poolmetadatasize +<size> <volume_group>/<thin_pool>`. Once the metadata has room, a pool the kernel put in this mode because its metadata ran out returns to writes; growing the metadata does not return to writes a pool whose table sets `read_only`, its metadata full or not.
+
+          The alert reads the last value the agent reported within the last 10 minutes: the window covers the scrapes a restart of the agent misses, so the missed scrapes do not resolve the alert, and it resolves on the next evaluation once the agent reports the pool out of this state. When the agent stops reporting the pool (the pool or its LVMVolumeGroup is deleted, the pool cannot be read or is inactive, or the agent is gone), the alert resolves 10 minutes after the last report.
+    - alert: D8SdsNodeConfiguratorThinPoolNeedsRepair
+      expr: last_over_time(sds_node_configurator_thin_pool_write_stopped{cause=~"needs_check|fail"}[10m]) == 1
+      for: 1m
+      labels:
+        severity_level: "1"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: Thin pool needs a repair
+        description: |
+          Thin pool `{{ $labels.volume_group }}/{{ $labels.thin_pool }}` on node `{{ $labels.node }}` needs a repair or has failed (cause `{{ $labels.cause }}`): with `needs_check` its metadata is marked as damaged and the pool is read-only; with `fail` LVM reports the pool failed (`F` in `lv_attr`), which it reports the same way in two cases: the kernel fails every I/O to the pool (its kernel status is `Fail`), or the kernel cannot read the status of the pool, its metadata for example (`Error`), which by itself need not stop writes. `dmsetup status --target thin-pool` on the node tells the two apart: it prints the kernel status of the device of the pool, `<volume_group>-<thin_pool>-tpool`, or `<volume_group>-<thin_pool>` itself when no thin volume of the pool is active, with each `-` inside a name doubled. Neither growing the metadata nor deleting volumes brings it back.
+
+          The recommended course of action, on the node:
+          1. With `fail` and the kernel status `Fail`, remove the cause first: the kernel fails a pool whose device went missing or returns errors, so bring the device of the Volume Group back. Then deactivating and reactivating the Volume Group, `vgchange -an <volume_group>` and `vgchange -ay <volume_group>`, may return the pool to service. It deactivates every volume of the group, so stop the workloads that use them first.
+          2. With `needs_check`, with `fail` and the kernel status `Error`, or when reactivation did not help, repair the pool with `lvconvert --repair <volume_group>/<thin_pool>`. The module installs `thin_repair` at `/var/lib/deckhouse/sds/bin/thin_repair`. When running the node's LVM manually, set `global/thin_repair_executable` to that path; the agent's LVM already uses it. It needs the pool and all its volumes deactivated, so stop the workloads that use them first and plan for downtime of every volume in the pool. It also needs free space in the Volume Group for new metadata.
+
+          The alert reads the last value the agent reported within the last 10 minutes: the window covers the scrapes a restart of the agent misses, so the missed scrapes do not resolve the alert, and it resolves on the next evaluation once the agent reports the pool out of this state. When the agent stops reporting the pool (the pool or its LVMVolumeGroup is deleted, the pool cannot be read or is inactive, or the agent is gone), the alert resolves 10 minutes after the last report.

@@ -1,0 +1,752 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  labels:
+    backup.deckhouse.io/cluster-config: "true"
+    heritage: deckhouse
+    module: sds-node-configurator
+  name: lvmvolumegroups.storage.deckhouse.io
+spec:
+  group: storage.deckhouse.io
+  names:
+    kind: LVMVolumeGroup
+    plural: lvmvolumegroups
+    shortNames:
+    - lvg
+    singular: lvmvolumegroup
+  preserveUnknownFields: false
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - description: Current and total Thin pools count.
+      jsonPath: .status.thinPoolReady
+      name: ThinPools
+      type: string
+    - description: If last configuration has been successfully applied.
+      jsonPath: .status.configurationApplied
+      name: Configuration Applied
+      type: string
+    - description: Resource phase.
+      jsonPath: .status.phase
+      name: phase
+      type: string
+    - description: Whether every stage condition has been reported and passed.
+      jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - description: Node the Volume Group is on.
+      jsonPath: .status.nodes..name
+      name: node
+      type: string
+    - description: Total Volume Group size.
+      jsonPath: .status.vgSize
+      name: size
+      type: string
+    - description: Actual Volume Group size.
+      jsonPath: .status.allocatedSize
+      name: allocated size
+      type: string
+    - description: Actual Volume Group name.
+      jsonPath: .spec.actualVGNameOnTheNode
+      name: VG
+      type: string
+    - description: Volume Group type.
+      jsonPath: .spec.type
+      name: type
+      priority: 1
+      type: string
+    - description: Age of this resource.
+      jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          An interface for managing Volume Groups and Thin pools on the nodes.
+
+          > These resources might be created both by a user and the `sds-node-configurator` controller. `sds-node-configurator` controller will automatically create an LVMVolumeGroup resource if it detects an existing Volume Group on a node tagged with 'storage.deckhouse.io/enabled=true'. Controller will fill in both the 'spec' and 'status' fields.
+          > `spec.thinPools` field must be filled in by yourself.
+        properties:
+          spec:
+            properties:
+              actualVGNameOnTheNode:
+                description: |-
+                  Desired name of a Volume Group. Must be unique for the node it is on.
+                  Must be a valid LVM Volume Group name: up to 127 characters from a-z, A-Z, 0-9, +, _, . and -, not starting with a hyphen, and other than `.` and `..`.
+
+                  > This field is immutable.
+                maxLength: 127
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: The actualVGNameOnTheNode field is immutable.
+                  rule: self == oldSelf
+                - message: A Volume Group name may contain only the characters a-z,
+                    A-Z, 0-9, +, _, . and -.
+                  rule: self.matches('^[a-zA-Z0-9+_.-]+$')
+                - message: A Volume Group name must not start with a hyphen.
+                  rule: '!self.startsWith(''-'')'
+                - message: A Volume Group name must not be '.' or '..'.
+                  rule: self != '.' && self != '..'
+              blockDeviceSelector:
+                description: |-
+                  Desired block device selector.
+
+                  > Note: Selected block devices must belong to the same node for a volume group of type ‘Local’.
+                properties:
+                  matchExpressions:
+                    description: Desired block device selector expressions.
+                    items:
+                      properties:
+                        key:
+                          description: Label key to check.
+                          type: string
+                        operator:
+                          description: Operator used to compare values.
+                          enum:
+                          - In
+                          - NotIn
+                          - Exists
+                          - DoesNotExist
+                          type: string
+                        values:
+                          description: Array of values to compare. Required if the
+                            operator is `In` or `NotIn`.
+                          items:
+                            type: string
+                          type: array
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: Desired block device selector labels.
+                    type: object
+                type: object
+              fileDevices:
+                description: |-
+                  File-backed block devices to create as LVM PVs for this Volume Group.
+
+                  The agent will create a preallocated file in the specified directory,
+                  attach it as a loop device, and use it as a Physical Volume.
+                  File devices and block devices can be used together in the same VG.
+
+                  Each entry is identified by its `name`. `directory` cannot be changed,
+                  and `size` can only be increased: raising it grows the backing file, the
+                  loop device and the Physical Volume in place, without unmounting anything
+                  or interrupting the volumes on top. Lowering it is rejected: giving
+                  capacity back means shrinking the Volume Group, which the module does
+                  not do for file devices; for block devices it only removes an empty
+                  Physical Volume (see `releaseEmptyBlockDevices`).
+
+                  Capacity can therefore be added two ways: raise the size of an existing
+                  entry, or add a new entry under a new name when the extra space has to
+                  come from a different filesystem. Prefer fewer, larger entries — every
+                  entry costs a loop device, a PV and VG metadata, and thick logical volumes
+                  requesting contiguous space get harder to place as free space is spread
+                  across many small PVs.
+
+                  An entry that was never provisioned (it is not present in
+                  `status.nodes[].fileDevices`, for example because it failed validation)
+                  can be removed from the spec. Removing an entry that backs a live PV is
+                  not supported — the module never shrinks a Volume Group; the agent
+                  reports the drift on the `VGConfigurationApplied` condition (reason
+                  `FileDeviceDrift`) and takes no destructive action. The Volume Group
+                  keeps working and stays `Ready`. Freeing space inside a file device is
+                  done with `fstrim` instead, see the module FAQ.
+                items:
+                  properties:
+                    directory:
+                      description: |-
+                        Absolute directory on the node's filesystem where the backing file
+                        will be created.
+
+                        Must be the module's configured base directory
+                        (fileDevicesDirectory, default /var/lib/deckhouse/sds/file-devices) or a
+                        subdirectory of it; the agent rejects paths outside that subtree so a
+                        stray entry cannot fill an arbitrary host path. The previous default,
+                        /opt/deckhouse/sds/file-devices, is still accepted: this field is
+                        immutable, so an entry created before the directory moved cannot be
+                        edited to the new one.
+
+                        The agent creates the directory automatically (mkdir -p) if it does
+                        not exist. The path must be absolute and must not contain '..'
+                        segments. Provisioning fails if the path is on a read-only
+                        filesystem, a non-directory component is in the way, or there is not
+                        enough free space for the requested size.
+                      maxLength: 4096
+                      pattern: ^/[^/]+(/[^/]+)*$
+                      type: string
+                    name:
+                      description: |-
+                        Identifier of this file device within the Volume Group, unique among
+                        the entries of this LVMVolumeGroup. It becomes part of the backing
+                        file's name on the node, so it is restricted to lowercase
+                        alphanumerics and '-'.
+
+                        > This field is the entry's key: an entry is identified by it, and
+                        > changing it is not an edit but the removal of one entry and the
+                        > addition of another. If the old name had already been provisioned,
+                        > its Physical Volume stays in the Volume Group and the agent reports
+                        > it on the `VGConfigurationApplied` condition.
+                      maxLength: 63
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    size:
+                      description: |-
+                        Size of the preallocated backing file. Must be at least 1Gi;
+                        a smaller value is rejected at admission, because `size` cannot
+                        be lowered afterwards and an entry accepted below the minimum is
+                        one the agent refuses forever.
+
+                        Only binary units are accepted. Decimal units are rejected at
+                        admission for the same reason: `1G` is 10^9 bytes, which is below
+                        the 1Gi (2^30 bytes) minimum, and the mistake is easy to miss.
+
+                        The value must be a whole number of the unit it names: `1536Mi`,
+                        not `1.5Gi`. A Physical Volume is always a little smaller than
+                        its backing file (LVM keeps metadata at the head of the device
+                        and then rounds down to whole extents), and the reconciler treats
+                        a difference of up to one extent as "already the right size". That
+                        tolerance covers the metadata gap exactly as long as the requested
+                        size is a whole number of mebibytes; a finer value can leave a
+                        permanent gap the agent would try to close on every reconcile.
+                      maxLength: 32
+                      pattern: ^[0-9]+(Mi|Gi|Ti|Pi|Ei)$
+                      type: string
+                  required:
+                  - directory
+                  - name
+                  - size
+                  type: object
+                  x-kubernetes-validations:
+                  - message: A fileDevices entry's 'size' must be at least 1Gi.
+                    rule: quantity(self.size).compareTo(quantity('1Gi')) >= 0
+                  - message: A fileDevices entry's 'directory' is immutable.
+                    rule: self.directory == oldSelf.directory
+                  - message: A fileDevices entry's 'size' can only be increased. Shrinking
+                      a Volume Group is not supported.
+                    rule: quantity(self.size).compareTo(quantity(oldSelf.size)) >=
+                      0
+                maxItems: 32
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              local:
+                description: Desired configuration for a local Volume Group.
+                properties:
+                  nodeName:
+                    description: |-
+                      Desired node for the LVM Volume Group.
+
+                      > This field is immutable.
+                    type: string
+                    x-kubernetes-validations:
+                    - message: The nodeName field is immutable.
+                      rule: self == oldSelf
+                required:
+                - nodeName
+                type: object
+              releaseEmptyBlockDevices:
+                description: |-
+                  Lets the agent take a block device out of the Volume Group once it no longer
+                  matches `blockDeviceSelector`, provided its Physical Volume is empty.
+
+                  When `true`, the agent runs `vgreduce` and `pvremove` for such a device,
+                  and only when all of these hold:
+
+                  - the BlockDevice exists, its labels do not match `blockDeviceSelector`, and it has no `Missing` condition;
+                  - no other BlockDevice on the node carries the same Physical Volume;
+                  - the Physical Volume holds no data (`pv_used` is zero when checked right before `vgreduce`);
+                  - the Physical Volume belongs to this Volume Group, which carries the tag of this resource, is neither shared nor owned by another host, and keeps at least one other Physical Volume;
+                  - no `pvmove` is running in the Volume Group;
+                  - no thin pool sized as a percentage would be larger than its share of the Volume Group without this Physical Volume;
+                  - all of the above has held on two reconciliation passes at least a minute apart.
+
+                  A Physical Volume that still holds data is never touched: the condition
+                  `VGConfigurationApplied` names the device and the amount of data on it, and the
+                  data has to be moved off with `pvmove` on the node first. With the default
+                  `false` the agent removes nothing and the same condition tells what to do.
+
+                  Use it with a `blockDeviceSelector` on labels that stay with the device, not on the
+                  `status.blockdevice.storage.deckhouse.io/*` labels, which the agent changes itself.
+
+                  File devices (`fileDevices`) are not affected by this field.
+                type: boolean
+              thinPools:
+                description: Desired thin pool configuration.
+                items:
+                  properties:
+                    allocationLimit:
+                      default: 150%
+                      description: |-
+                        Overprovisioning limit of the thin pool: the total size counted against the allocation budget for thin volumes and snapshots may not exceed the pool size multiplied by this value. `100%` sets the calculated budget equal to the pool data size; it does not prevent physical pool exhaustion from subsequent copy-on-write growth of snapshot data when the source is overwritten. See snapshot accounting in the FAQ: https://deckhouse.io/modules/sds-node-configurator/faq.html#read-only-snapshots.
+
+                        The value can be changed at any time. Lowering it below the size already allocated keeps the existing volumes but refuses new volumes, expansions and snapshots in the pool.
+                        The agent sizes metadata for a pool it creates or extends to cover the
+                        allocation budget at this limit.
+                      pattern: ^[1-9][0-9]{2,3}%$
+                      type: string
+                    chunkProfile:
+                      description: |-
+                        Profile used to choose the chunk size when creating the pool. Without this
+                        field LVM chooses the chunk as for lvcreate without a chunk or metadata size.
+                        Before the pool appears in status.thinPools, the field may be added, changed
+                        or removed. Once a row with this name is present in the old status, the profile
+                        is immutable: changing, adding or removing it is rejected. It must match
+                        the previous spec entry with the same name; an absent previous entry means empty.
+                        In a set template, profiles may be edited freely and apply to pools not created yet.
+                        Created pools retain the profile from the child's current spec, including an empty value.
+
+                        Snapshots chooses the smallest chunk that lets the pool grow to roughly twice
+                        the Volume Group's size while metadata covers the entry's allocationLimit. A
+                        higher allocationLimit at creation may require a larger chunk. Smaller chunks
+                        make writes after snapshots faster and snapshots occupy less space.
+                        Capacity uses a larger chunk for smaller Volume Groups, allowing further pool
+                        growth at the cost of slower writes after snapshots and larger snapshots. For
+                        larger Volume Groups the profiles choose the same chunk.
+
+                        The actual chunk size is in status.thinPools[].chunkSize.
+                      enum:
+                      - Snapshots
+                      - Capacity
+                      type: string
+                    name:
+                      description: |-
+                        Desired thin pool name.
+                        Must be a valid LVM logical volume name: up to 127 characters from a-z, A-Z, 0-9, +, _, . and -, not starting with a hyphen or with snapshot or pvmove, not `.` or `..`, and not containing a suffix LVM reserves for its internal volumes, such as _tdata or _tmeta.
+
+                        > This field is immutable.
+                      maxLength: 127
+                      minLength: 1
+                      type: string
+                      x-kubernetes-validations:
+                      - message: A logical volume name may contain only the characters
+                          a-z, A-Z, 0-9, +, _, . and -.
+                        rule: self.matches('^[a-zA-Z0-9+_.-]+$')
+                      - message: A logical volume name must not start with a hyphen.
+                        rule: '!self.startsWith(''-'')'
+                      - message: A logical volume name must not be '.' or '..'.
+                        rule: self != '.' && self != '..'
+                      - message: LVM reserves logical volume names that start with
+                          snapshot or pvmove.
+                        rule: '!self.startsWith(''snapshot'') && !self.startsWith(''pvmove'')'
+                      - message: LVM reserves logical volume names that contain _cdata,
+                          _cmeta, _corig, _cpool, _cvol, _wcorig, _mimage, _mlog,
+                          _rimage, _rmeta, _tdata, _tmeta, _vdata, _imeta, _iorig,
+                          _pmspare or _vorigin.
+                        rule: '!self.matches(''_(cdata|cmeta|corig|cpool|cvol|wcorig|mimage|mlog|rimage|rmeta|tdata|tmeta|vdata|imeta|iorig|pmspare|vorigin)'')'
+                    size:
+                      description: |-
+                        Desired thin pool size. Might be specified as number or percent size of total Volume Group space.
+
+                        > Note, that if you specify the percent size, the thin pool will be automatically extended when Volume Group is extended.
+                      pattern: ^[0-9]+(\.[0-9]+)?(E|P|T|G|M|k|Ei|Pi|Ti|Gi|Mi|Ki)?$|^[1-9][0-9]?%$|100%
+                      x-kubernetes-int-or-string: true
+                  required:
+                  - name
+                  - size
+                  type: object
+                maxItems: 256
+                type: array
+              type:
+                description: |-
+                  Type of a Volume Group.
+
+                  Possible values:
+
+                  - `Local`: Local volume group; the devices used are not distributed (not Shared LUN).
+                enum:
+                - Local
+                type: string
+                x-kubernetes-validations:
+                - message: The type field is immutable.
+                  rule: self == oldSelf
+            required:
+            - actualVGNameOnTheNode
+            - type
+            type: object
+            x-kubernetes-validations:
+            - message: The 'local' field is required when the 'type' field is 'Local'.
+              rule: (self.type == "Local" && has(self.local)) || self.type != "Local"
+            - message: At least one of 'blockDeviceSelector' or 'fileDevices' must
+                be specified.
+              rule: has(self.blockDeviceSelector) || (has(self.fileDevices) && size(self.fileDevices)
+                > 0)
+          status:
+            properties:
+              allocatedSize:
+                anyOf:
+                - type: integer
+                - type: string
+                description: Amount of space currently occupied on the Volume Group.
+                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                x-kubernetes-int-or-string: true
+              conditions:
+                description: LVMVolumeGroup conditions.
+                items:
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        Timestamp of the last status transition for this condition. It is not bumped
+                        when only the reason or the message changes.
+                      format: date-time
+                      type: string
+                    message:
+                      description: Information about the current status.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: The value of `metadata.generation` this condition
+                        was set against.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        Machine-readable reason for the current status, suitable for log filtering
+                        and alerting.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: Condition status.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: Condition type.
+                      enum:
+                      - VGConfigurationApplied
+                      - VGReady
+                      - NodeReady
+                      - AgentReady
+                      - Ready
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              configurationApplied:
+                description: Indicates if the last configuration has been successfully
+                  applied.
+                type: string
+              extentSize:
+                anyOf:
+                - type: integer
+                - type: string
+                description: Physical extent size of the Volume Group.
+                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                x-kubernetes-int-or-string: true
+              nodes:
+                description: Information about the nodes the Volume Group is on.
+                items:
+                  properties:
+                    devices:
+                      description: Information about the devices used in the Volume
+                        Group on the current node.
+                      items:
+                        properties:
+                          blockDevice:
+                            description: Name of the corresponding block device resource.
+                            type: string
+                          devSize:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            description: Block device size.
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                          path:
+                            description: Device path on the node (e.g., `/dev/sda`).
+                            type: string
+                          pvSize:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            description: Physical Volume size.
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                          pvUUID:
+                            description: LVM Physical Volume UUID.
+                            type: string
+                        type: object
+                      type: array
+                    fileDevices:
+                      description: Information about the file-backed devices used
+                        in the Volume Group on the current node.
+                      items:
+                        properties:
+                          filePath:
+                            description: Path to the backing file on the node.
+                            type: string
+                          loopDevice:
+                            description: Loop device path (e.g., `/dev/loop0`).
+                            type: string
+                          name:
+                            description: |-
+                              Name of the `spec.fileDevices` entry this device was provisioned from.
+
+                              An entry present here backs a live Physical Volume and cannot be
+                              removed from the spec; an entry absent from this list has not been
+                              provisioned and may be removed.
+                            type: string
+                          pvUUID:
+                            description: LVM Physical Volume UUID.
+                            type: string
+                          size:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            description: |-
+                              Size of the Physical Volume created on the backing file.
+                              This is slightly smaller than the requested `spec.fileDevices[].size`
+                              because LVM reserves space for PV metadata (the same way
+                              `status.nodes[].devices[].pvSize` differs from the raw device size).
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                        type: object
+                      type: array
+                    name:
+                      description: Node name.
+                      type: string
+                  type: object
+                type: array
+              observedGeneration:
+                description: |-
+                  The value of `metadata.generation` the conditions watcher last computed a
+                  verdict against. When it trails `metadata.generation`, the phase and the
+                  aggregate `Ready` condition still describe the previous spec.
+
+                  Only the conditions watcher sets it, because it is the only writer that
+                  looks at the resource as a whole. The agent and the infrastructure watcher
+                  each own individual stage conditions and stamp the generation on those.
+                format: int64
+                minimum: 0
+                type: integer
+              phase:
+                description: General LVMVolumeGroup condition.
+                enum:
+                - Pending
+                - Ready
+                - NotReady
+                - Terminating
+                - ""
+                type: string
+              thinPoolReady:
+                description: Shows the number of healthy and total thin pools.
+                type: string
+              thinPools:
+                description: |-
+                  Current state of the Volume Group's thin pools.
+
+                  > Might be empty if there are no thin pools in the Volume Group.
+                items:
+                  properties:
+                    actualSize:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      description: Thin pool capacity.
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    allocatedSize:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      description: |-
+                        Total size charged to the thin pool's volume budget. Successfully measured active
+                        thin volumes protected from writes count by their occupied size, rounded up to the
+                        publication step; all other volumes, including unmeasured snapshots, count by their
+                        declared size.
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    allocationLimit:
+                      default: 150%
+                      description: |-
+                        Overprovisioning limit applied to the thin pool, taken from the spec. The agent
+                        sizes metadata for a pool it creates or extends to cover the allocation budget.
+                      pattern: ^[1-9][0-9]{2,3}%$
+                      type: string
+                    availableSpace:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      description: |-
+                        The remaining allocation budget of the thin pool: `actualSize` multiplied by
+                        `allocationLimit`, minus `allocatedSize`. A new volume in the pool is checked against
+                        it; it can be negative. It is not physical free space: the budget can exceed
+                        the data space of the pool.
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    chunkSize:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      description: |-
+                        Chunk size of the thin pool as LVM reports it: the unit in which the pool allocates
+                        data and copies it on a write after a snapshot. Fixed when the pool is created.
+                        No value means that the agent of this version does not publish it.
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    maxAddressableSize:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      description: |-
+                        The largest `actualSize` this pool can reach with its `chunkSize`: beyond it the pool
+                        metadata, which LVM caps in size, could not map all the data. The agent does not grow
+                        the pool past it and reports the refusal on the `VGConfigurationApplied` condition.
+                        This limits the pool's own size, not how much its volumes may request: that is `allocationLimit`.
+                        No value means that the agent of this version does not publish it.
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    message:
+                      description: |-
+                        Information about the pool status. May be non-empty even when ready is true;
+                        in that case it is a warning, for example about insufficient metadata or
+                        a pool size below the requested size. Pool readiness is determined by ready.
+                      type: string
+                    metadataExtensionFailedAt:
+                      description: |-
+                        When a command extending the thin pool metadata failed and no extension has succeeded
+                        since: the time of the first such failure. A failed command is one that ran and exited
+                        with an error, after which the metadata was not read back at the target size; any other
+                        attempt, one that did not run to an exit (not started, past its deadline, cancelled) or
+                        one that exited without an error but left the metadata below the target, neither sets
+                        nor clears the field.
+
+                        The agent clears it when an extension succeeds and when a pass that measured the metadata
+                        occupancy finds that the metadata needs no extension; a pass that could not measure the
+                        occupancy, of an inactive pool or one whose state could not be read, leaves it as it is.
+                        Kept in the status, the failure outlasts a restart of the agent. A Volume Group recreated
+                        under the same name (`status.vgUUID` changes) may carry the failure over to a pool of the
+                        same name until one of the two clears it; the failure does not hold back an extension, so
+                        the first one to succeed clears it.
+
+                        While it is set, metadata at least 80% occupied is `CriticalNotExtendable` even when the
+                        Volume Group has room for an extension. The error of the command is in the agent log.
+                      format: date-time
+                      type: string
+                    metadataSize:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      description: |-
+                        Size of the thin pool metadata: the hidden logical volume `<pool>_tmeta`, which maps
+                        the blocks of the pool's volumes onto its data. The agent publishes it from periodic
+                        measurements of the node, falling back to the metadata logical volume's size from
+                        `lvs --all` when a measurement is unavailable. It changes only when the metadata is
+                        extended; LVM caps its size.
+
+                        No value means that the agent of this version does not publish it.
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    metadataUsedSize:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      description: |-
+                        How much of `metadataSize` is occupied, as the kernel reports the metadata occupancy
+                        that LVM displays as a percentage. It is an upper bound as of the agent's last
+                        measurement of the node: not less than what the metadata held then, and above it by
+                        no more than the agent's publication step. The agent publishes it from periodic
+                        measurements of the node.
+
+                        While the pool is not active or its state could not be read, the occupancy is not
+                        measured: the field keeps the value published before, and metadataVerdict is Unknown;
+                        in the latter case ready is false. No value means that the agent of this version does
+                        not publish it, or that it has not measured the pool yet.
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    metadataVerdict:
+                      description: |-
+                        Verdict on the thin pool metadata. The agent publishes it from periodic measurements of the node.
+
+                        - `CriticalNotExtendable`: the metadata is at least 80% occupied, and the agent cannot extend it: the Volume Group has no room left for an extension step, `metadataSize` is already as large as LVM allows, or a command extending the metadata failed and no extension has succeeded since (`metadataExtensionFailedAt` is set). A new volume or snapshot in this pool may exhaust the metadata, and then I/O stops for every volume in the pool.
+                        - `Normal`: there is no such verdict: the metadata is less than 80% occupied, or the agent can still extend it.
+                        - `Unknown`: the agent computes the verdict but could not measure metadata occupancy because the pool is inactive or its state could not be read.
+                        - Empty: the agent of this version does not compute the verdict; the field is published in the API before agents fill it.
+
+                        Together with `metadataSize`, `metadataUsedSize` and `status.vgFree` it tells what to
+                        do: extend the Volume Group, or free metadata by deleting snapshots.
+
+                        Like the other figures of the thin pool, it is current only while the `AgentReady`
+                        condition of the LVMVolumeGroup is `True`.
+                      enum:
+                      - Unknown
+                      - Normal
+                      - CriticalNotExtendable
+                      - ""
+                      type: string
+                    name:
+                      description: Thin pool name.
+                      type: string
+                    ready:
+                      description: |-
+                        Thin pool health status. False also when the agent could not read the pool's
+                        kernel state in time: message explains the failure, metadataUsedSize keeps the
+                        value published before, if any, and metadataVerdict is Unknown.
+                      type: boolean
+                    usedSize:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      description: |-
+                        Occupied size of the thin pool's data. It is an upper bound as of the agent's last
+                        measurement of the node: not less than what the pool held then, and above it by no
+                        more than the agent's publication step. The precision of the measurement may change;
+                        the bound does not.
+
+                        While the pool is not measured, the field holds what LVM reports for the pool, rounded
+                        up by the same step, and when LVM reports nothing either, the value published before.
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                  required:
+                  - actualSize
+                  - name
+                  - usedSize
+                  type: object
+                type: array
+              vgFree:
+                anyOf:
+                - type: integer
+                - type: string
+                description: Volume Group free space.
+                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                x-kubernetes-int-or-string: true
+              vgSize:
+                anyOf:
+                - type: integer
+                - type: string
+                description: Volume Group capacity.
+                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                x-kubernetes-int-or-string: true
+              vgUUID:
+                description: Volume Group UUID.
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

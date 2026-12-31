@@ -26,6 +26,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/images/sds-common-scheduler-extender/pkg/consts"
@@ -115,7 +116,7 @@ func TestFilterNodeForReplicatedPVCs_LocalBound(t *testing.T) {
 	t.Run("node with replica passes", func(t *testing.T) {
 		node := testNode("node-1", true)
 		cl := newFakeClient(rsc, rsp, lvg1, lvg2, pvc, pv, rv, sc, node)
-		ok, reason, _ := filterNodeForReplicatedPVCs(ctx, log, cl, "node-1", node, replicatedPVCs, scUsedByPVCs, pvcRequests)
+		ok, reason, _ := filterReplicatedOnNode(ctx, log, cl, "node-1", node, replicatedPVCs, scUsedByPVCs, pvcRequests)
 		assert.True(t, ok, "node-1 should pass (has replica): %s", reason)
 	})
 
@@ -123,7 +124,7 @@ func TestFilterNodeForReplicatedPVCs_LocalBound(t *testing.T) {
 		node := testNode("node-3", true)
 		lvg3 := readyLVGOnNode("lvg3", "node-3", hundredGiB, 50*oneGiB)
 		cl := newFakeClient(rsc, rsp, lvg1, lvg2, lvg3, pvc, pv, rv, sc, node)
-		ok, reason, _ := filterNodeForReplicatedPVCs(ctx, log, cl, "node-3", node, replicatedPVCs, scUsedByPVCs, pvcRequests)
+		ok, reason, _ := filterReplicatedOnNode(ctx, log, cl, "node-3", node, replicatedPVCs, scUsedByPVCs, pvcRequests)
 		assert.False(t, ok, "node-3 should be rejected (no replica)")
 		assert.Contains(t, reason, "no diskful replica")
 	})
@@ -131,7 +132,7 @@ func TestFilterNodeForReplicatedPVCs_LocalBound(t *testing.T) {
 	t.Run("node without replicated label rejected", func(t *testing.T) {
 		node := testNode("node-1", false)
 		cl := newFakeClient(rsc, rsp, lvg1, lvg2, pvc, pv, rv, sc, node)
-		ok, reason, _ := filterNodeForReplicatedPVCs(ctx, log, cl, "node-1", node, replicatedPVCs, scUsedByPVCs, pvcRequests)
+		ok, reason, _ := filterReplicatedOnNode(ctx, log, cl, "node-1", node, replicatedPVCs, scUsedByPVCs, pvcRequests)
 		assert.False(t, ok, "node without label should be rejected")
 		assert.Contains(t, reason, srv.AgentNodeLabelKey)
 	})
@@ -165,7 +166,7 @@ func TestFilterNodeForReplicatedPVCs_AnyBound(t *testing.T) {
 	t.Run("node without replica passes for VolumeAccessAny", func(t *testing.T) {
 		node := testNode("node-2", true)
 		cl := newFakeClient(rsc, rsp, lvg1, pvc, pv, rv, sc, node)
-		ok, reason, _ := filterNodeForReplicatedPVCs(ctx, log, cl, "node-2", node, replicatedPVCs, scUsedByPVCs, pvcRequests)
+		ok, reason, _ := filterReplicatedOnNode(ctx, log, cl, "node-2", node, replicatedPVCs, scUsedByPVCs, pvcRequests)
 		assert.True(t, ok, "node-2 should pass for Any access: %s", reason)
 	})
 }
@@ -198,14 +199,14 @@ func TestFilterNodeForReplicatedPVCs_EventuallyLocalBound(t *testing.T) {
 	t.Run("node with LVG passes", func(t *testing.T) {
 		node := testNode("node-1", true)
 		cl := newFakeClient(rsc, rsp, lvg1, pvc, pv, rv, sc, node)
-		ok, reason, _ := filterNodeForReplicatedPVCs(ctx, log, cl, "node-1", node, replicatedPVCs, scUsedByPVCs, pvcRequests)
+		ok, reason, _ := filterReplicatedOnNode(ctx, log, cl, "node-1", node, replicatedPVCs, scUsedByPVCs, pvcRequests)
 		assert.True(t, ok, "node-1 should pass (has LVG with space): %s", reason)
 	})
 
 	t.Run("node without LVG rejected", func(t *testing.T) {
 		node := testNode("node-2", true)
 		cl := newFakeClient(rsc, rsp, lvg1, pvc, pv, rv, sc, node)
-		ok, reason, _ := filterNodeForReplicatedPVCs(ctx, log, cl, "node-2", node, replicatedPVCs, scUsedByPVCs, pvcRequests)
+		ok, reason, _ := filterReplicatedOnNode(ctx, log, cl, "node-2", node, replicatedPVCs, scUsedByPVCs, pvcRequests)
 		assert.False(t, ok, "node-2 should be rejected (no LVG)")
 		assert.Contains(t, reason, "no LVG from RSP")
 	})
@@ -240,12 +241,9 @@ func TestScoreNodes_ReplicaLocality(t *testing.T) {
 	pvcRequests := map[string]PVCRequest{
 		pvc.Name: {DeviceType: consts.Thick, RequestedSize: oneGiB},
 	}
-	replicaLocations := map[string][]string{
-		pvc.Name: {"node-1"},
-	}
 
 	nodeNames := []string{"node-1", "node-2"}
-	scores, err := scoreNodes(ctx, log, cl, schedulerCache, &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, replicaLocations, 1.0)
+	scores, err := scoreNodes(ctx, log, cl, testReplicaReader(), schedulerCache, &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, 1.0)
 	require.NoError(t, err)
 
 	scoreMap := make(map[string]int, len(scores))
@@ -292,12 +290,9 @@ func TestScoreNodes_VolumeAccessAny(t *testing.T) {
 	pvcRequests := map[string]PVCRequest{
 		pvc.Name: {DeviceType: consts.Thick, RequestedSize: oneGiB},
 	}
-	replicaLocations := map[string][]string{
-		pvc.Name: {"node-1"},
-	}
 
 	nodeNames := []string{"node-1", "node-2"}
-	scores, err := scoreNodes(ctx, log, cl, schedulerCache, &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, replicaLocations, 1.0)
+	scores, err := scoreNodes(ctx, log, cl, testReplicaReader(), schedulerCache, &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, 1.0)
 	require.NoError(t, err)
 
 	scoreMap := make(map[string]int, len(scores))
@@ -343,13 +338,9 @@ func TestScoreNodes_MultiVolume_ReplicaIntersection(t *testing.T) {
 		pvcA.Name: {DeviceType: consts.Thick, RequestedSize: oneGiB},
 		pvcB.Name: {DeviceType: consts.Thick, RequestedSize: oneGiB},
 	}
-	replicaLocations := map[string][]string{
-		pvcA.Name: {"node-1", "node-2"},
-		pvcB.Name: {"node-2", "node-3"},
-	}
 
 	nodeNames := []string{"node-1", "node-2", "node-3"}
-	scores, err := scoreNodes(ctx, log, cl, newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, replicaLocations, 1.0)
+	scores, err := scoreNodes(ctx, log, cl, testReplicaReader(), newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, 1.0)
 	require.NoError(t, err)
 
 	scoreMap := make(map[string]int, len(scores))
@@ -392,13 +383,9 @@ func TestScoreNodes_MultiVolume_AllReplicasOnAllNodes(t *testing.T) {
 		pvcA.Name: {DeviceType: consts.Thick, RequestedSize: oneGiB},
 		pvcB.Name: {DeviceType: consts.Thick, RequestedSize: oneGiB},
 	}
-	replicaLocations := map[string][]string{
-		pvcA.Name: {"node-1", "node-2"},
-		pvcB.Name: {"node-1", "node-2"},
-	}
 
 	nodeNames := []string{"node-1", "node-2"}
-	scores, err := scoreNodes(ctx, log, cl, newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, replicaLocations, 1.0)
+	scores, err := scoreNodes(ctx, log, cl, testReplicaReader(), newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, 1.0)
 	require.NoError(t, err)
 
 	scoreMap := make(map[string]int, len(scores))
@@ -443,14 +430,9 @@ func TestScoreNodes_ThreeVolumes_PartialOverlap(t *testing.T) {
 		pvcB.Name: {DeviceType: consts.Thick, RequestedSize: oneGiB},
 		pvcC.Name: {DeviceType: consts.Thick, RequestedSize: oneGiB},
 	}
-	replicaLocations := map[string][]string{
-		pvcA.Name: {"node-1", "node-2", "node-3"},
-		pvcB.Name: {"node-1", "node-2"},
-		pvcC.Name: {"node-1"},
-	}
 
 	nodeNames := []string{"node-1", "node-2", "node-3"}
-	scores, err := scoreNodes(ctx, log, cl, newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, replicaLocations, 1.0)
+	scores, err := scoreNodes(ctx, log, cl, testReplicaReader(), newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, 1.0)
 	require.NoError(t, err)
 
 	scoreMap := make(map[string]int, len(scores))
@@ -509,12 +491,9 @@ func TestScoreNodes_MixedLocalThickAndReplicated_SameLVG(t *testing.T) {
 		localPVC.Name: {DeviceType: consts.Thick, RequestedSize: oneGiB},
 		replPVC.Name:  {DeviceType: consts.Thick, RequestedSize: oneGiB},
 	}
-	replicaLocations := map[string][]string{
-		replPVC.Name: {"node-1"},
-	}
 
 	nodeNames := []string{"node-1"}
-	scores, err := scoreNodes(ctx, log, cl, newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, replicaLocations, 1.0)
+	scores, err := scoreNodes(ctx, log, cl, testReplicaReader(), newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, 1.0)
 	require.NoError(t, err)
 
 	require.Len(t, scores, 1)
@@ -564,12 +543,9 @@ func TestScoreNodes_MixedLocalAndReplicated_DifferentLVGs(t *testing.T) {
 		localPVC.Name: {DeviceType: consts.Thick, RequestedSize: oneGiB},
 		replPVC.Name:  {DeviceType: consts.Thick, RequestedSize: oneGiB},
 	}
-	replicaLocations := map[string][]string{
-		replPVC.Name: {"node-2"},
-	}
 
 	nodeNames := []string{"node-1", "node-2"}
-	scores, err := scoreNodes(ctx, log, cl, newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, replicaLocations, 1.0)
+	scores, err := scoreNodes(ctx, log, cl, testReplicaReader(), newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, 1.0)
 	require.NoError(t, err)
 
 	scoreMap := make(map[string]int, len(scores))
@@ -624,12 +600,9 @@ func TestScoreNodes_MixedLocalThinAndReplicatedThick(t *testing.T) {
 		localPVC.Name: {DeviceType: consts.Thin, RequestedSize: oneGiB},
 		replPVC.Name:  {DeviceType: consts.Thick, RequestedSize: oneGiB},
 	}
-	replicaLocations := map[string][]string{
-		replPVC.Name: {"node-1"},
-	}
 
 	nodeNames := []string{"node-1", "node-2"}
-	scores, err := scoreNodes(ctx, log, cl, newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, replicaLocations, 1.0)
+	scores, err := scoreNodes(ctx, log, cl, testReplicaReader(), newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, 1.0)
 	require.NoError(t, err)
 
 	scoreMap := make(map[string]int, len(scores))
@@ -681,12 +654,9 @@ func TestScoreNodes_MixedLocalAndReplicated_VolumeAccessAny(t *testing.T) {
 		localPVC.Name: {DeviceType: consts.Thick, RequestedSize: oneGiB},
 		replPVC.Name:  {DeviceType: consts.Thick, RequestedSize: oneGiB},
 	}
-	replicaLocations := map[string][]string{
-		replPVC.Name: {"node-1"},
-	}
 
 	nodeNames := []string{"node-1", "node-2"}
-	scores, err := scoreNodes(ctx, log, cl, newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, replicaLocations, 1.0)
+	scores, err := scoreNodes(ctx, log, cl, testReplicaReader(), newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, 1.0)
 	require.NoError(t, err)
 
 	scoreMap := make(map[string]int, len(scores))
@@ -720,10 +690,9 @@ func TestScoreNodes_ReplicatedPending(t *testing.T) {
 	pvcRequests := map[string]PVCRequest{
 		pendingPVC.Name: {DeviceType: consts.Thick, RequestedSize: oneGiB},
 	}
-	replicaLocations := map[string][]string{}
 
 	nodeNames := []string{"node-1", "node-2"}
-	scores, err := scoreNodes(ctx, log, cl, newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, replicaLocations, 1.0)
+	scores, err := scoreNodes(ctx, log, cl, testReplicaReader(), newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, 1.0)
 	require.NoError(t, err)
 
 	scoreMap := make(map[string]int, len(scores))
@@ -764,10 +733,9 @@ func TestScoreNodes_ShadowDiskfulCountsAsReplica(t *testing.T) {
 	managedPVCs := map[string]*corev1.PersistentVolumeClaim{pvc.Name: pvc}
 	scUsedByPVCs := map[string]*storagev1.StorageClass{scName: sc}
 	pvcRequests := map[string]PVCRequest{pvc.Name: {DeviceType: consts.Thick, RequestedSize: oneGiB}}
-	replicaLocations := map[string][]string{pvc.Name: {"node-1"}}
 
 	nodeNames := []string{"node-1", "node-2"}
-	scores, err := scoreNodes(ctx, log, cl, newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, replicaLocations, 1.0)
+	scores, err := scoreNodes(ctx, log, cl, testReplicaReader(), newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, 1.0)
 	require.NoError(t, err)
 
 	scoreMap := make(map[string]int, len(scores))
@@ -817,13 +785,9 @@ func TestScoreNodes_MixedVolumeAccess_LocalAndAny(t *testing.T) {
 		localPVC.Name: {DeviceType: consts.Thick, RequestedSize: oneGiB},
 		anyPVC.Name:   {DeviceType: consts.Thick, RequestedSize: oneGiB},
 	}
-	replicaLocations := map[string][]string{
-		localPVC.Name: {"node-1", "node-2"},
-		anyPVC.Name:   {"node-1"},
-	}
 
 	nodeNames := []string{"node-1", "node-2"}
-	scores, err := scoreNodes(ctx, log, cl, newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, replicaLocations, 1.0)
+	scores, err := scoreNodes(ctx, log, cl, testReplicaReader(), newTestCache(), &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, 1.0)
 	require.NoError(t, err)
 
 	scoreMap := make(map[string]int, len(scores))
@@ -835,4 +799,20 @@ func TestScoreNodes_MixedVolumeAccess_LocalAndAny(t *testing.T) {
 	// Any PVC does NOT count
 	assert.Equal(t, 10, scoreMap["node-1"], "node-1 should get 10 (1/1 Local hits)")
 	assert.Equal(t, 10, scoreMap["node-2"], "node-2 should get 10 (1/1 Local hits)")
+}
+
+// filterReplicatedOnNode resolves the placements of the PVCs and checks one node for them, the
+// way filterNodes does, with no claims of local PVCs.
+func filterReplicatedOnNode(
+	ctx context.Context,
+	log logger.Logger,
+	cl client.Client,
+	nodeName string,
+	node *corev1.Node,
+	replicatedPVCs map[string]*corev1.PersistentVolumeClaim,
+	scUsedByPVCs map[string]*storagev1.StorageClass,
+	pvcRequests map[string]PVCRequest,
+) (bool, string, []poolClaim) {
+	placements := resolveReplicatedPlacements(ctx, log, cl, testReplicaReader(), replicatedPVCs, scUsedByPVCs, pvcRequests)
+	return filterNodeForReplicatedPVCs(ctx, log, cl, newTestCache(), nodeName, node, placements, nil, nil)
 }

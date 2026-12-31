@@ -36,6 +36,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolalloc"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
@@ -181,7 +182,7 @@ func TestLLVExtenderPercentSizeVolumeIsNotExtended(t *testing.T) {
 		cache.New(),
 		utils.NewCommands(),
 		nil,
-		ReconcilerConfig{NodeName: testNodeName, ThinPools: &thinpoolalloc.Locks{}},
+		ReconcilerConfig{NodeName: testNodeName, ThinPools: &thinpoolalloc.Locks{}, PoolFigures: noFigures},
 	).(*Reconciler)
 
 	ctx := context.Background()
@@ -266,7 +267,7 @@ func TestLLVExtenderClearsAStaleFailure(t *testing.T) {
 		cache.New(),
 		utils.NewCommands(),
 		nil,
-		ReconcilerConfig{NodeName: testNodeName, ThinPools: &thinpoolalloc.Locks{}},
+		ReconcilerConfig{NodeName: testNodeName, ThinPools: &thinpoolalloc.Locks{}, PoolFigures: noFigures},
 	).(*Reconciler)
 
 	ctx := context.Background()
@@ -379,6 +380,7 @@ func TestLLVExtenderComparesGrowthWithFreeSpace(t *testing.T) {
 			vgSize:  q("100Gi"),
 			pool: &v1alpha1.LVMVolumeGroupThinPoolStatus{
 				Name:            poolName,
+				Ready:           true,
 				ActualSize:      q("100Gi"),
 				AllocationLimit: "150%",
 				AllocatedSize:   q("130Gi"),
@@ -394,6 +396,7 @@ func TestLLVExtenderComparesGrowthWithFreeSpace(t *testing.T) {
 			vgSize:  q("100Gi"),
 			pool: &v1alpha1.LVMVolumeGroupThinPoolStatus{
 				Name:            poolName,
+				Ready:           true,
 				ActualSize:      q("100Gi"),
 				AllocationLimit: "150%",
 				AllocatedSize:   q("100Gi"),
@@ -409,6 +412,7 @@ func TestLLVExtenderComparesGrowthWithFreeSpace(t *testing.T) {
 			vgSize:  q("100Gi"),
 			pool: &v1alpha1.LVMVolumeGroupThinPoolStatus{
 				Name:            poolName,
+				Ready:           true,
 				ActualSize:      q("100Gi"),
 				AllocationLimit: "150%",
 				AllocatedSize:   q("140Gi"),
@@ -424,6 +428,7 @@ func TestLLVExtenderComparesGrowthWithFreeSpace(t *testing.T) {
 			vgSize:  q("100Gi"),
 			pool: &v1alpha1.LVMVolumeGroupThinPoolStatus{
 				Name:            poolName,
+				Ready:           true,
 				ActualSize:      q("100Gi"),
 				AllocationLimit: "150%",
 				AllocatedSize:   q("150Gi"),
@@ -447,7 +452,7 @@ func TestLLVExtenderComparesGrowthWithFreeSpace(t *testing.T) {
 				cache.New(),
 				mockCmds,
 				nil,
-				ReconcilerConfig{NodeName: testNodeName, ThinPools: &thinpoolalloc.Locks{}},
+				ReconcilerConfig{NodeName: testNodeName, ThinPools: &thinpoolalloc.Locks{}, PoolFigures: noFigures},
 			).(*Reconciler)
 
 			llv := &v1alpha1.LVMLogicalVolume{
@@ -481,7 +486,7 @@ func TestLLVExtenderComparesGrowthWithFreeSpace(t *testing.T) {
 					lvData,
 					{LVName: "other_lv", VGName: vgNameOnNode, PoolName: tc.pool.Name, LVSize: *resource.NewQuantity(tc.pool.AllocatedSize.Value()-tc.lvSize.Value(), resource.BinarySI)},
 				}
-				mockCmds.EXPECT().GetVGLVs(vgNameOnNode).Return(listing, "lvs", bytes.Buffer{}, nil).AnyTimes()
+				mockCmds.EXPECT().GetVGLogicalVolumes(gomock.Any(), vgNameOnNode).Return(listing, "lvs", bytes.Buffer{}, nil).AnyTimes()
 			}
 
 			require.NoError(t, r.cl.Create(ctx, llv))
@@ -497,9 +502,9 @@ func TestLLVExtenderComparesGrowthWithFreeSpace(t *testing.T) {
 				extended := lvData
 				extended.LVSize = *tc.extendTo
 				gomock.InOrder(
-					mockCmds.EXPECT().GetLV(vgNameOnNode, lvNameOnNode).Return(lvData, "lvs", bytes.Buffer{}, nil),
+					mockCmds.EXPECT().GetLV(gomock.Any(), vgNameOnNode, lvNameOnNode).Return(lvData, "lvs", bytes.Buffer{}, nil),
 					mockCmds.EXPECT().ExtendLV(tc.extendTo.Value(), vgNameOnNode, lvNameOnNode).Return("lvextend", nil),
-					mockCmds.EXPECT().GetLV(vgNameOnNode, lvNameOnNode).Return(extended, "lvs", bytes.Buffer{}, nil),
+					mockCmds.EXPECT().GetLV(gomock.Any(), vgNameOnNode, lvNameOnNode).Return(extended, "lvs", bytes.Buffer{}, nil),
 				)
 			}
 
@@ -531,6 +536,30 @@ func TestLLVExtenderComparesGrowthWithFreeSpace(t *testing.T) {
 // The main reconciler fails a volume whose name is taken by somebody else's Logical
 // Volume. This one must not extend it, nor turn the volume Created since the size
 // happens to be enough.
+func TestExtenderDoesNotPublishUnverifiedClone(t *testing.T) {
+	ctx := t.Context()
+	r := setupExtenderReconciler()
+	llv := &v1alpha1.LVMLogicalVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "clone"},
+		Spec: v1alpha1.LVMLogicalVolumeSpec{
+			LVMVolumeGroupName: "group", ActualLVNameOnTheNode: "clone", Type: internal.Thin, Size: "50%",
+			Thin:   &v1alpha1.LVMLogicalVolumeThinSpec{PoolName: "pool"},
+			Source: &v1alpha1.LVMLogicalVolumeSource{Kind: "LVMLogicalVolume", Name: "source"},
+		},
+	}
+	require.NoError(t, r.cl.Create(ctx, llv))
+	llv.Status = &v1alpha1.LVMLogicalVolumeStatus{Phase: v1alpha1.PhasePending, OriginUUID: "source"}
+	require.NoError(t, r.cl.Status().Update(ctx, llv))
+	volumes, err := r.getAllLLVsWithPercentSize(ctx, "group")
+	require.NoError(t, err)
+	require.Empty(t, volumes)
+	llv.Status.ActualSize = resource.MustParse("1Gi")
+	require.NoError(t, r.cl.Status().Update(ctx, llv))
+	volumes, err = r.getAllLLVsWithPercentSize(ctx, "group")
+	require.NoError(t, err)
+	require.Len(t, volumes, 1)
+}
+
 func TestLLVExtenderLeavesForeignLogicalVolumesAlone(t *testing.T) {
 	const (
 		vgName  = "test_vg"
@@ -562,7 +591,7 @@ func TestLLVExtenderLeavesForeignLogicalVolumesAlone(t *testing.T) {
 			mockCmds := mock_utils.NewMockCommands(gomock.NewController(t))
 			cl := test_utils.NewFakeClient(&v1alpha1.LVMLogicalVolume{}, &v1alpha1.LVMVolumeGroup{})
 			r := NewReconciler(cl, cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), mockCmds, nil,
-				ReconcilerConfig{NodeName: testNodeName, ThinPools: &thinpoolalloc.Locks{}}).(*Reconciler)
+				ReconcilerConfig{NodeName: testNodeName, ThinPools: &thinpoolalloc.Locks{}, PoolFigures: noFigures}).(*Reconciler)
 			lvg := &v1alpha1.LVMVolumeGroup{
 				ObjectMeta: metav1.ObjectMeta{Name: lvgName},
 				Spec:       v1alpha1.LVMVolumeGroupSpec{ActualVGNameOnTheNode: vgName, Local: v1alpha1.LVMVolumeGroupLocalSpec{NodeName: testNodeName}},
@@ -582,7 +611,7 @@ func TestLLVExtenderLeavesForeignLogicalVolumesAlone(t *testing.T) {
 			r.sdsCache.StoreLVs([]internal.LVData{tc.lv}, bytes.Buffer{})
 			if tc.fresh != nil {
 				tc.fresh.LVName, tc.fresh.VGName = lvName, vgName
-				mockCmds.EXPECT().GetLV(vgName, lvName).Return(*tc.fresh, "lvs", bytes.Buffer{}, nil)
+				mockCmds.EXPECT().GetLV(gomock.Any(), vgName, lvName).Return(*tc.fresh, "lvs", bytes.Buffer{}, nil)
 			}
 
 			r.ReconcileLVMLogicalVolumeExtension(ctx, lvg)
@@ -605,10 +634,13 @@ func setupExtenderReconciler() *Reconciler {
 		cache.New(),
 		utils.NewCommands(),
 		nil,
-		ReconcilerConfig{NodeName: testNodeName, ThinPools: &thinpoolalloc.Locks{}},
+		ReconcilerConfig{NodeName: testNodeName, ThinPools: &thinpoolalloc.Locks{}, PoolFigures: noFigures},
 	)
 	return r.(*Reconciler)
 }
+
+// noFigures is the thin pool measurements of a node that measured nothing.
+func noFigures() thinpoolusage.Pass { return thinpoolusage.Pass{} }
 
 // The name of a deleted LVMVolumeGroup can go to one on another node, where an LV
 // of the same name belongs to somebody else: it must not grow to the size of a
@@ -619,7 +651,7 @@ func TestLLVExtenderLeavesAVolumeOfAnotherNodeAlone(t *testing.T) {
 	r := NewReconciler(
 		cl, cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(),
 		mock_utils.NewMockCommands(gomock.NewController(t)), nil,
-		ReconcilerConfig{NodeName: testNodeName, ThinPools: &thinpoolalloc.Locks{}},
+		ReconcilerConfig{NodeName: testNodeName, ThinPools: &thinpoolalloc.Locks{}, PoolFigures: noFigures},
 	).(*Reconciler)
 
 	llv := &v1alpha1.LVMLogicalVolume{

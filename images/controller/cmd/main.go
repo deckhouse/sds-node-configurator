@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	d8commonapi "github.com/deckhouse/sds-common-lib/api/v1alpha1"
@@ -144,6 +145,17 @@ func main() {
 	log.Info("successfully created kubernetes manager")
 
 	metrics := monitoring.GetMetrics(cfgParams.NodeName)
+	// Read from the manager's cache, which the watchers below fill anyway.
+	if err := crmetrics.Registry.Register(monitoring.NewThinPoolDuplicateNames(mgr.GetCache())); err != nil {
+		log.Error("unable to register the thin pool duplicate names metric", logger.Err(err))
+		os.Exit(1)
+	}
+	// What the agents are expected to report, kept by the controller so that the
+	// alerts on a missing agent survive the agent's own series.
+	if err := crmetrics.Registry.Register(monitoring.NewLVGExpectations(mgr.GetCache())); err != nil {
+		log.Error("unable to register the LVMVolumeGroup expectation metrics", logger.Err(err))
+		os.Exit(1)
+	}
 	err = controller.RunSdsInfraWatcher(mgr, *cfgParams, metrics, baseLog)
 	if err != nil {
 		log.Error("unable to run SdsInfraWatcher controller", logger.Err(err))

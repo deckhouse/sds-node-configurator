@@ -32,8 +32,10 @@ import (
 	extv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	crcache "sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -49,6 +51,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/controller/llv"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/controller/llv_extender"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/controller/lvg"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/health"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/kubutils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/metricsauth"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
@@ -56,6 +59,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/repository"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/scanner"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolalloc"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 	"github.com/deckhouse/sds-node-configurator/lib/go/common/pkg/feature"
 )
@@ -69,6 +73,19 @@ var (
 		sv1.AddToScheme,
 	}
 )
+
+// lvmVersionRetryInterval is how long the agent waits to read the version of
+// its lvm again after a failed read.
+const lvmVersionRetryInterval = 30 * time.Second
+
+// unreadableMultipathRefreshPeriod is how often the agent rebuilds and
+// announces the set of multipath maps with no usable path on its own, apart
+// from the passes of its scanner, so that the set is announced as soon as the
+// agent starts and while a pass of the scanner is held up.
+// A minute adds at most about a tenth to the ten minutes
+// D8SdsNodeConfiguratorUnreadableMultipathMaps waits before it fires, and costs
+// a walk over /sys/block and one dmsetup status a minute.
+const unreadableMultipathRefreshPeriod = time.Minute
 
 func main() {
 	// Keep main minimal so that `defer cancel()` from signal.NotifyContext
@@ -158,7 +175,15 @@ func run() int {
 	log.Info("successfully created kubernetes manager")
 
 	metrics := monitoring.GetMetrics(cfgParams.NodeName)
-	commands := utils.NewCommandsWithDeadline(cfgParams.CmdDeadlineDuration)
+	// The gauge of abandoned scans follows the executor, not the scan passes: a pass
+	// may be half a minute away, and the gauge must rise when a scan is left behind
+	// and fall when it exits, whoever started it.
+	utils.SetAbandonedScanObserver(metrics.SetLVMScanOutstanding)
+	// The gauge of unreadable multipath maps follows the rebuilds of their set
+	// for the same reason: whoever rebuilds it, the scanner, the periodic
+	// refresh below or a stale cache, the gauge is set under the lock of the set.
+	utils.SetUnreadableMultipathMapsObserver(metrics.SetUnreadableMultipathMaps)
+	commands := utils.NewCommandsWithExecution(log, metrics, cfgParams.CmdDeadlineDuration)
 	clusterTag := utils.ClusterTag(cfgParams.ClusterUUID)
 	vgOwners := utils.NewVGOwnershipSource(log, cfgParams.NodeName, clusterTag, cfgParams.CmdDeadlineDuration, mgr.GetClient(), mgr.GetAPIReader())
 
@@ -209,7 +234,41 @@ func run() int {
 		return 1
 	}
 
+	// The version of the lvm every LVM command of the agent runs, read the way
+	// those commands run it, in the log and in sds_node_configurator_lvm_info.
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		utils.PublishLVMVersion(ctx, log, commands, metrics.SetLVMVersion, lvmVersionRetryInterval)
+		return nil
+	})); err != nil {
+		log.Error("unable to add the LVM version runnable", logger.Err(err))
+		return 1
+	}
+
+	// The multipath maps with no usable path are announced, in the log and in the
+	// gauge, by every pass of the scanner as well. This loop announces them on
+	// its own period, as soon as the agent starts and while a pass is held up.
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		utils.RefreshUnreadableMultipathDevicesEvery(ctx, log, clock.RealClock{}, unreadableMultipathRefreshPeriod)
+		return nil
+	})); err != nil {
+		log.Error("unable to add the multipath map refresh runnable", logger.Err(err))
+		return 1
+	}
+
 	sdsCache := cache.New()
+	figuresClock := clock.RealClock{}
+	// The occupied sizes of logical volumes are written outside the pass: as a
+	// publisher, volumeUsage only takes the pass and returns, so the volumes of
+	// the node and the speed of the API server never hold readiness.
+	volumeUsage := lvg.NewVolumeUsageWriter(mgr.GetClient(), sdsCache, cfgParams.NodeName, log)
+	discoveryWakeups := make(chan struct{}, 1)
+	figures := newThinPoolFigures(mgr.GetClient(), sdsCache, commands, cfgParams, log, metrics, figuresClock, volumeUsage, discoveryWakeups)
+	figuresStore, poolStatusSource, figuresSampler, metadataExtender := figures.store, figures.source, figures.sampler, figures.extender
+	metadataExtender.Recorder = internal.NewEventRecorder(mgr, "thin-pool-metadata-extender")
+	if err := addThinPoolFigures(mgr, figures); err != nil {
+		log.Error("unable to add the thin pool figures runnables", logger.Err(err))
+		return 1
+	}
 
 	rediscoverBlockDevices, err := controller.AddDiscoverer(
 		mgr,
@@ -237,7 +296,8 @@ func run() int {
 	// One set of thin pool locks for the agent: everything that allocates from a
 	// thin pool or grows it serializes on them, and through them the space checks
 	// and the status see the potential sizes of OnDemand pools.
-	thinPoolLocks := &thinpoolalloc.Locks{}
+	thinPoolCfgs := newThinPoolReconcilerConfigs(cfgParams, figuresStore.Latest)
+	thinPoolLocks := thinPoolCfgs.llv.ThinPools
 
 	rediscoverLVGs, err := controller.AddDiscoverer(
 		mgr,
@@ -252,14 +312,14 @@ func run() int {
 			metrics,
 			sdsCache,
 			commands,
-			internal.NewEventRecorder(mgr, lvg.DiscovererName),
+			repository.NewLVGClient(mgr.GetClient(), mgr.GetAPIReader(), log, metrics, cfgParams.NodeName, lvg.DiscovererName, internal.NewEventRecorder(mgr, lvg.DiscovererName)),
 			lvg.DiscovererConfig{
 				NodeName:                cfgParams.NodeName,
 				VolumeGroupScanInterval: cfgParams.VolumeGroupScanInterval,
 				CmdDeadlineDuration:     cfgParams.CmdDeadlineDuration,
 				FileDevicesDirectory:    cfgParams.FileDevicesDirectory,
-				ThinPools:               thinPoolLocks,
 			},
+			poolStatusSource,
 		),
 	)
 	if err != nil {
@@ -270,12 +330,12 @@ func run() int {
 	lostVolumes := llv.NewLostVolumeFinder(mgr.GetClient(), log, sdsCache, cfgParams.NodeName)
 
 	// One discovery pass, and the only place the order of the two discoverers is
-	// stated. Everything that runs discovery runs this — the BlockDeviceFilter
-	// reconciler below and the scanner further down — so neither can run the
-	// block-device half without the LVMVolumeGroup half after it. See
+	// stated. The BlockDeviceFilter reconciler, the scanner and the pool-row
+	// publication wakeup all run this pass, so each runs the block-device half
+	// followed by the LVMVolumeGroup half. See
 	// controller.DiscoverInOrder for why that is a contract and not a convenience.
 	//
-	// Wrapped once, here, so that both of those callers share ONE retry chain. The
+	// Wrapped once, here, so that all callers share ONE retry chain. The
 	// requeue is a property of the node's state rather than of whoever noticed it,
 	// and lvg.maxUnnamedPVPasses is counted in passes on the assumption that a pass
 	// is worth about a scan interval — an assumption that only holds while there is
@@ -292,6 +352,14 @@ func run() int {
 	onScan, onFilter := discover, discover
 	if cfgParams.Features.NetlinkBlockDeviceDiscovery {
 		onScan, onFilter = afterFirstScan(discover)
+	}
+
+	// Pool rows can arrive after discovery's condition update. Reuse the same
+	// retry chain as the scanner and filter reconciler; one buffered wakeup
+	// covers any number of groups published while a discovery pass is running.
+	if err := mgr.Add(poolPublicationDiscoveryWakeup(log, discoveryWakeups, onFilter)); err != nil {
+		log.Error("unable to add thin pool discovery wakeup runnable", logger.Err(err))
+		return 1
 	}
 
 	err = controller.AddReconciler(
@@ -313,8 +381,6 @@ func run() int {
 		return 1
 	}
 
-	thinPoolCfgs := newThinPoolReconcilerConfigs(cfgParams, thinPoolLocks)
-
 	grower := ondemand.NewGrower(mgr.GetClient(), log, metrics, commands, sdsCache, thinPoolLocks,
 		repository.NewLVGClient(mgr.GetClient(), mgr.GetAPIReader(), log, metrics, cfgParams.NodeName, ondemand.Name, internal.NewEventRecorder(mgr, ondemand.Name)),
 		ondemand.Config{
@@ -328,6 +394,7 @@ func run() int {
 			CmdTimeout:          cfgParams.CmdDeadlineDuration,
 		})
 	thinPoolLocks.SetPotentialSource(grower)
+	poolStatusSource.Potentials = grower
 	if err := mgr.Add(grower); err != nil {
 		log.Error("unable to add the OnDemand file device grower", logger.Err(err))
 		return 1
@@ -354,7 +421,9 @@ func run() int {
 			ThinPools:                       thinPoolCfgs.llv.ThinPools,
 			ClusterTag:                      clusterTag,
 		},
+		poolStatusSource,
 	)
+	metadataExtender.Wake = lvgReconciler.WakeGroup
 	if err := mgr.Add(manager.RunnableFunc(lvgReconciler.RunUdevRetries)); err != nil {
 		log.Error("unable to add the udev trigger retry worker", logger.Err(err))
 		return 1
@@ -366,13 +435,6 @@ func run() int {
 	}
 
 	volumes := scanner.NewVolumeReporter(mgr.GetClient(), mgr.GetAPIReader(), internal.NewEventRecorder(mgr, "volume-reporter"), metrics, cfgParams.NodeName, clusterTag)
-	if err := addScanner(mgr, func(ctx context.Context) error {
-		return scanner.NewScanner(commands, vgOwners, volumes).Run(ctx, log, *cfgParams, sdsCache, metrics, onScan)
-	}); err != nil {
-		log.Error("unable to register scanner", logger.Err(err))
-		return 1
-	}
-
 	err = controller.AddReconciler(
 		mgr,
 		log,
@@ -412,19 +474,22 @@ func run() int {
 		return 1
 	}
 
-	addLLVSReconciler(mgr, log, metrics, sdsCache, commands, thinPoolCfgs.llvs)
-
-	if err = mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
-		log.Error("unable to mgr.AddHealthzCheck", logger.Err(err))
+	nodeScanner := scanner.NewScanner(commands, vgOwners, volumes)
+	if err := addScannerAndProbes(mgr, nodeScanner, func(hooks scanner.PostDiscoverRegistrar) {
+		addLLVSReconciler(mgr, log, metrics, sdsCache, commands, thinPoolCfgs.llvs, hooks, nodeScanner.FirstDiscoveryCompleted, figuresSampler, poolStatusSource)
+	}, scannerRuntime{
+		log: log, cfg: *cfgParams, cache: sdsCache, metrics: metrics, discover: onScan,
+	}, scannerProbes{
+		clock: figuresClock, figures: figuresStore,
+		outstandingCommands: utils.OutstandingCommands, outstandingScans: utils.OutstandingScans,
+		// The inner liveness check is a stub: healthz.Ping shows only that the probe
+		// HTTP server answers. Checking that the scanner itself is alive is separate work.
+		commandDeadline: cfgParams.CmdDeadlineDuration, inner: healthz.Ping,
+		warn: func(reason string) { log.Warn(reason) },
+	}); err != nil {
+		log.Error("unable to add scanner and health checks", logger.Err(err))
 		return 1
 	}
-	log.Info("successfully AddHealthzCheck")
-
-	if err = mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
-		log.Error("unable to mgr.AddReadyzCheck", logger.Err(err))
-		return 1
-	}
-	log.Info("successfully AddReadyzCheck")
 
 	err = mgr.Start(ctx)
 	if err != nil {
@@ -436,7 +501,152 @@ func run() int {
 	return 0
 }
 
-func addScanner(mgr manager.Manager, scan manager.RunnableFunc) error {
+// thinPoolFigures is the one store of the thin pool measurements of the agent,
+// the one source of the figures read from it, the sampler that takes the
+// passes, and the two publishers of a pass that read the source: the figures
+// publisher and the metadata extender. Every other reader of the measurements
+// — the LVMVolumeGroup discoverer and reconciler, the reconcilers of logical
+// volumes and snapshot admission — is given this store and this source.
+type thinPoolFigures struct {
+	store     *thinpoolusage.Store
+	source    *lvg.PoolStatusSource
+	sampler   *thinpoolusage.Sampler
+	publisher *lvg.FiguresPublisher
+	extender  *lvg.MetadataExtender
+	// usage writes status.usedSize of the logical volumes the passes hand
+	// it, as a publisher of the sampler.
+	usage *lvg.VolumeUsageWriter
+}
+
+// newThinPoolFigures assembles thinPoolFigures. The sampler reads the pools
+// from what LVM reports of them, through the provider here: a pass from the
+// snapshot of the last scan the cache keeps, the measurement of a pool from
+// lvs of its Volume Group run then; the extender measures a pool through the
+// sampler and is its last publisher, after the figures publisher; the source,
+// and every scan the cache stores, wake the sampler.
+func newThinPoolFigures(cl client.Client, sdsCache *cache.Cache, commands utils.Commands, cfgParams *config.Config, log logger.Logger, metrics *monitoring.Metrics, figuresClock clock.Clock, volumeUsage *lvg.VolumeUsageWriter, discoveryWakeups chan<- struct{}) thinPoolFigures {
+	store := &thinpoolusage.Store{}
+	source := lvg.NewPoolStatusSource(sdsCache, store)
+	publisher := &lvg.FiguresPublisher{DiscoveryWakeups: discoveryWakeups, Client: cl, Source: source, Node: cfgParams.NodeName, Log: log}
+	provider := &thinpoolusage.LVSProvider{
+		Snapshot: func() thinpoolusage.Snapshot {
+			lvs, managed, started := sdsCache.MeasurementSnapshot()
+			return thinpoolusage.Snapshot{LVs: lvs, Managed: managed, Started: started}
+		},
+		ReadGroup: func(ctx context.Context, vg string) ([]internal.LVData, error) {
+			lvs, _, _, err := commands.GetVGLogicalVolumes(ctx, vg)
+			return lvs, err
+		},
+		Unmeasured: metrics.SetThinPoolsUnreadable,
+	}
+	sampler := &thinpoolusage.Sampler{
+		Provider: provider, Store: store, Clock: figuresClock,
+		Publishers:     []thinpoolusage.Publisher{monitoring.PassPublisher{Metrics: metrics, Recorded: lvg.RecordedOccupancy{Client: cl, Node: cfgParams.NodeName, Log: log}.Read}, publisher, volumeUsage},
+		OnError:        func(err error) { log.Warn("unable to complete thin pool measurement pass", logger.Err(err)) },
+		OnNeutralError: metrics.ThinPoolPassNeutralErrors(log),
+		// A pass reads the snapshot of the last scan, so every scan the cache
+		// stores wakes the sampler; the discovery wakes it after every scan,
+		// so the rows of status.thinPools, which the figures publisher alone
+		// computes, follow a pool LVM created or removed, and the reconcile
+		// wakes it when the spec changes the allocation limit of a pool, so
+		// availableSpace follows the limit. A woken pass comes WakeInterval,
+		// the throttle of the scans, after the previous one at the soonest,
+		// which bounds the passes they add; a failed pass is taken again
+		// thinpoolusage.RetryInterval after it ended.
+		WakeInterval: cfgParams.ThrottleInterval,
+	}
+	sdsCache.NotifyLVsScanned(sampler.Wake)
+	source.WakeFigures = sampler.Wake
+	extender := lvg.NewMetadataExtender(cl, source, commands, cfgParams.NodeName, log, metrics, sampler.MeasurePool, cfgParams.CmdDeadlineDuration)
+	sampler.Publishers = append(sampler.Publishers, extender)
+	return thinPoolFigures{store: store, source: source, sampler: sampler, publisher: publisher, extender: extender, usage: volumeUsage}
+}
+
+// runnableAdder is the part of the manager the runnables of the agent are
+// added to.
+type runnableAdder interface {
+	Add(manager.Runnable) error
+}
+
+// addThinPoolFigures registers the runnables of the thin pool figures: the
+// writer of status.usedSize of the logical volumes, which writes what the
+// passes hand it; the worker of the metadata extender, which runs the steps
+// the passes queue; and the sampler, whose passes publish the figures and run
+// when woken (PoolStatusSource.WakeFigures, cache.Cache.NotifyLVsScanned) or
+// to retry a failed one.
+func addThinPoolFigures(mgr runnableAdder, figures thinPoolFigures) error {
+	if err := mgr.Add(figures.usage); err != nil {
+		return fmt.Errorf("logical volume usage runnable: %w", err)
+	}
+	if err := mgr.Add(figures.extender); err != nil {
+		return fmt.Errorf("thin pool metadata runnable: %w", err)
+	}
+	if err := mgr.Add(figures.sampler); err != nil {
+		return fmt.Errorf("thin pool measurement runnable: %w", err)
+	}
+	return nil
+}
+
+// scannerRuntime carries the existing Run inputs into the startup assembly.
+type scannerRuntime struct {
+	log      logger.Logger
+	cfg      config.Config
+	cache    *cache.Cache
+	metrics  *monitoring.Metrics
+	discover func(context.Context) (controller.Result, error)
+}
+
+type scannerProbes struct {
+	clock               clock.PassiveClock
+	figures             *thinpoolusage.Store
+	outstandingCommands func() map[string]time.Time
+	outstandingScans    func() map[string]time.Time
+	commandDeadline     time.Duration
+	inner               healthz.Checker
+	warn                func(string)
+}
+
+type scannerManager interface {
+	runnableAdder
+	GetCache() crcache.Cache
+}
+
+type scannerProbeManager interface {
+	scannerManager
+	AddHealthzCheck(string, healthz.Checker) error
+	AddReadyzCheck(string, healthz.Checker) error
+}
+
+// addScannerAndProbes is the production registration path. The manager receives
+// the scanner only after edition setup, and probes observe that same scanner.
+func addScannerAndProbes(mgr scannerProbeManager, nodeScanner scanner.Scanner, configure func(scanner.PostDiscoverRegistrar), runtime scannerRuntime, probes scannerProbes) error {
+	if err := addScanner(mgr, nodeScanner, configure, func(ctx context.Context) error {
+		return nodeScanner.Run(ctx, runtime.log, runtime.cfg, runtime.cache, runtime.metrics, runtime.discover)
+	}); err != nil {
+		return err
+	}
+	readiness := &health.Readiness{
+		Clock: probes.clock, FirstDiscovery: nodeScanner.FirstDiscoveryCompleted,
+		CompletedFigures: probes.figures.Completed, OutstandingScans: probes.outstandingScans,
+		CommandDeadline: probes.commandDeadline, Log: probes.warn,
+	}
+	liveness := health.Liveness(probes.clock, probes.outstandingCommands, probes.inner, probes.warn)
+	if err := mgr.AddHealthzCheck("healthz", liveness); err != nil {
+		return err
+	}
+	runtime.log.Info("successfully AddHealthzCheck")
+	if err := mgr.AddReadyzCheck("readyz", readiness.Check); err != nil {
+		return err
+	}
+	runtime.log.Info("successfully AddReadyzCheck")
+	return nil
+}
+
+// addScanner completes edition-specific hook registration before exposing the
+// scanner to the manager. Even a manager that starts a runnable immediately
+// cannot race the first pass with hook registration.
+func addScanner(mgr scannerManager, nodeScanner scanner.Scanner, configure func(scanner.PostDiscoverRegistrar), run func(context.Context) error) error {
+	configure(nodeScanner)
 	return mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 		// Once the cache is running, GetInformer waits for sync only here.
 		_, err := mgr.GetCache().GetInformer(ctx, &v1alpha1.BlockDevice{})
@@ -446,7 +656,7 @@ func addScanner(mgr manager.Manager, scan manager.RunnableFunc) error {
 		if err != nil {
 			return fmt.Errorf("get BlockDevice informer: %w", err)
 		}
-		return scan(ctx)
+		return run(ctx)
 	}))
 }
 
@@ -577,9 +787,11 @@ type thinPoolReconcilerConfigs struct {
 	llvs        llvsReconcilerConfig
 }
 
-func newThinPoolReconcilerConfigs(cfgParams *config.Config, thinPools *thinpoolalloc.Locks) thinPoolReconcilerConfigs {
+func newThinPoolReconcilerConfigs(cfgParams *config.Config, poolFigures func() thinpoolusage.Pass) thinPoolReconcilerConfigs {
+	thinPools := &thinpoolalloc.Locks{}
 	return thinPoolReconcilerConfigs{
 		llv: llv.ReconcilerConfig{
+			PoolFigures:             poolFigures,
 			NodeName:                cfgParams.NodeName,
 			VolumeGroupScanInterval: cfgParams.VolumeGroupScanInterval,
 			Loglevel:                cfgParams.Loglevel,
@@ -588,6 +800,7 @@ func newThinPoolReconcilerConfigs(cfgParams *config.Config, thinPools *thinpoola
 			ThinPools:               thinPools,
 		},
 		llvExtender: llv_extender.ReconcilerConfig{
+			PoolFigures:             poolFigures,
 			NodeName:                cfgParams.NodeName,
 			VolumeGroupScanInterval: cfgParams.VolumeGroupScanInterval,
 			ThinPools:               thinPools,

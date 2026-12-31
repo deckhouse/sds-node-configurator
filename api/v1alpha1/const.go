@@ -27,6 +27,12 @@ const (
 	PhaseTerminating = "Terminating"
 
 	LLVSNameTag = "storage.deckhouse.io/lvmLogicalVolumeSnapshotName"
+	// LLVSUIDTag is the second tag the agent puts on the volume of an
+	// LVMLogicalVolumeSnapshot, in the same lvcreate as LLVSNameTag, with the
+	// UID of the snapshot as its value. A snapshot created later under the same
+	// name has another UID, and only a volume tagged with the UID of a snapshot
+	// is taken or removed as the volume of that snapshot.
+	LLVSUIDTag = "storage.deckhouse.io/lvmLogicalVolumeSnapshotUID"
 
 	// LLVNameTag is the LVM tag that says which LVMLogicalVolume a Logical Volume
 	// belongs to. The value is the name of the resource and not its UID: a resource

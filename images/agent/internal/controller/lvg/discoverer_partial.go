@@ -56,7 +56,7 @@ func setPartialPoolHealth(candidate *internal.LVMVolumeGroupCandidate, lvs []int
 			tp.Ready = false
 			continue
 		}
-		tp.Message = partialPoolIssue(tp.Name, group, children)
+		tp.Message = partialPoolIssue(tp.LV.LVName, group, children)
 		tp.Ready = tp.Message == ""
 	}
 }

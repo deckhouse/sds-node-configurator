@@ -39,6 +39,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/controller"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/mock_utils"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/scanner"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
@@ -102,7 +103,7 @@ func testScannerStartup(t *testing.T, scenario string) {
 	})
 	require.NoError(t, err)
 	started := make(chan struct{})
-	require.NoError(t, addScanner(mgr, func(context.Context) error {
+	require.NoError(t, addScanner(mgr, &firstPassScanner{}, func(scanner.PostDiscoverRegistrar) {}, func(context.Context) error {
 		close(started)
 		return nil
 	}))
@@ -226,7 +227,7 @@ func paths(items []utils.LVGWithFileDevices) []string {
 // naming /etc would have the agent run `losetup --find` against
 // /etc/sds-<lvg>.<entry>.img at every startup — attaching an arbitrary host file as
 // a block device, and, since spec.fileDevices removed `loop` from LVMGlobalFilter,
-// exposing whatever LVM metadata it carries to lvm.static.
+// exposing whatever LVM metadata it carries to the agent's lvm.
 func TestCollectFileDevicesToReattach_ConfinesSpecPathsToTheBaseDirectory(t *testing.T) {
 	log := logger.NewNop()
 

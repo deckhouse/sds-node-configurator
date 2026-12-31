@@ -91,10 +91,10 @@ func IsForeignDeviceBase(base string) bool {
 // name with a managed VG; see ClassifyLoopVGs for why neither the tag nor
 // the backing-file name alone is enough to establish ownership.
 //
-// lvm.static bundled with the agent has no udev integration and so it
-// enumerates devices via /dev/block/MAJOR:MINOR and /dev/disk/by-id/
+// The lvm the agent ships (internal.LVMCmd) has no udev integration and
+// so it enumerates devices via /dev/block/MAJOR:MINOR and /dev/disk/by-id/
 // directly. With LVM PV signatures present inside guest VM disks
-// (nested LVM), lvm.static reports such "ghost" VGs as if they were
+// (nested LVM), it reports such "ghost" VGs as if they were
 // local. Two collisions then become possible:
 //
 //  1. an LVMVolumeGroup spec.actualVGNameOnTheNode matches more than
@@ -113,7 +113,7 @@ func IsForeignDeviceBase(base string) bool {
 // Each resolver call runs under RunWithTimeout(cmdTimeout) so a hung
 // nsenter-backed readlink cannot block the scan loop indefinitely.
 // This mirrors the per-command timeout protection introduced in
-// PR #290 for every other lvm.static / nsenter invocation in
+// PR #290 for every other lvm / nsenter invocation in
 // scanner.fillTheCache. A non-positive cmdTimeout disables the
 // per-call deadline (useful in unit tests with mock resolvers).
 //

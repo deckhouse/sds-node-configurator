@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"github.com/deckhouse/sds-common-lib/conditions"
 	"github.com/deckhouse/sds-common-lib/logger"
@@ -44,17 +45,21 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/ondemand"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/repository"
-	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolalloc"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoollock"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
 const ReconcilerName = "lvm-volume-group-watcher-controller"
 
-// udevadmTriggerTimeout caps a single best-effort `udevadm trigger
-// --action=change <paths>` invocation that the reconciler issues after
-// pvcreate/vgcreate. The trigger only enqueues uevents in the kernel and
-// normally returns within ~100ms; 10s leaves a wide safety margin for
-// nodes under heavy stress without blocking a graceful shutdown for long.
+// udevadmTriggerTimeout is the deadline of the context each best-effort
+// `udevadm trigger --action=change <paths>` the reconciler issues runs under
+// (see triggerUdevForPaths). The trigger only enqueues uevents in the kernel
+// and normally returns within ~100ms; 10s leaves a wide safety margin for
+// nodes under heavy stress. It is the deadline of the context, not a cap on
+// the call: once it passes, the nsenter wrapper the command started is killed,
+// and the call returns only when the udevadm that nsenter forked closes the
+// stderr it inherited, since the command sets no WaitDelay.
 const udevadmTriggerTimeout = 10 * time.Second
 
 // udevadmTriggerCmdLabel is the metric label used for UdevadmTrigger in
@@ -90,11 +95,11 @@ var lvmDefaultPhysicalExtent = resource.MustParse("4Mi")
 // extentSizeForThinPoolAlign returns a positive extent size for AlignSizeToExtent.
 // Status.ExtentSize stays zero until the discoverer runs; it is also zero before the VG exists.
 func extentSizeForThinPoolAlign(lvg *v1alpha1.LVMVolumeGroup, vg *internal.VGData) resource.Quantity {
-	if lvg != nil && lvg.Status.ExtentSize.Value() > 0 {
-		return lvg.Status.ExtentSize
-	}
 	if vg != nil && vg.VGExtentSize.Value() > 0 {
 		return vg.VGExtentSize
+	}
+	if lvg != nil && lvg.Status.ExtentSize.Value() > 0 {
+		return lvg.Status.ExtentSize
 	}
 	return lvmDefaultPhysicalExtent
 }
@@ -108,19 +113,20 @@ func alignThinPoolSizeForValidation(specSize string, requested, extentSize resou
 }
 
 type Reconciler struct {
-	cl      client.Client
-	log     logger.Logger
-	lvgCl   *repository.LVGClient
-	bdCl    *repository.BDClient
-	bdAPICl *repository.BDClient
-	// apiReader is for what a deletion must not take from a cache that lags behind.
-	apiReader client.Reader
-	metrics   *monitoring.Metrics
-	sdsCache  *cache.Cache
-	cfg       ReconcilerConfig
-	commands  utils.Commands
+	recorder         conditions.EventRecorder
+	cl               client.Client
+	log              logger.Logger
+	lvgCl            *repository.LVGClient
+	bdCl             *repository.BDClient
+	bdAPICl          *repository.BDClient
+	metrics          *monitoring.Metrics
+	sdsCache         *cache.Cache
+	cfg              ReconcilerConfig
+	commands         utils.Commands
+	poolStatusSource *PoolStatusSource
+	apiReader        client.Reader
 	// resolver maps a /dev/* PV name to its canonical block device. It is
-	// only used to recognise a managed loop PV that lvm.static reported
+	// only used to recognise a managed loop PV that the agent's lvm reported
 	// under a /dev/disk/by-id or /dev/block/MAJ:MIN alias. Defaults to
 	// utils.HostNsenterCanonicalResolver; overridable in tests.
 	resolver utils.CanonicalPathResolver
@@ -157,16 +163,47 @@ type Reconciler struct {
 	adoptionTriggered   map[string]struct{}
 	udevRetries         *udevRetries
 
+	// wakeups carries the LVMVolumeGroups other workers of the agent ask to
+	// reconcile outside the events of the watch (WakeGroup).
+	wakeups chan event.TypedGenericEvent[*v1alpha1.LVMVolumeGroup]
+
 	releaseMu        sync.Mutex
 	releaseSightings map[string]releaseSighting
 	now              func() time.Time
 
-	recorder  conditions.EventRecorder
-	thinPools *thinpoolalloc.Locks
-
-	// untaggedPoolsLogged keeps the line about a pool the agent does not own to
-	// one per process.
 	untaggedPoolsLogged sync.Map
+	// thinPools serializes the removal of an empty thin pool with the LVM
+	// commands of the other reconcilers on the same pool; see removeEmptyThinPoolLocked.
+	thinPools *thinpoollock.Locks
+	// commandDone reports the exit of a detached LVM command by its key:
+	// utils.CommandDone, a fake one in tests.
+	commandDone func(string) <-chan struct{}
+}
+
+// groupWakeupBuffer is how many wakeups wait for the controller before
+// WakeGroup drops one. A node has a handful of LVMVolumeGroups, and a wakeup
+// is dropped only while as many others are waiting.
+const groupWakeupBuffer = 64
+
+// WakeGroup asks the reconciler to reconcile the LVMVolumeGroup name, as an
+// event of the watch would: for a change the watch does not see, such as an
+// LVM command another worker of the agent ran on its Volume Group. It never
+// blocks the caller; with the buffer full, the wakeup is dropped and logged,
+// and the group waits for its next event or requeue as it would without it.
+func (r *Reconciler) WakeGroup(name string) {
+	select {
+	case r.wakeups <- event.TypedGenericEvent[*v1alpha1.LVMVolumeGroup]{Object: &v1alpha1.LVMVolumeGroup{ObjectMeta: v1.ObjectMeta{Name: name}}}:
+	default:
+		r.log.Warn(fmt.Sprintf("dropped a wakeup of the LVMVolumeGroup %s: %d wakeups are waiting already", name, groupWakeupBuffer))
+	}
+}
+
+var _ controller.Woken[*v1alpha1.LVMVolumeGroup] = (*Reconciler)(nil)
+
+// Wakeups is the channel of WakeGroup, which controller.AddReconciler
+// watches.
+func (r *Reconciler) Wakeups() <-chan event.TypedGenericEvent[*v1alpha1.LVMVolumeGroup] {
+	return r.wakeups
 }
 
 type ReconcilerConfig struct {
@@ -196,7 +233,7 @@ type ReconcilerConfig struct {
 	OnDemandGrowth interface {
 		GrowthIssue(lvgName string) (ondemand.Issue, bool)
 	}
-	ThinPools  *thinpoolalloc.Locks
+	ThinPools  *thinpoollock.Locks
 	ClusterTag string
 }
 
@@ -209,14 +246,20 @@ func NewReconciler(
 	commands utils.Commands,
 	recorder conditions.EventRecorder,
 	cfg ReconcilerConfig,
+	source *PoolStatusSource,
 ) *Reconciler {
+	if source == nil {
+		panic("the LVMVolumeGroup reconciler requires the source of the thin pool figures")
+	}
 	thinPools := cfg.ThinPools
 	if thinPools == nil {
-		thinPools = &thinpoolalloc.Locks{}
+		thinPools = &thinpoollock.Locks{}
 	}
 	return &Reconciler{
-		cl:  cl,
-		log: log.Named(ReconcilerName),
+		poolStatusSource: source,
+		recorder:         recorder,
+		cl:               cl,
+		log:              log.Named(ReconcilerName),
 		lvgCl: repository.NewLVGClient(
 			cl,
 			bdAPIReader,
@@ -238,8 +281,9 @@ func NewReconciler(
 		noProgressRetries:    make(map[string]noProgressRetry),
 		adoptionTriggered:    make(map[string]struct{}),
 		udevRetries:          newUdevRetries(),
-		recorder:             recorder,
+		wakeups:              make(chan event.TypedGenericEvent[*v1alpha1.LVMVolumeGroup], groupWakeupBuffer),
 		thinPools:            thinPools,
+		commandDone:          utils.CommandDone,
 	}
 }
 
@@ -507,6 +551,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, request controller.Reconcile
 		log.Debug(fmt.Sprintf("no need to add label %s to the LVMVolumeGroup %s", internal.LVGMetadataNameLabelKey, lvg.Name))
 	}
 
+	// Ahead of the check of the cache below: the publisher computes the rows
+	// from the logical volumes and Volume Groups of the cache, not from its
+	// block devices, so a changed limit has no reason to wait for them.
+	r.wakeFiguresOnAllocationLimitChange(lvg)
+
 	// We do this after BlockDevices validation and node belonging check to prevent multiple updates by all agents pods
 	bds, _ := r.sdsCache.GetDevices()
 	if len(bds) == 0 {
@@ -527,13 +576,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, request controller.Reconcile
 		return controller.Result{
 			RequeueAfter: r.cfg.VolumeGroupScanInterval,
 		}, nil
-	}
-
-	log.Debug(fmt.Sprintf("tries to sync status and spec thin-pool AllocationLimit fields for the LVMVolumeGroup %s", lvg.Name))
-	err = r.syncThinPoolsAllocationLimit(ctx, lvg)
-	if err != nil {
-		log.Error(fmt.Sprintf("unable to sync status and spec thin-pool AllocationLimit fields for the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
-		return controller.Result{}, err
 	}
 
 	requeueAfter, err := r.runEventReconcile(ctx, lvg, blockDevices)
@@ -603,7 +645,7 @@ func (r *Reconciler) runEventReconcile(
 		// ordinary in-flight update.
 		// The interval differs for the same reason the words do. CacheStale clears
 		// itself on the next scan, so it deserves the scan interval. VGCheckFailed
-		// does not clear itself at all — lvm.static is missing, nsenter is broken,
+		// does not clear itself at all — the agent's lvm is missing, nsenter is broken,
 		// /etc/lvm is unreadable — and polling it at 5s has every affected node
 		// re-running `vgs` (and a `pvs` plus a `losetup` per loop PV, via
 		// vgExistsOnNode) forever over a question whose answer cannot change until
@@ -741,6 +783,9 @@ func (r *Reconciler) reconcileLVGDeleteFunc(ctx context.Context, lvg *v1alpha1.L
 			}
 			return true, err
 		}
+		// The cache shows the pools until the next scan of the node, after a
+		// block uevent or 30 seconds without one, so vgremove is left to a
+		// retry after that scan.
 		if attempted {
 			return true, nil
 		}
@@ -968,41 +1013,83 @@ func (r *Reconciler) reconcileLVGUpdateFunc(
 	noteUnapplied(extendMsg, extendReason)
 	log.Debug(fmt.Sprintf("successfully ended the file-device extend operation for VG of the LVMVolumeGroup %s", lvg.Name))
 
-	// Read from the node: a pool missing from the cache, or cached before it was
-	// tagged, would be passed over here with Applied reported and no next reconcile.
-	lvs, err := r.thinPoolLVs(ctx, vg.VGName)
+	var lvs []internal.LVData
+	var listingFailed bool
+	if lvg.Spec.ThinPools == nil {
+		lvs, err = r.thinPoolLVs(ctx, vg.VGName)
+		listingFailed = err != nil
+	}
+	var poolNameProblem thinPoolNameError
+	growthDeferred := false
+	unplaced := ""
+	// The metadata step of a growth wants its target only while the pool is
+	// in the spec; the message it left on a pool dropped from it is over.
+	r.poolStatusSource.retireGrowthMetadataIssues(lvg.Spec.ActualVGNameOnTheNode, func(pool string) bool {
+		return slices.ContainsFunc(lvg.Spec.ThinPools, func(spec v1alpha1.LVMVolumeGroupThinPoolSpec) bool { return spec.Name == pool })
+	})
+	// sizedBy is the Volume Group the thin pools were sized by in this pass;
+	// the report of a pool at its addressable maximum judges it by the same.
+	var sizedBy *internal.VGData
+	if lvg.Spec.ThinPools != nil {
+		log.Debug(fmt.Sprintf("starts to reconcile thin-pools of the LVMVolumeGroup %s", lvg.Name))
+
+		// The thin pools are sized and grown from the Volume Group as LVM
+		// reports it now, not as the cache took it at the start of the
+		// reconcile: the cache is refreshed only by the scanner, on udev
+		// events, so it has not seen what pvresize and vgextend did above.
+		// A pool on the whole group judged by that snapshot sees none of the
+		// space the group gained, takes no metadata step and then grows its
+		// data with lvextend -l 100%VG over all of it, leaving metadata that
+		// are full or below what the allocation limit requires with nothing
+		// left to extend them from.
+		var observed internal.VGData
+		observed, err = r.observeVG(ctx, vg)
+		if err == nil {
+			sizedBy = &observed
+			// A scan may predate a pool creation or its ownership tag. Use
+			// one live listing for both reconciliation and removal.
+			lvs, err = r.thinPoolLVs(ctx, observed.VGName)
+			listingFailed = err != nil
+			if err == nil {
+				err = r.reconcileThinPoolsIfNeeded(ctx, lvg, observed, lvs)
+				if problem, ok := errors.AsType[thinPoolNameError](err); ok {
+					poolNameProblem = problem
+					growthDeferred = problem.retry
+					err = nil
+				}
+			}
+		}
+		// A pool that is not measured, readable and ready waits for a
+		// measurement; that is the pool's own state, reported on the pool, and
+		// does not take the whole group out of service.
+		var deferral *thinPoolGrowthDeferred
+		if errors.As(err, &deferral) {
+			// Measurements and newly freed space need not raise an accepted
+			// update event, so both kinds of deferral are retried below.
+			growthDeferred = deferral.message != ""
+			unplaced = deferral.unplaced
+			err = nil
+		}
+	}
 	if err != nil {
-		log.Error(fmt.Sprintf("unable to list the Logical Volumes of the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
+		if !listingFailed && unfinishedPoolCommand(err) {
+			return r.requeueInterval(), nil
+		}
+		log.Error(fmt.Sprintf("unable to reconcile thin-pools of the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
 		err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonThinPoolReconcileFailed, fmt.Sprintf("unable to reconcile thin-pools, err: %s", err.Error()))
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
 		}
 		return r.requeueInterval(), err
 	}
-
-	var poolNameProblem thinPoolNameError
-	if lvg.Spec.ThinPools != nil {
-		log.Debug(fmt.Sprintf("starts to reconcile thin-pools of the LVMVolumeGroup %s", lvg.Name))
-		err = r.reconcileThinPoolsIfNeeded(ctx, lvg, vg, lvs)
-		if problem, ok := errors.AsType[thinPoolNameError](err); ok {
-			// A rejected name must not prevent removing other pools or
-			// suppress a retry for an unapplied file device.
-			poolNameProblem = problem
-		} else if err != nil {
-			log.Error(fmt.Sprintf("unable to reconcile thin-pools of the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
-			err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonThinPoolReconcileFailed, fmt.Sprintf("unable to reconcile thin-pools, err: %s", err.Error()))
-			if err != nil {
-				log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
-			}
-			return r.requeueInterval(), err
-		} else {
-			log.Debug(fmt.Sprintf("successfully reconciled thin-pools operation of the LVMVolumeGroup %s", lvg.Name))
-		}
-	}
+	log.Debug(fmt.Sprintf("successfully reconciled thin-pools operation of the LVMVolumeGroup %s", lvg.Name))
 
 	// Outside the block above: dropping the last pool leaves spec.thinPools empty.
 	keptThinPools, err := r.removeThinPoolsDroppedFromSpec(ctx, lvg, vg.VGName, lvs)
 	if err != nil || poolNameProblem.otherFailures != "" {
+		if unfinishedPoolCommand(err) {
+			return r.requeueInterval(), nil
+		}
 		message := poolNameProblem.Error()
 		if err != nil {
 			message += fmt.Sprintf("unable to reconcile thin-pools, err: %s", err)
@@ -1016,43 +1103,31 @@ func (r *Reconciler) reconcileLVGUpdateFunc(
 
 	// Everything that could be applied has been. Report the parts that could
 	// not — unusable spec.fileDevices entries, entries the node could not bring
-	// up, and entries dropped from the spec while their PV is still in the VG —
-	// without having skipped the rest of the reconcile over them, so the
-	// LVMVolumeGroup stays manageable and in service while the admin fixes it.
-	if pending := joinFileDeviceIssues(fdIssues.reason, fdUnapplied.String(), r.fileDeviceDriftReason(lvg)); pending != "" {
+	// up, entries dropped from the spec while their PV is still in the VG, and
+	// thin pools held at their addressable maximum — without having skipped the
+	// rest of the reconcile over them, so the LVMVolumeGroup stays manageable
+	// and in service while the admin fixes it.
+	pending := joinFileDeviceIssues(fdIssues.reason, fdUnapplied.String(), r.fileDeviceDriftReason(lvg))
+	if pending != "" {
 		log.Warn(fmt.Sprintf("the LVMVolumeGroup %s has unapplied file devices: %s", lvg.Name, pending))
-		reason := fileDeviceConditionReason(fdIssues.reason, fdUnapplied.String(), fdUnappliedReason)
-		message := poolNameProblem.Error() + pending
-		if keptThinPools != "" {
-			message += " " + keptThinPools
-		}
-		err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, reason, message)
-		if err != nil {
-			log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
-			return r.requeueInterval(), err
-		}
-		if keptThinPools != "" {
-			return r.requeueInterval(), nil
-		}
-		// A malformed entry and drift both wait for a human, and an edit produces
-		// its own event — requeueing would only spin. An entry the node could not
-		// bring up is different: the filesystem may gain room, the resolver may
-		// recover, and nothing else will wake the reconcile when it does — but the
-		// interval has to back off, because the same state also covers an entry that
-		// will never fit here. See noProgressRequeueAfter.
-		if fdUnapplied.Len() > 0 {
-			return r.noProgressRequeueAfter(lvg, reason), nil
-		}
-		r.resetNoProgressRetries(lvg.Name)
-		return 0, nil
 	}
-	r.resetNoProgressRetries(lvg.Name)
+	poolRetry := growthDeferred || unplaced != ""
+	reason := fileDeviceConditionReason(fdIssues.reason, fdUnapplied.String(), fdUnappliedReason)
+	if pending != "" && keptThinPools != "" {
+		pending = joinConditionMessage(pending, keptThinPools)
+	}
+	if requeue, reported, err := r.reportUnappliedConfiguration(ctx, lvg, sizedBy, pending, reason, poolNameProblem.names+unplaced, fdUnapplied.Len() > 0 || poolRetry || keptThinPools != ""); reported {
+		return requeue, err
+	}
+	if !poolRetry {
+		r.resetNoProgressRetries(lvg.Name)
+	}
 
 	// Deleting the volumes raises no event on the LVMVolumeGroup, so the removal
 	// is retried on the interval until the pool is empty.
 	if keptThinPools != "" {
 		log.Warn(fmt.Sprintf("the LVMVolumeGroup %s keeps thin pools removed from its spec: %s", lvg.Name, keptThinPools))
-		err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonThinPoolHasVolumes, poolNameProblem.Error()+keptThinPools)
+		err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonThinPoolHasVolumes, poolNameProblem.names+keptThinPools)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
 		}
@@ -1063,7 +1138,7 @@ func (r *Reconciler) reconcileLVGUpdateFunc(
 	// reconcile only must not overwrite it with Applied.
 	if r.cfg.OnDemandGrowth != nil {
 		if issue, ok := r.cfg.OnDemandGrowth.GrowthIssue(lvg.Name); ok {
-			err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, issue.Reason, poolNameProblem.Error()+issue.Message)
+			err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, issue.Reason, poolNameProblem.names+issue.Message)
 			if err != nil {
 				log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
 				return r.requeueInterval(), err
@@ -1072,12 +1147,14 @@ func (r *Reconciler) reconcileLVGUpdateFunc(
 		}
 	}
 
+	log.Debug(fmt.Sprintf("tries to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name))
 	if poolNameProblem.names != "" {
 		return r.reportThinPoolNameError(ctx, lvg, internal.ReasonThinPoolReconcileFailed, poolNameProblem)
 	}
-
-	log.Debug(fmt.Sprintf("tries to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name))
-	err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionTrue, internal.TypeVGConfigurationApplied, internal.ReasonApplied, "configuration has been applied")
+	// A thin pool not created for lack of room leaves the configuration
+	// applied: the group serves what it has, and the pool is named in the
+	// message until the Volume Group has room for it.
+	err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionTrue, internal.TypeVGConfigurationApplied, internal.ReasonApplied, joinConditionMessage("configuration has been applied", unplaced))
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
 		return r.requeueInterval(), err
@@ -1085,6 +1162,13 @@ func (r *Reconciler) reconcileLVGUpdateFunc(
 	log.Debug(fmt.Sprintf("successfully added a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name))
 	log.Info(fmt.Sprintf("successfully reconciled the LVMVolumeGroup %s", lvg.Name))
 
+	// A deferred growth step waits for a pool measurement; an unplaced pool
+	// waits for space, including space freed outside this reconcile. Both
+	// also wait for the group to be read again after a command. None of these
+	// changes need raise an accepted update event, so retry with backoff.
+	if poolRetry {
+		return r.noProgressRequeueAfter(lvg, "ThinPoolDeferred"), nil
+	}
 	return 0, nil
 }
 
@@ -1164,8 +1248,8 @@ type noProgressRetry struct {
 // interval, while an entry asking for more than the node will ever have — a
 // fat-fingered `size`, or a template rolled out by an LVMVolumeGroupSet to a fleet
 // — never clears. A node whose Volume Groups cannot be read at all
-// (ReasonVGCheckFailed): a transient nsenter failure clears, a missing lvm.static
-// does not.
+// (ReasonVGCheckFailed): a transient nsenter failure clears, a missing lvm of
+// the agent does not.
 //
 // At a fixed 5s the permanent variants have every affected node running a
 // `stat -f`, a `losetup -j` per entry and a live `lvm pvs`/`vgs` forever over a
@@ -1264,6 +1348,7 @@ func (r *Reconciler) reconcileLVGCreateFunc(
 	}
 	log.Info(fmt.Sprintf("successfully created VG for the LVMVolumeGroup %s", lvg.Name))
 
+	var unplaced []string
 	if lvg.Spec.ThinPools != nil {
 		log.Debug(fmt.Sprintf("the LVMVolumeGroup %s has thin-pools. Tries to create them", lvg.Name))
 
@@ -1273,47 +1358,69 @@ func (r *Reconciler) reconcileLVGCreateFunc(
 			vgAfterCreate = &v
 		} else {
 			log.Warn(fmt.Sprintf("unable to get VG %s after creation, will use default extent size for thin-pool alignment: %v", lvg.Spec.ActualVGNameOnTheNode, getErr))
+			if len(lvg.Spec.ThinPools) > 1 {
+				return r.requeueInterval(), getErr
+			}
 		}
 		extentForThinPools := extentSizeForThinPoolAlign(lvg, vgAfterCreate)
-
-		// vgSize must account for file-backed PVs too: a file-only VG has
-		// no block devices, so countVGSizeByBlockDevices alone returns 0,
-		// which collapses every percentage thin-pool to 0 and forces every
-		// absolute-sized thin-pool into the full-VG-space branch (taking the
-		// whole VG instead of the requested size). Add the spec.fileDevices
-		// capacity, mirroring how validateLVGForCreateFunc computes totalVGSize.
+		// The pools are planned by the Volume Group LVM created, as the
+		// update plans them: it is smaller than its devices by the metadata of
+		// the PVs, so percentages are taken of it, and the one pool of the
+		// spec whose size lies between the two is created on the whole group.
+		// Only when the group cannot be read back, which stops a spec of
+		// several pools above, is its size taken from the devices; that must
+		// count the file-backed PVs too: a file-only group has no block
+		// devices, and the block devices alone would give 0, collapsing every
+		// percentage pool to 0 and putting every absolute one on the whole
+		// group.
 		vgSize := countVGSizeByBlockDevices(blockDevices)
 		vgSize.Add(r.countVGSizeByFileDevices(ctx, lvg))
-		failed, err := r.createThinPools(ctx, lvg, vgSize, extentForThinPools)
+		creationVG := internal.VGData{VGName: lvg.Spec.ActualVGNameOnTheNode, VGSize: vgSize, VGFree: vgSize}
+		if vgAfterCreate != nil {
+			creationVG = *vgAfterCreate
+		}
+		var failed string
+		unplaced, failed, err = r.createThinPools(ctx, lvg, creationVG, extentForThinPools)
 		if problem, ok := errors.AsType[thinPoolNameError](err); ok {
 			return r.reportThinPoolNameError(ctx, lvg, internal.ReasonThinPoolCreationFailed, problem)
 		}
+		if unfinishedPoolCommand(err) {
+			return r.requeueInterval(), nil
+		}
 		if err != nil {
-			return 0, err
+			return r.requeueInterval(), err
 		}
 		if failed != "" {
-			if err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonThinPoolCreationFailed, failed); err != nil {
-				log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
+			message := joinConditionMessage(failed, strings.Join(unplaced, "; "))
+			if err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonThinPoolCreationFailed, message); err != nil {
+				return r.requeueInterval(), err
 			}
-			return r.requeueInterval(), errors.New(failed)
+			return r.requeueInterval(), errors.New(message)
 		}
 		log.Debug(fmt.Sprintf("successfully created thin-pools for the LVMVolumeGroup %s", lvg.Name))
 	}
 
-	err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionTrue, internal.TypeVGConfigurationApplied, internal.ReasonApplied, "all configuration has been applied")
+	// A thin pool not created for lack of room leaves the configuration
+	// applied, as on the update: the group serves what it has, and the pool
+	// is named in the message until the Volume Group has room for it.
+	message := "all configuration has been applied"
+	if len(unplaced) != 0 {
+		message = joinConditionMessage("configuration has been applied", strings.Join(unplaced, "; "))
+	}
+	err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionTrue, internal.TypeVGConfigurationApplied, internal.ReasonApplied, message)
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
 		return r.requeueInterval(), err
 	}
 
-	return 0, nil
+	// Discovery and free-space updates may be filtered while Creating.
+	// Partial success must schedule its own retry to reach the update path.
+	return r.requeueIntervalIf(len(unplaced) > 0), nil
 }
 
-// Only a change to the spec can fix a name. Keep the usual retry when
-// another pool also failed, or the condition could not be written.
 type thinPoolNameError struct {
-	names         string
-	otherFailures string
+	names, otherFailures string
+	retry                bool
 }
 
 func (e thinPoolNameError) Error() string { return e.names + e.otherFailures }
@@ -1322,18 +1429,22 @@ func (r *Reconciler) reportThinPoolNameError(ctx context.Context, lvg *v1alpha1.
 	if err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, reason, problem.Error()); err != nil {
 		return r.requeueInterval(), err
 	}
+	if problem.retry {
+		return r.noProgressRequeueAfter(lvg, reason), nil
+	}
 	return 0, nil
 }
 
-// createThinPools creates the thin pools of spec.thinPools in a Volume Group
-// that has just been created, and returns what went wrong with the ones lvcreate
-// refused. A thin pool that fails does not stop the others: each is a separate
-// lvcreate, and the ones that fit are usable however the rest went. A thin pool
-// whose size cannot be worked out is a spec error and stops them all.
-func (r *Reconciler) createThinPools(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, vgSize, extent resource.Quantity) (string, error) {
+// createThinPools creates the thin pools of a new group in the order of
+// spec.thinPools, each from what the group has after the earlier ones
+// (createThinPool). A size error, or a read after a command that fails, stops
+// the queue because its remaining budget is unknown.
+func (r *Reconciler) createThinPools(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, creationVG internal.VGData, extentForThinPools resource.Quantity) ([]string, string, error) {
 	log := r.log
-
+	var unplaced []string
 	var failed, names strings.Builder
+	var creationLVs []internal.LVData
+	multiple := len(lvg.Spec.ThinPools) > 1
 	for _, tp := range lvg.Spec.ThinPools {
 		if problem := utils.NewLVNameProblem(lvg.Spec.ActualVGNameOnTheNode, tp.Name, true); problem != "" {
 			names.WriteString(problem + " ")
@@ -1346,35 +1457,77 @@ func (r *Reconciler) createThinPools(ctx context.Context, lvg *v1alpha1.LVMVolum
 			}
 			continue
 		}
-		tpRequestedSize, err := utils.GetRequestedSizeFromString(tp.Size, vgSize)
+		tpRequestedSize, err := utils.GetRequestedSizeFromString(tp.Size, creationVG.VGSize)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to get thin-pool %s requested size of the LVMVolumeGroup %s", tp.Name, lvg.Name), logger.Err(err))
-			return "", err
+			return unplaced, "", err
 		}
 
-		alignedTpSize, err := utils.AlignSizeToExtent(tpRequestedSize, extent)
-		if err != nil {
-			log.Error(fmt.Sprintf("unable to align thin-pool %s size for LVMVolumeGroup %s", tp.Name, lvg.Name), logger.Err(err))
-			return "", err
+		alignedTpSize, alignErr := utils.AlignSizeToExtent(tpRequestedSize, extentForThinPools)
+		if alignErr != nil {
+			log.Error(fmt.Sprintf("unable to align thin-pool %s size for LVMVolumeGroup %s", tp.Name, lvg.Name), logger.Err(alignErr))
+			return unplaced, "", alignErr
 		}
-
-		var cmd string
-		if alignedTpSize.Value() >= vgSize.Value() {
-			log.Debug(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s will be created with full VG space size", tp.Name, lvg.Name))
-			cmd, err = r.commands.CreateThinPoolFullVGSpace(tp.Name, lvg.Spec.ActualVGNameOnTheNode, declaredThinPoolTag(lvg.Name))
-		} else {
-			log.Debug(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s will be created with size %s", tp.Name, lvg.Name, alignedTpSize.String()))
-			cmd, err = r.commands.CreateThinPool(tp.Name, lvg.Spec.ActualVGNameOnTheNode, alignedTpSize.Value(), declaredThinPoolTag(lvg.Name))
+		// The pools are created in the order of spec.thinPools, each from
+		// what the earlier ones left. One whose data do not fit is named in
+		// the message of the condition, as the update names it, and waits
+		// for the group to grow.
+		if !poolTakesWholeGroup(lvg) || alignedTpSize.Cmp(creationVG.VGSize) < 0 {
+			free, err := quantityBytes(creationVG.VGFree)
+			if err != nil {
+				return unplaced, "", err
+			}
+			need, fits, err := planPoolCreation(lvg.Spec.ActualVGNameOnTheNode, tp, creationVG.VGSize, extentForThinPools, free, creationLVs)
+			if err != nil {
+				return unplaced, "", err
+			}
+			if !fits {
+				log.Warn(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s is not created: it needs %d bytes, %d bytes are free in the Volume Group", tp.Name, lvg.Name, need, free))
+				unplaced = append(unplaced, poolCreationShortageMessage(tp.Name, need, free))
+				continue
+			}
 		}
-		if err != nil {
-			log.Error(fmt.Sprintf("unable to create thin-pool %s of the LVMVolumeGroup %s, cmd: %s", tp.Name, lvg.Name, cmd), logger.Err(err))
+		if err := r.authorizeThinPoolMutation(ctx, lvg); err != nil {
+			log.Error(fmt.Sprintf("unable to create thin-pool %s of the LVMVolumeGroup %s", tp.Name, lvg.Name), logger.Err(err))
 			fmt.Fprintf(&failed, "unable to create thin-pool %s, err: %s. ", tp.Name, err.Error())
+			continue
+		}
+		creation, err := r.createThinPool(ctx, lvg, tp, alignedTpSize, extentForThinPools, creationVG, creationLVs, 0, multiple)
+		if creation.read {
+			creationVG, creationLVs = creation.vg, creation.lvs
+			extentForThinPools = extentSizeForThinPoolAlign(lvg, &creationVG)
+		}
+		if err != nil {
+			return unplaced, "", err
+		}
+		if creation.refused {
+			log.Warn(fmt.Sprintf("LVM found no room for thin-pool %s of the LVMVolumeGroup %s, cmd: %s", tp.Name, lvg.Name, creation.cmd))
+			unplaced = append(unplaced, poolCreationRefusedMessage(tp.Name))
+			continue
+		}
+		if !creation.created {
+			log.Error(fmt.Sprintf("unable to create thin-pool %s of the LVMVolumeGroup %s, cmd: %s", tp.Name, lvg.Name, creation.cmd), logger.Err(creation.failed))
+			fmt.Fprintf(&failed, "unable to create thin-pool %s, err: %s. ", tp.Name, creation.failed.Error())
+			continue
+		}
+		if creation.failed != nil {
+			log.Error(fmt.Sprintf("unable to complete thin-pool %s of the LVMVolumeGroup %s", tp.Name, lvg.Name), logger.Err(creation.failed))
+			fmt.Fprintf(&failed, "unable to complete thin-pool %s, err: %s. ", tp.Name, creation.failed.Error())
+			continue
+		}
+		// What came of the metadata step is not known: the next pass, on
+		// the update, takes the pool as the listing shows it.
+		if creation.unconfirmed != "" {
+			return unplaced, "", errors.New(creation.unconfirmed)
 		}
 	}
-	if failed.Len() == 0 && names.Len() != 0 {
-		return "", thinPoolNameError{names: names.String()}
+	if failed.Len() != 0 {
+		return unplaced, failed.String() + names.String(), nil
 	}
-	return failed.String() + names.String(), nil
+	if names.Len() != 0 {
+		return unplaced, "", thinPoolNameError{names: joinConditionMessage(names.String(), strings.Join(unplaced, "; ")), retry: len(unplaced) > 0}
+	}
+	return unplaced, "", nil
 }
 
 func (r *Reconciler) shouldUpdateLVGLabels(lvg *v1alpha1.LVMVolumeGroup, labelKey, labelValue string) bool {
@@ -1433,6 +1586,12 @@ func (r *Reconciler) shouldLVGWatcherReconcileUpdateEvent(oldLVG, newLVG *v1alph
 			if c.Status == v1.ConditionFalse && c.Reason == internal.ReasonValidationFailed && validationInputsChanged(oldLVG, newLVG) {
 				return true
 			}
+			// An existing pool short of space leaves the group Applied and
+			// has no retry timer. Wake it on a gain in free space.
+			if c.Status == v1.ConditionTrue && c.Reason == internal.ReasonApplied &&
+				newLVG.Status.VGFree.Cmp(oldLVG.Status.VGFree) > 0 && hasThinPoolWaitingForSpace(newLVG) {
+				return true
+			}
 			if c.Reason == internal.ReasonUpdating || c.Reason == internal.ReasonCreating {
 				log.Debug(fmt.Sprintf("update event should not be reconciled as the LVMVolumeGroup %s reconciliation still in progress", newLVG.Name))
 				return false
@@ -1450,6 +1609,24 @@ func (r *Reconciler) shouldLVGWatcherReconcileUpdateEvent(oldLVG, newLVG *v1alph
 		return true
 	}
 
+	return false
+}
+
+func hasThinPoolWaitingForSpace(group *v1alpha1.LVMVolumeGroup) bool {
+	sizes := make(map[string]resource.Quantity, len(group.Status.ThinPools))
+	for _, row := range group.Status.ThinPools {
+		sizes[row.Name] = row.ActualSize
+	}
+	for _, pool := range group.Spec.ThinPools {
+		actual, present := sizes[pool.Name]
+		if !present {
+			return true
+		}
+		requested, err := utils.GetRequestedSizeFromString(pool.Size, group.Status.VGSize)
+		if err == nil && actual.Sign() > 0 && actual.Cmp(requested) < 0 {
+			return true
+		}
+	}
 	return false
 }
 
@@ -1496,53 +1673,23 @@ func (r *Reconciler) addLVGFinalizerIfNotExist(ctx context.Context, lvg *v1alpha
 	return true, nil
 }
 
-func (r *Reconciler) syncThinPoolsAllocationLimit(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup) error {
-	log := r.log
-
-	updated := false
-
-	tpSpecLimits := make(map[string]string, len(lvg.Spec.ThinPools))
-	for _, tp := range lvg.Spec.ThinPools {
-		tpSpecLimits[tp.Name] = tp.AllocationLimit
-	}
-
-	var (
-		space resource.Quantity
-		err   error
-	)
-	for i := range lvg.Status.ThinPools {
-		if specLimits, matched := tpSpecLimits[lvg.Status.ThinPools[i].Name]; matched {
-			if lvg.Status.ThinPools[i].AllocationLimit != specLimits {
-				log.Debug(fmt.Sprintf("thin-pool %s status AllocationLimit: %s of the LVMVolumeGroup %s should be updated by spec one: %s", lvg.Status.ThinPools[i].Name, lvg.Status.ThinPools[i].AllocationLimit, lvg.Name, specLimits))
-				updated = true
-				lvg.Status.ThinPools[i].AllocationLimit = specLimits
-
-				space, err = utils.GetThinPoolAvailableSpace(lvg.Status.ThinPools[i].ActualSize, lvg.Status.ThinPools[i].AllocatedSize, specLimits)
-				if err != nil {
-					log.Error(fmt.Sprintf("unable to get thin pool %s available space", lvg.Status.ThinPools[i].Name), logger.Err(err))
-					return err
-				}
-				log.Debug(fmt.Sprintf("successfully got a new available space %s of the thin-pool %s", space.String(), lvg.Status.ThinPools[i].Name))
-				lvg.Status.ThinPools[i].AvailableSpace = space
-			}
-		} else {
-			log.Debug(fmt.Sprintf("status thin-pool %s of the LVMVolumeGroup %s was not found as used in spec", lvg.Status.ThinPools[i].Name, lvg.Name))
+// wakeFiguresOnAllocationLimitChange wakes the figures publisher when a row of
+// status.thinPools carries another allocation limit than the spec sets for its
+// pool. The publisher is the one writer of the rows and computes allocationLimit
+// and availableSpace from the spec on every pass; woken, it brings a changed
+// limit to availableSpace within the throttle of its wakes rather than on
+// whatever wakes the measurement next, which has no period, so a lowered limit
+// does not go on admitting volumes until then. The rows themselves are not
+// written here.
+func (r *Reconciler) wakeFiguresOnAllocationLimitChange(lvg *v1alpha1.LVMVolumeGroup) {
+	limits := allocationLimits(*lvg)
+	for _, row := range lvg.Status.ThinPools {
+		if row.AllocationLimit != limits.of(row.Name) {
+			r.log.Debug(fmt.Sprintf("the allocation limit of the thin pool %s of the LVMVolumeGroup %s changed to %s; waking the figures publisher", row.Name, lvg.Name, limits.of(row.Name)))
+			r.poolStatusSource.wakeFigures()
+			return
 		}
 	}
-
-	if updated {
-		log.Trace(fmt.Sprintf("LVMVolumeGroup %s ThinPools: %+v", lvg.Name, lvg.Status.ThinPools))
-		log.Debug(fmt.Sprintf("tries to update the LVMVolumeGroup %s", lvg.Name))
-		err = r.cl.Status().Update(ctx, lvg)
-		if err != nil {
-			return err
-		}
-		log.Debug(fmt.Sprintf("successfully updated the LVMVolumeGroup %s", lvg.Name))
-	} else {
-		log.Debug(fmt.Sprintf("every status thin-pool AllocationLimit value is synced with spec one for the LVMVolumeGroup %s", lvg.Name))
-	}
-
-	return nil
 }
 
 // deleteLVGIfNeeded handles the deletion of an LVMVolumeGroup whose Volume Group
@@ -1591,7 +1738,7 @@ func (r *Reconciler) deleteLVGIfNeeded(ctx context.Context, lvg *v1alpha1.LVMVol
 		// reporting Ready — ReasonVGCheckFailed is deliberately absent from the
 		// conditions watcher's acceptableReasons for that reason. Reporting the
 		// second as the first also sends the operator to look at the scanner while
-		// the actual complaint is nsenter or lvm.static.
+		// the actual complaint is nsenter or the agent's lvm.
 		exists, vgStateKnown := r.vgExistsOnNode(ctx, lvg.Spec.ActualVGNameOnTheNode)
 		if exists {
 			reason, msg := internal.ReasonCacheStale, fmt.Sprintf("VG %s is present on the node but missing from the agent's cache; the LVMVolumeGroup is not deleted until the cache catches up", lvg.Spec.ActualVGNameOnTheNode)
@@ -1664,6 +1811,58 @@ func (r *Reconciler) deleteLVGIfNeeded(ctx context.Context, lvg *v1alpha1.LVMVol
 	return false, false, nil
 }
 
+// thinPoolLargerThanGroup reports a thin pool whose data alone, as requested
+// and aligned to the extent, is larger than the whole Volume Group: no order of
+// spec.thinPools gives it the room, so the spec is rejected rather than left to
+// a queue that would never place it, or that would place a pool of the whole
+// group instead. The group is measured by its devices, on the create and on the
+// update alike, and not by the size LVM reports for it, which is smaller by the
+// metadata of its PVs. A pool of the size of the devices or less passes; one
+// larger than the group LVM reports is a pool of the whole group, created on
+// all its free extents, when it is the one pool of spec.thinPools, and an
+// ordinary pool created by its size next to others (poolTakesWholeGroup). The
+// check compares sizes and does not look at how the size is written; a
+// percentage aligned down cannot ask for more than the group. measure names
+// in the reason what vgSize is: groupMeasuredByDevices, or, when the update
+// finds the Volume Group with the devices being added larger than the devices
+// it counts, groupMeasuredByVolumeGroup.
+func thinPoolLargerThanGroup(name string, aligned, vgSize resource.Quantity, measure string) (string, bool) {
+	if aligned.Cmp(vgSize) <= 0 {
+		return "", false
+	}
+	return fmt.Sprintf("Thin-pool %s requests %s, more than %s, %s. ", name, aligned.String(), measure, vgSize.String()), true
+}
+
+// What the size in the reason of thinPoolLargerThanGroup was measured by.
+const (
+	groupMeasuredByDevices     = "the devices of the group provide"
+	groupMeasuredByVolumeGroup = "the Volume Group provides with the devices being added"
+)
+
+// takesWholeGroup reports a thin pool whose requested size reaches the whole
+// Volume Group, before its alignment to the extent or after it: 100% of a
+// group that is not a whole number of extents aligns down below the group,
+// and is still a pool of the whole group. Such a pool may only be the one pool
+// of spec.thinPools; see poolTakesWholeGroup.
+func takesWholeGroup(aligned, requested, group resource.Quantity) bool {
+	return aligned.Cmp(group) >= 0 || requested.Cmp(group) >= 0
+}
+
+// requestsWholeGroup resolves the size of a thin pool against the group, a
+// percentage included, aligns it as the create aligns it, and reports whether
+// it takes the whole group (takesWholeGroup).
+func requestsWholeGroup(specSize string, group, extent resource.Quantity) (bool, error) {
+	requested, err := utils.GetRequestedSizeFromString(specSize, group)
+	if err != nil {
+		return false, err
+	}
+	aligned, err := utils.AlignRequestedSizeToExtent(specSize, requested, extent)
+	if err != nil {
+		return false, err
+	}
+	return takesWholeGroup(aligned, requested, group), nil
+}
+
 func (r *Reconciler) holdDeletion(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, reason string) error {
 	r.log.Warn(fmt.Sprintf("the deletion of the LVMVolumeGroup %s is held: %s", lvg.Name, reason))
 	err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonTerminating, reason)
@@ -1694,7 +1893,7 @@ func (r *Reconciler) validateLVGForCreateFunc(
 	var reason validationMessages
 
 	log.Debug(fmt.Sprintf("check if every selected BlockDevice of the LVMVolumeGroup %s is consumable", lvg.Name))
-	// totalVGSize needs to count if there is enough space for requested thin-pools
+	// totalVGSize is what the requested thin-pool sizes are resolved and checked against
 	totalVGSize := countVGSizeByBlockDevices(blockDevices)
 	missingSize := false
 	for _, name := range slices.Sorted(maps.Keys(blockDevices)) {
@@ -1718,11 +1917,15 @@ func (r *Reconciler) validateLVGForCreateFunc(
 	r.validateFileDevices(ctx, lvg, &reason.text, &totalVGSize)
 
 	if lvg.Spec.ThinPools != nil {
-		log.Debug(fmt.Sprintf("the LVMVolumeGroup %s has thin-pools. Validate if VG size has enough space for the thin-pools", lvg.Name))
+		// Whether the requested sizes fit in the group together is not
+		// checked: the pools are created in the order of spec.thinPools, and
+		// one that does not fit next to the earlier ones is left to the
+		// update, which names it as not created yet. Only a pool that alone
+		// is larger than the group is rejected.
+		log.Debug(fmt.Sprintf("the LVMVolumeGroup %s has thin-pools. Validate their requested sizes", lvg.Name))
 		log.Trace(fmt.Sprintf("the LVMVolumeGroup %s has thin-pools %v", lvg.Name, lvg.Spec.ThinPools))
 		log.Trace(fmt.Sprintf("total LVMVolumeGroup %s size: %s", lvg.Name, totalVGSize.String()))
 
-		var totalThinPoolSize int64
 		for _, tp := range lvg.Spec.ThinPools {
 			tpRequestedSize, err := utils.GetRequestedSizeFromString(tp.Size, totalVGSize)
 			if err != nil {
@@ -1741,21 +1944,15 @@ func (r *Reconciler) validateLVGForCreateFunc(
 				reason.add("", "Unable to align thin-pool %s size: %s. ", tp.Name, alignErr.Error())
 				continue
 			}
-			if alignedTpSize.Value() >= totalVGSize.Value() {
-				if len(lvg.Spec.ThinPools) > 1 {
-					reason.dependsOnVGSize = reason.dependsOnVGSize || tp.Size != "100%"
-					reason.add(fullPoolSize, "Thin-pool %s requested size of full VG space, but there is any other thin-pool. ", tp.Name)
-				}
+			if takesWholeGroup(alignedTpSize, tpRequestedSize, totalVGSize) && len(lvg.Spec.ThinPools) > 1 {
+				reason.dependsOnVGSize = true
+				reason.add(fullPoolSize, "Thin-pool %s requested size of full VG space, but there is any other thin-pool. ", tp.Name)
 			}
-
-			totalThinPoolSize += alignedTpSize.Value()
-		}
-		log.Trace(fmt.Sprintf("LVMVolumeGroup %s thin-pools requested space: %d", lvg.Name, totalThinPoolSize))
-
-		if totalThinPoolSize > totalVGSize.Value() {
-			reason.dependsOnVGSize = true
-			log.Trace(fmt.Sprintf("total thin pool size: %s, total vg size: %s", resource.NewQuantity(totalThinPoolSize, resource.BinarySI).String(), totalVGSize.String()))
-			reason.add(poolsExceedVG, "Required space for thin-pools %d is more than VG size %d.", totalThinPoolSize, totalVGSize.Value())
+			if message, larger := thinPoolLargerThanGroup(tp.Name, alignedTpSize, totalVGSize, groupMeasuredByDevices); larger {
+				log.Warn(fmt.Sprintf("the LVMVolumeGroup %s: %s", lvg.Name, message))
+				reason.dependsOnVGSize = true
+				reason.add(poolsExceedVG, "%s", message)
+			}
 		}
 	}
 
@@ -1778,8 +1975,8 @@ func (r *Reconciler) validateLVGForUpdateFunc(
 	// Bail out before any name-keyed cache lookups when the underlying VG name
 	// is ambiguous on the node. Without this, FindVG/FindLV would return data
 	// from an arbitrary VG of the same name and produce misleading reasons
-	// (e.g. "Added thin-pools requested sizes are more than allowed free space
-	// in VG") that hide the real problem.
+	// (e.g. "Requested Spec.ThinPool ... is less than actual one") that hide
+	// the real problem.
 	allVGs, _ := r.sdsCache.GetVGs()
 	if duplicateVGs := findDuplicateVGNames(allVGs); len(duplicateVGs) > 0 {
 		if uuids, dup := duplicateVGs[lvg.Spec.ActualVGNameOnTheNode]; dup {
@@ -1797,7 +1994,8 @@ func (r *Reconciler) validateLVGForUpdateFunc(
 	//TODO: add a check if BlockDevice size got less than PV size
 
 	// Check if added BlockDevices are consumable
-	// additionBlockDeviceSpace value is needed to count if VG will have enough space for thin-pools
+	// additionBlockDeviceSpace is the capacity the added BlockDevices bring: the
+	// requested thin-pool sizes are resolved against the VG size including it
 	var additionBlockDeviceSpace int64
 	for _, name := range slices.Sorted(maps.Keys(blockDevices)) {
 		bd := blockDevices[name]
@@ -1847,10 +2045,14 @@ func (r *Reconciler) validateLVGForUpdateFunc(
 	// devices: it accounts for spec.fileDevices entries that are not yet PVs
 	// in the VG (i.e. not yet reflected in status.nodes[].fileDevices). Without
 	// it, a combined "append a fileDevices entry + grow a thin-pool" edit would
-	// be validated against the current VG size, wrongly rejecting a valid
-	// request or forcing an absolute-sized thin-pool into the full-VG-space
-	// branch — the same defect the create path avoids via countVGSizeByFileDevices.
+	// be validated against the current VG size, forcing an absolute-sized
+	// thin-pool into the full-VG-space branch and wrongly rejecting a valid
+	// request — the same defect the create path avoids via countVGSizeByFileDevices.
 	var additionFileDeviceSpace int64
+	// fileDeviceSize is what the file devices bring to the size of the group
+	// as the create counts it: the requested size of every valid entry, and
+	// the size of the PV of a provisioned entry that is not valid.
+	var fileDeviceSize int64
 	if len(lvg.Spec.FileDevices) > 0 {
 		// Match by basename, not full path: status.nodes[].fileDevices[].FilePath
 		// is the loop's backing file as reported by `losetup --output BACK-FILE`,
@@ -1879,16 +2081,20 @@ func (r *Reconciler) validateLVGForUpdateFunc(
 		extentQuantity := extentSizeForThinPoolAlign(lvg, nil)
 		extentSize := extentQuantity.Value()
 		for _, fd := range lvg.Spec.FileDevices {
-			if _, bad := invalidFileDevices[fd.Name]; bad {
-				continue
-			}
 			base := filepath.Base(utils.BuildFileDevicePath(fd.Directory, lvg.Name, fd.Name))
 			pvSize, provisioned := existingPVSize[base]
+			if _, bad := invalidFileDevices[fd.Name]; bad {
+				if provisioned {
+					fileDeviceSize += pvSize
+				}
+				continue
+			}
 			sizeBytes, err := r.fileDeviceSize(ctx, fd)
 			if err != nil {
 				// Validation has reported it already.
 				continue
 			}
+			fileDeviceSize += sizeBytes
 			if !provisioned {
 				additionFileDeviceSpace += sizeBytes
 				continue
@@ -1921,12 +2127,16 @@ func (r *Reconciler) validateLVGForUpdateFunc(
 			}
 		}
 
-		// check if added thin-pools has valid requested size
-		var (
-			addingThinPoolSize int64
-			hasFullThinPool    = false
-		)
+		lvs, _ := r.sdsCache.PoolSnapshot()
+		r.poolStatusSource.clearObsoleteDataShortages(lvg, lvs)
 
+		// Check that every thin pool has a valid requested size. Whether the
+		// requested sizes fit in the free space of the Volume Group is not
+		// checked here: the pools share it in the order of spec.thinPools, and
+		// a pool that does not fit reports the shortfall itself
+		// (reconcileThinPoolsIfNeeded). Rejecting the group instead would grow
+		// none of its pools. Only a pool that alone is larger than the whole
+		// group, the devices being added included, is rejected.
 		vg := r.sdsCache.FindVG(lvg.Spec.ActualVGNameOnTheNode)
 		if vg == nil {
 			reason.add("", "Missed VG %s in the cache", lvg.Spec.ActualVGNameOnTheNode)
@@ -1934,6 +2144,19 @@ func (r *Reconciler) validateLVGForUpdateFunc(
 		}
 
 		newTotalVGSize := resource.NewQuantity(vg.VGSize.Value()+additionBlockDeviceSpace+additionFileDeviceSpace, resource.BinarySI)
+		// The check of a pool larger than the group measures the group as the
+		// create does, by its devices: the group LVM reports is smaller than
+		// them by the metadata of its PVs, and a pool of the size of the
+		// devices, which the create made a pool of the whole group, would
+		// otherwise fail every update after it. It is never smaller than the
+		// group LVM reports with the devices being added, so that a device
+		// whose size the agent cannot see does not make the check stricter.
+		groupSize := r.groupDeviceSize(lvg, *vg, pvs, blockDevices) + additionBlockDeviceSpace + fileDeviceSize
+		groupSizeQuantity := resource.NewQuantity(max(groupSize, newTotalVGSize.Value()), resource.BinarySI)
+		groupMeasure := groupMeasuredByDevices
+		if newTotalVGSize.Value() > groupSize {
+			groupMeasure = groupMeasuredByVolumeGroup
+		}
 		for _, specTp := range lvg.Spec.ThinPools {
 			// might be a case when Thin-pool is already created, but is not shown in status
 			tpRequestedSize, err := utils.GetRequestedSizeFromString(specTp.Size, *newTotalVGSize)
@@ -1954,45 +2177,59 @@ func (r *Reconciler) validateLVGForUpdateFunc(
 				reason.add("", "Unable to align thin-pool %s size: %s. ", specTp.Name, alignErr.Error())
 				continue
 			}
-			if alignedTpSize.Value() >= newTotalVGSize.Value() {
-				hasFullThinPool = true
-				if len(lvg.Spec.ThinPools) > 1 {
-					reason.dependsOnVGSize = reason.dependsOnVGSize || specTp.Size != "100%"
+			originalTpSize := alignedTpSize.DeepCopy()
+			// The size this check compares is aligned as the create aligns
+			// it, down for a percentage: 100% of a group whose added devices
+			// are not a whole number of extents is the whole group, not an
+			// extent more. The alignment with the same extent has just
+			// succeeded, and it fails only on an extent that is not positive.
+			requestedTpSize, _ := utils.AlignRequestedSizeToExtent(specTp.Size, tpRequestedSize, extentSizeForThinPoolAlign(lvg, vg))
+			if message, larger := thinPoolLargerThanGroup(specTp.Name, requestedTpSize, *groupSizeQuantity, groupMeasure); larger {
+				log.Warn(fmt.Sprintf("the LVMVolumeGroup %s: %s", lvg.Name, message))
+				reason.dependsOnVGSize = true
+				reason.add(poolsExceedVG, "%s", message)
+				continue
+			}
+			if actual, exists := actualThinPools[specTp.Name]; exists && !actual.ChunkSize.IsZero() {
+				bounded, _, err := boundedPoolTarget(specTp, *newTotalVGSize, actual, extentSizeForThinPoolAlign(lvg, vg))
+				if err != nil {
+					reason.add("", "Unable to size thin-pool %s: %v. ", specTp.Name, err)
+					continue
+				}
+				alignedTpSize = bounded
+			}
+			// A full-group request still excludes other pools, even when this
+			// existing pool's immutable chunk bounds the actual allocation.
+			// The group is measured as the create measures it, by its devices,
+			// and a percentage is resolved against the same size: a pool
+			// between the group LVM reports and its devices passed the create
+			// next to other pools, is created and grown by its size, and would
+			// otherwise fail every update after it.
+			// Its errors, of a size that does not parse or of an extent that
+			// is not positive, are those of the size parsed and aligned above.
+			if len(lvg.Spec.ThinPools) > 1 {
+				whole, _ := requestsWholeGroup(specTp.Size, *groupSizeQuantity, extentSizeForThinPoolAlign(lvg, vg))
+				if whole {
+					reason.dependsOnVGSize = true
 					reason.add(fullPoolSize, "Thin-pool %s requests size of full VG space, but there are any other thin-pools. ", specTp.Name)
 				}
-			} else {
-				if actualThinPool, created := actualThinPools[specTp.Name]; !created {
-					log.Debug(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s is not yet created, adds its requested size", specTp.Name, lvg.Name))
-					addingThinPoolSize += alignedTpSize.Value()
-				} else {
-					log.Debug(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s is already created, check its requested size", specTp.Name, lvg.Name))
-					// LVM rounds a freshly created thin-pool data LV up by up to one extent, so
-					// flag a shrink only when the actual pool exceeds the aligned request by MORE
-					// than one extent — otherwise the LVG loops "is not valid" forever.
-					extentSize := extentSizeForThinPoolAlign(lvg, vg)
-					if actualThinPool.LVSize.Value()-alignedTpSize.Value() > extentSize.Value() {
-						reason.dependsOnVGSize = reason.dependsOnVGSize || utils.IsPercentSize(specTp.Size)
-						log.Debug(fmt.Sprintf("the LVMVolumeGroup %s Spec.ThinPool %s size %s is less than Status one: %s", lvg.Name, specTp.Name, tpRequestedSize.String(), actualThinPool.LVSize.String()))
-						reason.add(poolShrink, "Requested Spec.ThinPool %s size %s is less than actual one %s. ", specTp.Name, tpRequestedSize.String(), actualThinPool.LVSize.String())
-						continue
-					}
-
-					thinPoolSizeDiff := alignedTpSize.Value() - actualThinPool.LVSize.Value()
-					if thinPoolSizeDiff > 0 {
-						log.Debug(fmt.Sprintf("the LVMVolumeGroup %s Spec.ThinPool %s size %s more than Status one: %s", lvg.Name, specTp.Name, tpRequestedSize.String(), actualThinPool.LVSize.String()))
-						addingThinPoolSize += thinPoolSizeDiff
-					}
-				}
 			}
-		}
-
-		if !hasFullThinPool {
-			allocatedSize := getVGAllocatedSize(*vg)
-			totalFreeSpace := newTotalVGSize.Value() - allocatedSize.Value()
-			log.Trace(fmt.Sprintf("new LVMVolumeGroup %s thin-pools requested %d size, additional BlockDevices space %d, total: %d", lvg.Name, addingThinPoolSize, additionBlockDeviceSpace, totalFreeSpace))
-			if addingThinPoolSize != 0 && addingThinPoolSize > totalFreeSpace {
-				reason.dependsOnVGSize = true
-				reason.add(poolsExceedFree, "Added thin-pools requested sizes are more than allowed free space in VG.")
+			// A pool that takes the whole group is not checked for a shrink:
+			// its target follows the group.
+			if alignedTpSize.Value() >= newTotalVGSize.Value() {
+				continue
+			}
+			if actualThinPool, created := actualThinPools[specTp.Name]; created {
+				log.Debug(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s is already created, check its requested size", specTp.Name, lvg.Name))
+				// LVM rounds a freshly created thin-pool data LV up by up to one extent, so
+				// flag a shrink only when the actual pool exceeds the aligned request by MORE
+				// than one extent — otherwise the LVG loops "is not valid" forever.
+				extentSize := extentSizeForThinPoolAlign(lvg, vg)
+				if actualThinPool.LVSize.Value()-originalTpSize.Value() > extentSize.Value() {
+					log.Debug(fmt.Sprintf("the LVMVolumeGroup %s Spec.ThinPool %s size %s is less than Status one: %s", lvg.Name, specTp.Name, tpRequestedSize.String(), actualThinPool.LVSize.String()))
+					reason.dependsOnVGSize = reason.dependsOnVGSize || utils.IsPercentSize(specTp.Size)
+					reason.add(poolShrink, "Requested Spec.ThinPool %s size %s is less than actual one %s. ", specTp.Name, tpRequestedSize.String(), actualThinPool.LVSize.String())
+				}
 			}
 		}
 	}
@@ -2134,6 +2371,13 @@ func (r *Reconciler) shouldReconcileLVGByUpdateFunc(lvg *v1alpha1.LVMVolumeGroup
 	return vg != nil
 }
 
+// reconcileThinPoolsIfNeeded creates and grows the thin pools of the group.
+// vg is the Volume Group as LVM reports it after the commands of this
+// reconcile changed its physical volumes (observeVG): its size gives the
+// targets of the pools of a percentage size and tells a pool on the whole
+// group, and its free space the room for the metadata and data steps.
+// lvg.Status.VGSize is not used for either: the discoverer writes it from the
+// same cache, which has not seen those commands yet.
 func (r *Reconciler) reconcileThinPoolsIfNeeded(
 	ctx context.Context,
 	lvg *v1alpha1.LVMVolumeGroup,
@@ -2141,64 +2385,140 @@ func (r *Reconciler) reconcileThinPoolsIfNeeded(
 	lvs []internal.LVData,
 ) error {
 	log := r.log
+	r.poolStatusSource.clearObsoleteDataShortages(lvg, lvs)
 
-	actualThinPools := make(map[string]internal.LVData, len(lvs))
-	for _, lv := range lvs {
-		if lv.VGName == vg.VGName && isThinPool(lv) {
-			actualThinPools[lv.LVName] = lv
-		}
-	}
-
+	actualThinPools := observedThinPools(vg.VGName, lvs)
+	// The pools grow and are created one after another in the order of
+	// spec.thinPools, each from what the Volume Group has when its turn comes:
+	// a pool that does not fit keeps its size, or is not created yet, and the
+	// next one may still fit. Holding the space of every pending pool at once
+	// instead would let two pools that do not fit together block each other
+	// although either one fits alone.
+	multiple := len(lvg.Spec.ThinPools) > 1
 	var errs, names strings.Builder
+	var deferred, unplaced []string
 	for _, specTp := range lvg.Spec.ThinPools {
-		tpRequestedSize, err := utils.GetRequestedSizeFromString(specTp.Size, lvg.Status.VGSize)
+		tpRequestedSize, err := utils.GetRequestedSizeFromString(specTp.Size, vg.VGSize)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to get requested thin-pool %s size of the LVMVolumeGroup %s", specTp.Name, lvg.Name), logger.Err(err))
 			return err
 		}
+		free, freeErr := quantityBytes(vg.VGFree)
+		if freeErr != nil {
+			return freeErr
+		}
+		// The reserve is judged on the cache as it is when it is judged. A
+		// group a command has changed and that was not read since is told
+		// before the reserve as well as before the command: judged while the
+		// group is outdated, the reserve holds nothing for a pool from 80%
+		// whose verdict is not known, and a read that ends after it leaves
+		// the group current and the reserve short of those steps. The
+		// growth and the creation of the pool wait then as they do while
+		// the group is outdated (metadataGrowthDeferral, below).
+		outdated := r.groupOutdated(vg.VGName)
+		held := r.metadataExtensionReserve(lvg, specTp.Name, free)
 
 		if actualTp, exist := actualThinPools[specTp.Name]; !exist {
 			if problem := utils.NewLVNameProblem(vg.VGName, specTp.Name, true); problem != "" {
 				names.WriteString(problem + " ")
 				continue
 			}
-			log.Debug(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s is not created yet. Create it", specTp.Name, lvg.Name))
-			if isApplied(lvg) {
-				err := r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonUpdating, "trying to apply the configuration")
-				if err != nil {
-					log.Error(fmt.Sprintf("unable to add the condition %s status False reason %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, internal.ReasonUpdating, lvg.Name), logger.Err(err))
-					return err
-				}
-			}
-
-			var cmd string
-			start := time.Now()
-			alignedTpSize, alignErr := utils.AlignSizeToExtent(tpRequestedSize, extentSizeForThinPoolAlign(lvg, &vg))
-			if alignErr != nil {
-				log.Error(fmt.Sprintf("unable to align thin-pool %s size for LVMVolumeGroup %s", specTp.Name, lvg.Name), logger.Err(alignErr))
-				fmt.Fprintf(&errs, "unable to align thin-pool %s size, err: %s. ", specTp.Name, alignErr.Error())
+			// A published row in this VG records a created pool, even if a
+			// later scan cannot find it. A timer for another pending pool must
+			// not recreate it empty under its existing volumes. New spec entries
+			// and rows from a different VG incarnation still allow creation.
+			if lvg.Status.VGUuid != "" && lvg.Status.VGUuid == vg.VGUUID && slices.ContainsFunc(lvg.Status.ThinPools, func(row v1alpha1.LVMVolumeGroupThinPoolStatus) bool { return row.Name == specTp.Name }) {
+				deferred = append(deferred, fmt.Sprintf("previously published thin pool %s is missing; automatic recreation is disabled", specTp.Name))
 				continue
 			}
-			switch {
-			case onDemandEntry(lvg) != nil:
-				cmd, err = r.createOnDemandThinPool(ctx, lvg, specTp.Name)
-			case alignedTpSize.Value() >= lvg.Status.VGSize.Value():
-				log.Debug(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s will be created with size 100FREE", specTp.Name, lvg.Name))
-				cmd, err = r.commands.CreateThinPoolFullVGSpace(specTp.Name, vg.VGName, declaredThinPoolTag(lvg.Name))
-			default:
-				log.Debug(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s will be created with size %s", specTp.Name, lvg.Name, alignedTpSize.String()))
-				cmd, err = r.commands.CreateThinPool(specTp.Name, vg.VGName, alignedTpSize.Value(), declaredThinPoolTag(lvg.Name))
+			extent := extentSizeForThinPoolAlign(lvg, &vg)
+			alignedTpSize, alignErr := utils.AlignSizeToExtent(tpRequestedSize, extent)
+			if alignErr != nil {
+				log.Error(fmt.Sprintf("unable to align thin-pool %s size for LVMVolumeGroup %s", specTp.Name, lvg.Name), logger.Err(alignErr))
+				return fmt.Errorf("unable to align thin-pool %s size: %w", specTp.Name, alignErr)
 			}
-			r.metrics.UtilsCommandsDuration(ReconcilerName, "lvcreate").Observe(r.metrics.GetEstimatedTimeInSeconds(start))
-			r.metrics.UtilsCommandsExecutionCount(ReconcilerName, "lvcreate").Inc()
-			if err != nil {
-				r.metrics.UtilsCommandsErrorsCount(ReconcilerName, "lvcreate").Inc()
-				log.Error(fmt.Sprintf("unable to create thin-pool %s of the LVMVolumeGroup %s, cmd: %s", specTp.Name, lvg.Name, cmd), logger.Err(err))
+			if err := r.authorizeThinPoolMutation(ctx, lvg); err != nil {
+				log.Error(fmt.Sprintf("unable to create thin-pool %s of the LVMVolumeGroup %s", specTp.Name, lvg.Name), logger.Err(err))
 				fmt.Fprintf(&errs, "unable to create thin-pool %s, err: %s. ", specTp.Name, err.Error())
+				continue
+			}
+			// While a command has changed the group and it was not read
+			// since, the reserve holds nothing for a pool from 80% whose
+			// verdict is not known, and a pool created now would take, for
+			// good, the room of the steps the read is about to show wanted:
+			// the creation waits for the read, as a growth does
+			// (metadataGrowthDeferral), and is retried as a pool without room
+			// is. As the growth does, it waits when the group was outdated as
+			// the reserve was judged, and when it is outdated once the
+			// command is authorized: the read of the authorization is the
+			// last thing before the condition Updating and lvcreate, and the
+			// wait comes before Updating, which is written only for a command
+			// that follows (markUpdating).
+			if outdated || r.groupOutdated(vg.VGName) {
+				log.Info(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s is not created yet: the Volume Group %s is not read since a command changed it", specTp.Name, lvg.Name, vg.VGName))
+				unplaced = append(unplaced, poolCreationWaitMessage(specTp.Name))
+				continue
+			}
+			// A pool of a size of its own is created when its data fit what
+			// the others leave it; the pool of the whole group is created
+			// from what the group has (createThinPool).
+			if onDemandEntry(lvg) != nil {
+				if err := r.markUpdating(ctx, lvg); err != nil {
+					return err
+				}
+				if _, err := r.createOnDemandThinPool(ctx, lvg, specTp.Name); err != nil {
+					return err
+				}
+				continue
+			}
+			if !poolTakesWholeGroup(lvg) || alignedTpSize.Cmp(vg.VGSize) < 0 {
+				need, fits, planErr := planPoolCreation(vg.VGName, specTp, vg.VGSize, extent, free-min(free, held), lvs)
+				if planErr != nil {
+					return planErr
+				}
+				if !fits {
+					log.Warn(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s is not created: it needs %d bytes, %d bytes are free in the Volume Group and %d of them are held for the metadata of the other thin pools", specTp.Name, lvg.Name, need, free, held))
+					unplaced = append(unplaced, poolCreationShortageMessage(specTp.Name, need, free-min(free, held)))
+					continue
+				}
+			}
+			log.Debug(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s is not created yet. Create it", specTp.Name, lvg.Name))
+			if err := r.markUpdating(ctx, lvg); err != nil {
+				return err
+			}
+
+			creation, err := r.createThinPool(ctx, lvg, specTp, alignedTpSize, extent, vg, lvs, held, multiple)
+			// The next pool plans from what the commands left, read rather
+			// than guessed.
+			if creation.read {
+				vg, lvs = creation.vg, creation.lvs
+				actualThinPools = observedThinPools(vg.VGName, lvs)
+			}
+			if err != nil {
+				return err
+			}
+			if creation.refused {
+				log.Warn(fmt.Sprintf("LVM found no room for thin-pool %s of the LVMVolumeGroup %s, cmd: %s", specTp.Name, lvg.Name, creation.cmd))
+				unplaced = append(unplaced, poolCreationRefusedMessage(specTp.Name))
+				continue
+			}
+			if !creation.created {
+				log.Error(fmt.Sprintf("unable to create thin-pool %s of the LVMVolumeGroup %s, cmd: %s", specTp.Name, lvg.Name, creation.cmd), logger.Err(creation.failed))
+				fmt.Fprintf(&errs, "unable to create thin-pool %s, err: %s. ", specTp.Name, creation.failed.Error())
 				continue
 			}
 
 			log.Info(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s has been successfully created", specTp.Name, lvg.Name))
+			if creation.failed != nil {
+				log.Error(fmt.Sprintf("unable to complete thin-pool %s of the LVMVolumeGroup %s", specTp.Name, lvg.Name), logger.Err(creation.failed))
+				fmt.Fprintf(&errs, "unable to complete thin-pool %s, err: %s. ", specTp.Name, creation.failed.Error())
+			}
+			if creation.unconfirmed != "" {
+				deferred = append(deferred, creation.unconfirmed)
+			}
+			// The lvcreate that made the pool tagged it with the group
+			// (utils.Commands.CreateThinPool); a pool created by an agent
+			// before that is tagged on the passes that find it below.
 		} else {
 			if !hasLVTag(actualTp.LvTags, declaredThinPoolTag(lvg.Name)) {
 				if err := r.tagDeclaredThinPool(ctx, lvg, vg.VGName, specTp.Name); err != nil {
@@ -2207,33 +2527,65 @@ func (r *Reconciler) reconcileThinPoolsIfNeeded(
 			}
 
 			if onDemandEntry(lvg) != nil {
-				// The pool of an OnDemand Volume Group grows with its file, and
-				// only there (ondemand.Grower): the free extents of such a group
-				// are what its metadata grows from, and giving them to data here
-				// would take them away.
 				continue
 			}
-
-			alignedTpSizeForResize, alignErr := utils.AlignSizeToExtent(tpRequestedSize, extentSizeForThinPoolAlign(lvg, &vg))
-			if alignErr != nil {
-				log.Error(fmt.Sprintf("unable to align thin-pool %s size for LVMVolumeGroup %s", specTp.Name, lvg.Name), logger.Err(alignErr))
-				fmt.Fprintf(&errs, "unable to align thin-pool %s size, err: %s. ", specTp.Name, alignErr.Error())
+			target, _, targetErr := boundedPoolTarget(specTp, vg.VGSize, actualTp, extentSizeForThinPoolAlign(lvg, &vg))
+			if targetErr != nil {
+				// A pool whose cost is unknown stops the queue: the pools
+				// after it could take the space it needs.
+				if multiple {
+					return fmt.Errorf("unable to size thin-pool %s: %w", specTp.Name, targetErr)
+				}
+				fmt.Fprintf(&errs, "unable to size thin-pool %s: %v. ", specTp.Name, targetErr)
 				continue
 			}
-			if actualTp.LVSize.Value() >= alignedTpSizeForResize.Value() {
+			if actualTp.LVSize.Value() >= target.Value() {
 				log.Debug(fmt.Sprintf("the LVMVolumeGroup %s requested thin pool %s size is equal to actual one", lvg.Name, tpRequestedSize.String()))
+				// A shortfall recorded for a target this group no longer
+				// asks for, a smaller one after the group shrank, is over,
+				// and so is a shortfall of the metadata the metadata step
+				// of its growth or creation left; a spare that step left
+				// short is not, until it covers the group.
+				r.setDataShortage(lvg, specTp, vg, target, "")
+				r.poolStatusSource.retireUnwantedGrowthMetadataIssue(thinpoolusage.PoolKey{VG: vg.VGName, Pool: specTp.Name})
 				continue
 			}
 
 			log.Debug(fmt.Sprintf("the LVMVolumeGroup %s requested thin pool %s size is more than actual one. Resize it", lvg.Name, tpRequestedSize.String()))
-			if isApplied(lvg) {
-				err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, internal.ReasonUpdating, "trying to apply the configuration")
-				if err != nil {
-					log.Error(fmt.Sprintf("unable to add the condition %s status False reason %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, internal.ReasonUpdating, lvg.Name), logger.Err(err))
-					return err
+			if problem := utils.NewLVNameProblem(vg.VGName, specTp.Name, true); problem != "" {
+				names.WriteString(problem + " ")
+				continue
+			}
+			var budget *poolPhysicalBudget
+			if multiple {
+				pass := r.poolStatusSource.Figures.Latest()
+				own, budgetErr := pendingPoolPhysicalBudget(vg.VGName, poolEntries(lvg.Spec.ThinPools, specTp.Name), vg.VGSize, extentSizeForThinPoolAlign(lvg, &vg), lvs, pass)
+				if budgetErr != nil {
+					return budgetErr
+				}
+				budget = &own
+			}
+			err = r.extendThinPoolWithReserve(ctx, lvg, specTp, actualTp, target, budget, vg, held, outdated)
+			if unfinishedPoolCommand(err) {
+				return err
+			}
+			var deferral *thinPoolGrowthDeferred
+			if errors.As(err, &deferral) {
+				log.Info(fmt.Sprintf("the LVMVolumeGroup %s leaves the growth of thin pool %s for a later round: %s", lvg.Name, specTp.Name, deferral.Error()))
+				deferred = append(deferred, deferral.Error())
+				err = nil
+			}
+			if multiple {
+				var readErr error
+				vg, lvs, readErr = r.observePoolCreation(ctx, vg)
+				if readErr != nil {
+					return readErr
+				}
+				actualThinPools = observedThinPools(vg.VGName, lvs)
+				if deferral == nil {
+					r.recordDataShortage(lvg, specTp, vg, target, lvs)
 				}
 			}
-			err = r.extendThinPool(lvg, specTp)
 			if err != nil {
 				log.Error(fmt.Sprintf("unable to resize thin-pool %s of the LVMVolumeGroup %s", specTp.Name, lvg.Name), logger.Err(err))
 				fmt.Fprintf(&errs, "unable to resize thin-pool %s, err: %s. ", specTp.Name, err.Error())
@@ -2243,10 +2595,13 @@ func (r *Reconciler) reconcileThinPoolsIfNeeded(
 	}
 
 	if names.Len() != 0 {
-		return thinPoolNameError{names: names.String(), otherFailures: errs.String()}
+		return thinPoolNameError{names: joinConditionMessage(names.String(), strings.Join(unplaced, "; ")), otherFailures: errs.String(), retry: len(deferred)+len(unplaced) > 0}
 	}
 	if errs.Len() != 0 {
-		return errors.New(errs.String())
+		return errors.New(joinConditionMessage(errs.String(), strings.Join(unplaced, "; ")))
+	}
+	if len(deferred) != 0 || len(unplaced) != 0 {
+		return &thinPoolGrowthDeferred{message: strings.Join(deferred, "; "), unplaced: strings.Join(unplaced, "; ")}
 	}
 
 	return nil
@@ -2254,7 +2609,9 @@ func (r *Reconciler) reconcileThinPoolsIfNeeded(
 
 // tagDeclaredThinPool marks the thin pool as declared by the LVMVolumeGroup's
 // spec. Only a pool with the mark is ever removed when it leaves the spec; see
-// removeThinPoolsDroppedFromSpec.
+// removeThinPoolsDroppedFromSpec. A pool the agent creates carries the mark
+// from its lvcreate (utils.Commands.CreateThinPool); this marks a pool of the
+// spec without it, one created by an agent before that.
 func (r *Reconciler) tagDeclaredThinPool(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, vgName, poolName string) error {
 	start := time.Now()
 	cmd, err := r.commands.LVChangeAddTag(ctx, vgName, poolName, declaredThinPoolTag(lvg.Name))
@@ -2271,8 +2628,9 @@ func (r *Reconciler) tagDeclaredThinPool(ctx context.Context, lvg *v1alpha1.LVMV
 // removeThinPoolsDroppedFromSpec removes the thin pools of the Volume Group that
 // spec.thinPools declared and no longer does, and returns what it had to leave.
 //
-// A pool is considered only if it carries the tag tagDeclaredThinPool puts on
-// every pool the spec declares. A pool the spec never listed — one of a Volume
+// A pool is considered only if it carries the tag of the group: the lvcreate
+// of the agent puts it on every pool it creates, and tagDeclaredThinPool on any
+// other pool the spec declares. A pool the spec never listed — one of a Volume
 // Group the agent adopted, say — is not the module's to remove. A pool that
 // still holds thin volumes is left as well: they may hold data, and they are
 // named in the result so that the caller can report them.
@@ -2302,13 +2660,8 @@ func (r *Reconciler) removeThinPoolsDroppedFromSpec(ctx context.Context, lvg *v1
 			continue
 		}
 
-		start := time.Now()
-		removed, cmd, err := r.commands.RemoveEmptyThinPool(ctx, vgName, pool.LVName)
-		r.metrics.UtilsCommandsDuration(ReconcilerName, "lvremove").Observe(r.metrics.GetEstimatedTimeInSeconds(start))
-		r.metrics.UtilsCommandsExecutionCount(ReconcilerName, "lvremove").Inc()
+		removed, err := r.removeEmptyThinPoolLocked(ctx, vgName, pool.LVName)
 		if err != nil {
-			r.metrics.UtilsCommandsErrorsCount(ReconcilerName, "lvremove").Inc()
-			r.log.Error(fmt.Sprintf("unable to remove thin-pool %s of the LVMVolumeGroup %s, cmd: %s", pool.LVName, lvg.Name, cmd), logger.Err(err))
 			return "", fmt.Errorf("unable to remove thin-pool %s, err: %w", pool.LVName, err)
 		}
 		if !removed {
@@ -2330,7 +2683,7 @@ func (r *Reconciler) thinPoolLVs(ctx context.Context, vgName string) ([]internal
 		defer cancel()
 	}
 	start := time.Now()
-	lvs, cmd, _, err := r.commands.ScanVGLVs(ctx, vgName)
+	lvs, cmd, _, err := r.commands.GetVGLogicalVolumes(ctx, vgName)
 	r.metrics.UtilsCommandsDuration(ReconcilerName, "lvs").Observe(r.metrics.GetEstimatedTimeInSeconds(start))
 	r.metrics.UtilsCommandsExecutionCount(ReconcilerName, "lvs").Inc()
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -2398,7 +2751,9 @@ func (r *Reconciler) removeEmptyThinPoolLocked(ctx context.Context, vgName, pool
 	if err != nil {
 		return false, err
 	}
-	defer unlock()
+	// The removal is a detached command: at the deadline it returns here and
+	// keeps running, so the pool is unlocked when its process exits.
+	defer thinpoollock.UnlockAfter(r.commandDone, "lvremove:"+vgName+"/"+poolName, unlock)
 
 	start := time.Now()
 	removed, cmd, err := r.commands.RemoveEmptyThinPool(ctx, vgName, poolName)
@@ -2743,9 +3098,12 @@ func pvPathsOfVG(pvs []internal.PVData, vg internal.VGData) []string {
 //
 // The memo is dropped as soon as the resource carries a vgUuid, so a resource
 // that is described, deleted and re-created under the same name is re-probed
-// again. The command runs outside the lock: it is bounded by
-// udevadmTriggerTimeout, but a reconcile of another resource has no reason to
-// wait on it.
+// again. The command runs after the lock is released, so the memo is not held
+// while it runs. That does not bound the wait of the other resources: the
+// controller has a single worker (MaxConcurrentReconciles), so the next
+// reconcile of any resource starts only when this one returns, and how long the
+// command takes is not capped by the deadline of its context,
+// udevadmTriggerTimeout (see triggerUdevForPaths).
 func (r *Reconciler) triggerUdevForAdoption(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, vg internal.VGData, pvs []internal.PVData) bool {
 	if !r.claimAdoptionTrigger(lvg) {
 		return false
@@ -2772,10 +3130,12 @@ func (r *Reconciler) claimAdoptionTrigger(lvg *v1alpha1.LVMVolumeGroup) bool {
 }
 
 // triggerUdevForPaths sends a "change" uevent for the given device paths so that
-// the host udev re-probes them. lvm.static is built without udev integration, so
+// the host udev re-probes them. The agent's lvm is built without udev integration, so
 // after pvcreate/vgcreate the udev DB stays stale and lsblk never reports
 // LVM2_member as fstype — which blocks the BD discoverer from linking the device
-// to its VG.
+// to its VG. After pvremove it is the other way round: the udev DB keeps
+// LVM2_member for a disk that no longer carries the label, and the BlockDevice of
+// the freed disk can stay unconsumable.
 //
 // The first attempt is synchronous. A failure must not hold the LVG finalizer.
 func (r *Reconciler) triggerUdevForPaths(parent context.Context, paths []string) {
@@ -2962,47 +3322,6 @@ func (r *Reconciler) addVGTag(ctx context.Context, vgName, tag string) error {
 		r.metrics.UtilsCommandsErrorsCount(ReconcilerName, "vgchange").Inc()
 		return err
 	}
-	return nil
-}
-
-func (r *Reconciler) extendThinPool(lvg *v1alpha1.LVMVolumeGroup, specThinPool v1alpha1.LVMVolumeGroupThinPoolSpec) error {
-	log := r.log
-
-	volumeGroupFreeSpaceBytes := lvg.Status.VGSize.Value() - lvg.Status.AllocatedSize.Value()
-	tpRequestedSize, err := utils.GetRequestedSizeFromString(specThinPool.Size, lvg.Status.VGSize)
-	if err != nil {
-		return err
-	}
-
-	log.Trace(fmt.Sprintf("volumeGroupSize = %s", lvg.Status.VGSize.String()))
-	log.Trace(fmt.Sprintf("volumeGroupAllocatedSize = %s", lvg.Status.AllocatedSize.String()))
-	log.Trace(fmt.Sprintf("volumeGroupFreeSpaceBytes = %d", volumeGroupFreeSpaceBytes))
-
-	log.Info(fmt.Sprintf("start resizing thin pool: %s; with new size: %s", specThinPool.Name, tpRequestedSize.String()))
-
-	var cmd string
-	start := time.Now()
-	vg := r.sdsCache.FindVG(lvg.Spec.ActualVGNameOnTheNode)
-	alignedTpSize, alignErr := utils.AlignSizeToExtent(tpRequestedSize, extentSizeForThinPoolAlign(lvg, vg))
-	if alignErr != nil {
-		log.Error(fmt.Sprintf("unable to align thin-pool %s size for LVMVolumeGroup %s", specThinPool.Name, lvg.Name), logger.Err(alignErr))
-		return alignErr
-	}
-	if alignedTpSize.Value() >= lvg.Status.VGSize.Value() {
-		log.Debug(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s will be extend to size 100VG", specThinPool.Name, lvg.Name))
-		cmd, err = r.commands.ExtendLVFullVGSpace(lvg.Spec.ActualVGNameOnTheNode, specThinPool.Name)
-	} else {
-		log.Debug(fmt.Sprintf("thin-pool %s of the LVMVolumeGroup %s will be extend to size %s", specThinPool.Name, lvg.Name, tpRequestedSize.String()))
-		cmd, err = r.commands.ExtendLV(tpRequestedSize.Value(), lvg.Spec.ActualVGNameOnTheNode, specThinPool.Name)
-	}
-	r.metrics.UtilsCommandsDuration(ReconcilerName, "lvextend").Observe(r.metrics.GetEstimatedTimeInSeconds(start))
-	r.metrics.UtilsCommandsExecutionCount(ReconcilerName, "lvextend").Inc()
-	if err != nil {
-		r.metrics.UtilsCommandsErrorsCount(ReconcilerName, "lvextend").Inc()
-		log.Error(fmt.Sprintf("unable to extend LV, name: %s, cmd: %s", specThinPool.Name, cmd), logger.Err(err))
-		return err
-	}
-
 	return nil
 }
 
@@ -3254,6 +3573,48 @@ func extractPathsFromBlockDevices(targetDevices []string, blockDevices map[strin
 	}
 
 	return paths
+}
+
+// groupDeviceSize is the size of the block devices of the PVs the Volume Group
+// has on the node, as the create counts them: by the size of the device rather
+// than of the PV. A device is measured by the BlockDevice the selector picks
+// for it, or else by its size in status.nodes[].devices; a PV the agent knows
+// no device of counts by its own size. Loop devices are the file devices of
+// the group and are left to the caller, which counts them by spec.fileDevices,
+// unless a selected BlockDevice stands for one.
+func (r *Reconciler) groupDeviceSize(lvg *v1alpha1.LVMVolumeGroup, vg internal.VGData, pvs []internal.PVData, blockDevices map[string]v1alpha1.BlockDevice) int64 {
+	selected := make(map[string]int64, len(blockDevices))
+	for _, bd := range blockDevices {
+		selected[bd.Status.Path] = bd.Status.Size.Value()
+	}
+	known := make(map[string]int64)
+	for _, n := range lvg.Status.Nodes {
+		if n.Name != r.cfg.NodeName {
+			continue
+		}
+		for _, d := range n.Devices {
+			known[d.Path] = d.DevSize.Value()
+		}
+	}
+	var size int64
+	for _, pv := range pvs {
+		if pv.VGName != vg.VGName || (vg.VGUUID != "" && pv.VGUuid != "" && pv.VGUuid != vg.VGUUID) {
+			continue
+		}
+		if device, found := selected[pv.PVName]; found {
+			size += device
+			continue
+		}
+		if device, found := known[pv.PVName]; found && device > 0 {
+			size += device
+			continue
+		}
+		if strings.HasPrefix(pv.PVName, utils.LoopDevicePathPrefix) {
+			continue
+		}
+		size += pv.PVSize.Value()
+	}
+	return size
 }
 
 func countVGSizeByBlockDevices(blockDevices map[string]v1alpha1.BlockDevice) resource.Quantity {

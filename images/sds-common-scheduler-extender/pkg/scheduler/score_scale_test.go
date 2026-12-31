@@ -71,7 +71,7 @@ func scoreMapOf(t *testing.T, cl client.Client, nodeNames []string,
 	reqs map[string]PVCRequest) map[string]int {
 	t.Helper()
 	log, _ := logger.NewLogger("0")
-	scores, err := scoreNodes(context.Background(), log, cl, newTestCache(), &nodeNames, managedPVCs, scs, reqs, map[string][]string{}, 1.0)
+	scores, err := scoreNodes(context.Background(), log, cl, testReplicaReader(), newTestCache(), &nodeNames, managedPVCs, scs, reqs, 1.0)
 	require.NoError(t, err)
 	m := make(map[string]int, len(scores))
 	for _, hp := range scores {
@@ -208,6 +208,7 @@ func TestScoreScale_PartialReplicaNotBelowNoReplica(t *testing.T) {
 		objs = append(objs, readyLVGOnNode("lvg-"+n, n, hundredGiB, 50*oneGiB))
 	}
 
+	// The replicas are read from the volumes' datamesh members.
 	replicaLocations := map[string][]string{
 		"pvc-a": {"n3", "n2", "n1"},
 		"pvc-b": {"n3", "n2"},
@@ -229,8 +230,8 @@ func TestScoreScale_PartialReplicaNotBelowNoReplica(t *testing.T) {
 	}
 
 	log, _ := logger.NewLogger("0")
-	scores, err := scoreNodes(context.Background(), log, newFakeClient(objs...), newTestCache(), &nodeNames, pvcs,
-		map[string]*storagev1.StorageClass{scName: sc}, reqs, replicaLocations, 1.0)
+	scores, err := scoreNodes(context.Background(), log, newFakeClient(objs...), testReplicaReader(), newTestCache(), &nodeNames, pvcs,
+		map[string]*storagev1.StorageClass{scName: sc}, reqs, 1.0)
 	require.NoError(t, err)
 	got := make(map[string]int, len(scores))
 	for _, hp := range scores {

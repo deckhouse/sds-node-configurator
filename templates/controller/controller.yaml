@@ -52,3 +52,31 @@
   "rules" (list (dict "apiGroups" (list "storage.deckhouse.io") "apiVersions" (list "v1alpha1") "operations" (list "CREATE") "resources" (list "lvmvolumegroups") "scope" "Cluster"))
 }}
 {{ include "helm_lib_module_validating_webhook_configuration" (list . $lvgWebhookConfig) }}
+
+{{- /* Thin pool entry validation is needed only for user changes to the pool list. */ -}}
+{{- $poolValidationUser := "!request.userInfo.username.startsWith('system:serviceaccount:d8-sds-node-configurator:')" }}
+{{- $lvgThinPoolsWebhookConfig := dict
+  "name" "lvg-thin-pools-validation"
+  "webhookName" "lvg-thin-pools-validation"
+  "valuesKey" "sdsNodeConfigurator"
+  "path" "/lvg-thin-pools-validate"
+  "rules" (list (dict "apiGroups" (list "storage.deckhouse.io") "apiVersions" (list "v1alpha1") "operations" (list "CREATE" "UPDATE") "resources" (list "lvmvolumegroups") "scope" "Cluster"))
+  "matchConditions" (list
+    (dict "name" "user-request" "expression" $poolValidationUser)
+    (dict "name" "thin-pools-changed" "expression" "has(object.spec) && has(object.spec.thinPools) && size(object.spec.thinPools) > 0 && (request.operation == 'CREATE' || (request.operation == 'UPDATE' && (!has(oldObject.spec) || !has(oldObject.spec.thinPools) || object.spec.thinPools != oldObject.spec.thinPools)))")
+  )
+}}
+{{ include "helm_lib_module_validating_webhook_configuration" (list . $lvgThinPoolsWebhookConfig) }}
+
+{{- $lvgSetWebhookConfig := dict
+  "name" "lvgset-validation"
+  "webhookName" "lvgset-validation"
+  "valuesKey" "sdsNodeConfigurator"
+  "path" "/lvgset-validate"
+  "rules" (list (dict "apiGroups" (list "storage.deckhouse.io") "apiVersions" (list "v1alpha1") "operations" (list "CREATE" "UPDATE") "resources" (list "lvmvolumegroupsets") "scope" "Cluster"))
+  "matchConditions" (list
+    (dict "name" "user-request" "expression" $poolValidationUser)
+    (dict "name" "thin-pools-changed" "expression" "has(object.spec) && has(object.spec.lvmVolumeGroupTemplate) && has(object.spec.lvmVolumeGroupTemplate.thinPools) && size(object.spec.lvmVolumeGroupTemplate.thinPools) > 0 && (request.operation == 'CREATE' || (request.operation == 'UPDATE' && (!has(oldObject.spec) || !has(oldObject.spec.lvmVolumeGroupTemplate) || !has(oldObject.spec.lvmVolumeGroupTemplate.thinPools) || object.spec.lvmVolumeGroupTemplate.thinPools != oldObject.spec.lvmVolumeGroupTemplate.thinPools)))")
+  )
+}}
+{{ include "helm_lib_module_validating_webhook_configuration" (list . $lvgSetWebhookConfig) }}

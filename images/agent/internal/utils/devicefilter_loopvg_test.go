@@ -324,7 +324,7 @@ func TestHasManagedTag(t *testing.T) {
 // CrashLoopBackOff.
 //
 // spec.fileDevices is what makes this reachable in practice: dropping `loop` from
-// LVMGlobalFilter made Volume Groups the agent never tagged visible to lvm.static
+// LVMGlobalFilter made Volume Groups the agent never tagged visible to the agent's lvm
 // in the first place.
 func TestReadValueFromTags(t *testing.T) {
 	const key = "storage.deckhouse.io/lvmVolumeGroupName"

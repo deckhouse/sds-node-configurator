@@ -33,7 +33,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/cache"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
-	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolalloc"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoollock"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
@@ -109,12 +109,12 @@ type Grower struct {
 	metrics    *monitoring.Metrics
 	commands   utils.Commands
 	cache      *cache.Cache
-	locks      *thinpoolalloc.Locks
+	locks      *thinpoollock.Locks
 	conditions ConditionWriter
 	cfg        Config
 
 	mu         sync.RWMutex
-	potentials map[string]int64 // "vg/pool" -> potential data bytes
+	potentials map[string]poolPotential // nil until the first calculation
 	// issues is the growth state of each OnDemand LVMVolumeGroup of the node as
 	// of the last pass; a missing entry is a pool that grows as it should.
 	issues map[string]Issue
@@ -136,6 +136,11 @@ type Grower struct {
 	// extent for it again on every pass would only eat the free extents. Kept
 	// until the agent restarts; reported meanwhile. Under settledMu.
 	spareFailed map[string]bool
+}
+
+type poolPotential struct {
+	vgUUID string
+	bytes  int64
 }
 
 func (g *Grower) isSettled(key string) bool {
@@ -177,13 +182,12 @@ type ConditionWriter interface {
 	UpdateLVGConditionIfNeeded(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, status metav1.ConditionStatus, conType, reason, message string) error
 }
 
-func NewGrower(cl client.Reader, log logger.Logger, metrics *monitoring.Metrics, commands utils.Commands, c *cache.Cache, locks *thinpoolalloc.Locks, conditions ConditionWriter, cfg Config) *Grower {
+func NewGrower(cl client.Reader, log logger.Logger, metrics *monitoring.Metrics, commands utils.Commands, c *cache.Cache, locks *thinpoollock.Locks, conditions ConditionWriter, cfg Config) *Grower {
 	return &Grower{
 		cl: cl, log: log.Named("ondemand"), metrics: metrics, commands: commands, cache: c, locks: locks, conditions: conditions, cfg: cfg,
-		potentials: make(map[string]int64),
-		issues:     make(map[string]Issue),
-		reported:   make(map[string]Issue),
-		settled:    make(map[string]bool),
+		issues:   make(map[string]Issue),
+		reported: make(map[string]Issue),
+		settled:  make(map[string]bool),
 
 		spareFailed: make(map[string]bool),
 	}
@@ -191,11 +195,18 @@ func NewGrower(cl client.Reader, log logger.Logger, metrics *monitoring.Metrics,
 
 // PotentialDataBytes is the size the data of vgName/poolName can reach, as of
 // the last pass; ok is false for a pool that is not an OnDemand one.
-func (g *Grower) PotentialDataBytes(vgName, poolName string) (int64, bool) {
+func (g *Grower) PotentialDataBytes(vgName, poolName, vgUUID string) (int64, bool) {
+	size, known, _ := g.PotentialForStatus(vgName, poolName, vgUUID)
+	return size, known
+}
+
+// PotentialForStatus distinguishes startup from a completed pass that could
+// not measure the pool. Admission never falls back to the published value.
+func (g *Grower) PotentialForStatus(vgName, poolName, vgUUID string) (size int64, known, pending bool) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	v, ok := g.potentials[vgName+"/"+poolName]
-	return v, ok
+	return v.bytes, ok && vgUUID != "" && v.vgUUID == vgUUID, g.potentials == nil
 }
 
 // GrowthIssue is why the OnDemand thin pool of the LVMVolumeGroup lvgName
@@ -249,18 +260,26 @@ func (t target) key() string { return t.vgName + "/" + t.poolName }
 func (g *Grower) Pass(ctx context.Context) {
 	var lvgs v1alpha1.LVMVolumeGroupList
 	if err := g.cl.List(ctx, &lvgs); err != nil {
+		g.mu.Lock()
+		if g.potentials == nil {
+			g.potentials = make(map[string]poolPotential)
+		}
+		g.mu.Unlock()
 		g.log.Warn(fmt.Sprintf("unable to list LVMVolumeGroups: %v", err))
 		return
 	}
 
-	// The pools are read side by side: a command that hangs on one of them
-	// (a held VG lock, a stuck device) must not keep the others from growing.
+	// The grower can start before the scanner. An empty cache cannot yet
+	// identify the pools to inspect and does not finish the initial calculation.
+	vgs, _ := g.cache.GetVGs()
 	candidates := make([]*v1alpha1.LVMVolumeGroup, 0)
 	for i := range lvgs.Items {
-		if g.isCandidate(&lvgs.Items[i]) {
+		if g.isCandidate(&lvgs.Items[i], vgs) {
 			candidates = append(candidates, &lvgs.Items[i])
 		}
 	}
+	// The pools are read side by side: a command that hangs on one of them
+	// (a held VG lock, a stuck device) must not keep the others from growing.
 	results := make([]*target, len(candidates))
 	var wg sync.WaitGroup
 	for i, lvg := range candidates {
@@ -308,12 +327,15 @@ func (g *Grower) Pass(ctx context.Context) {
 		g.metrics.SetFileDeviceSizeLimits(limits)
 	}
 
-	potentials := make(map[string]int64, len(targets))
-	for key, b := range Plan(g.pools(targets), g.filesystems(targets)) {
-		potentials[key] = b.PotentialDataBytes
+	budgets := Plan(g.pools(targets), g.filesystems(targets))
+	potentials := make(map[string]poolPotential, len(targets))
+	for _, t := range targets {
+		potentials[t.key()] = poolPotential{vgUUID: t.lvg.Status.VGUuid, bytes: budgets[t.key()].PotentialDataBytes}
 	}
 	g.mu.Lock()
-	g.potentials = potentials
+	if g.potentials != nil || len(vgs) != 0 {
+		g.potentials = potentials
+	}
 	g.mu.Unlock()
 
 	// The filesystems are served side by side, so that a pool that takes long
@@ -445,11 +467,11 @@ func isGrowthReason(reason string) bool {
 
 // isCandidate reports whether lvg has an OnDemand file device on this node, is
 // provisioned and its Volume Group is the one lvg owns.
-func (g *Grower) isCandidate(lvg *v1alpha1.LVMVolumeGroup) bool {
+func (g *Grower) isCandidate(lvg *v1alpha1.LVMVolumeGroup, vgs []internal.VGData) bool {
 	if lvg.Spec.Local.NodeName != g.cfg.NodeName || lvg.DeletionTimestamp != nil || len(lvg.Spec.ThinPools) != 1 {
 		return false
 	}
-	return onDemandEntry(lvg) != nil && g.ownsVG(lvg) && filePathOf(lvg, g.cfg.NodeName) != ""
+	return onDemandEntry(lvg) != nil && ownsVG(lvg, vgs) && filePathOf(lvg, g.cfg.NodeName) != ""
 }
 
 func onDemandEntry(lvg *v1alpha1.LVMVolumeGroup) *v1alpha1.LVMVolumeGroupFileDeviceSpec {
@@ -729,7 +751,7 @@ func (g *Grower) converge(ctx context.Context, t *target) (bool, error) {
 // came along: lvextend succeeds even when it could not grow the spare.
 func (g *Grower) extendMetadata(ctx context.Context, t *target, add int64) error {
 	if err := g.run(ctx, func(ctx context.Context) (string, error) {
-		return g.commands.ExtendThinPoolMetadata(ctx, t.vgName, t.poolName, add)
+		return g.commands.AddThinPoolMetadata(ctx, t.vgName, t.poolName, add)
 	}); err != nil {
 		return fmt.Errorf("grow the metadata by %d bytes: %w", add, err)
 	}
@@ -812,11 +834,10 @@ func (g *Grower) run(ctx context.Context, f func(context.Context) (string, error
 // ownsVG reports whether the Volume Group the cache has under lvg's name is the
 // one lvg owns: the UUID recorded in its status and the tag naming it. One taken
 // back from the module (see utils.VGTakenBack) is not.
-func (g *Grower) ownsVG(lvg *v1alpha1.LVMVolumeGroup) bool {
+func ownsVG(lvg *v1alpha1.LVMVolumeGroup, vgs []internal.VGData) bool {
 	if lvg.Status.VGUuid == "" {
 		return false
 	}
-	vgs, _ := g.cache.GetVGs()
 	for _, vg := range vgs {
 		if vg.VGName == lvg.Spec.ActualVGNameOnTheNode && vg.VGUUID == lvg.Status.VGUuid &&
 			utils.HasManagedTag(vg.VGTags) && utils.HasTag(vg.VGTags, internal.LVMVolumeGroupTag+"="+lvg.Name) {

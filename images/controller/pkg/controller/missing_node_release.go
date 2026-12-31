@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
+	"github.com/deckhouse/sds-common-lib/conditions"
 	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 	"github.com/deckhouse/sds-node-configurator/images/controller/config"
@@ -51,11 +52,13 @@ const (
 	kindLVMLogicalVolume         = "LVMLogicalVolume"
 	kindLVMLogicalVolumeSnapshot = "LVMLogicalVolumeSnapshot"
 
-	// The reasons a resource of a missing node keeps the agent's finalizer past
-	// the grace period, as the missing_node_resources_held metric reports them.
+	// The reasons for keeping the agent's finalizer, as reported by the
+	// missing_node_resources_held metric. PlacementUnknown also covers snapshots
+	// whose node or grace period cannot be established.
 	heldReasonForeignFinalizers = "ForeignFinalizers"
 	heldReasonVolumesLeft       = "VolumesLeft"
 	heldReasonReleaseDisabled   = "ReleaseDisabled"
+	heldReasonPlacementUnknown  = "PlacementUnknown"
 )
 
 // RunMissingNodeRelease starts the release of the agent's finalizer from the
@@ -75,12 +78,18 @@ func RunMissingNodeRelease(mgr manager.Manager, log logger.Logger, cfg config.Op
 	return mgr.Add(&missingNodeRelease{
 		cl:       mgr.GetClient(),
 		reader:   mgr.GetAPIReader(),
-		recorder: mgr.GetEventRecorder(MissingNodeReleaseCtrlName),
+		recorder: missingNodeReleaseRecorderOver(mgr.GetEventRecorder(MissingNodeReleaseCtrlName)),
 		log:      log.Named(MissingNodeReleaseCtrlName),
 		metrics:  metrics,
 		grace:    cfg.MissingNodeGracePeriod,
 		interval: missingNodeReleaseInterval,
 	})
+}
+
+// missingNodeReleaseRecorderOver is what RunMissingNodeRelease makes of the
+// manager's recorder: the notes are cut to what the apiserver accepts.
+func missingNodeReleaseRecorderOver(rec conditions.EventRecorder) conditions.EventRecorder {
+	return withNoteLimit(rec)
 }
 
 type missingNodeRelease struct {
@@ -91,6 +100,11 @@ type missingNodeRelease struct {
 	metrics  monitoring.Metrics
 	grace    time.Duration
 	interval time.Duration
+
+	// Only pass writes these sets; Start runs passes sequentially. Keep the last
+	// published series until the next complete observation replaces them.
+	previousMissing map[missingNodeGaugeKey]struct{}
+	previousHeld    map[heldKey]int
 }
 
 // NeedLeaderElection keeps the release to one controller replica.
@@ -126,18 +140,23 @@ type missingLVG struct {
 	since time.Time
 }
 
+type missingNodeGaugeKey struct {
+	group, node string
+}
+
 type heldKey struct {
 	kind, node, reason string
 }
 
 // pass records on every LVMVolumeGroup whether its node is gone and releases
-// what releaseVerdict allows. The LVMLogicalVolumes and the snapshots are read
-// only when some node is gone, and past the cache: a volume the cache has not
-// seen yet must not let its LVMVolumeGroup go.
+// what releaseVerdict allows. LVMLogicalVolumes are read only when a group's node
+// is gone; snapshots are also checked when their placement context is gone.
+// Snapshot absence in the cache is confirmed directly before releasing a group;
+// cached presence already prevents release.
 //
 // The snapshots are handled before the volumes and the volumes before the
-// groups, and a group waits for every volume and snapshot on it: they find their
-// node and their grace period through the group.
+// groups, and a group waits for every volume and snapshot on it. Release requires
+// a group to establish the node's grace period.
 func (r *missingNodeRelease) pass(ctx context.Context, now time.Time) error {
 	nodes := &v1.NodeList{}
 	if err := r.cl.List(ctx, nodes); err != nil {
@@ -178,20 +197,30 @@ func (r *missingNodeRelease) pass(ctx context.Context, now time.Time) error {
 		}
 	}
 
-	r.metrics.ResetMissingNodeGauges()
+	// The missing-node observations are complete; replace their series without
+	// resetting current ones. Held reasons below still await the volume reads.
+	nextMissing := make(map[missingNodeGaugeKey]struct{}, len(missing))
 	for name, m := range missing {
-		r.metrics.LVGNodeMissingSince(name, m.lvg.Spec.Local.NodeName).Set(float64(m.since.Unix()))
+		key := missingNodeGaugeKey{group: name, node: m.lvg.Spec.Local.NodeName}
+		nextMissing[key] = struct{}{}
+		r.metrics.LVGNodeMissingSince(key.group, key.node).Set(float64(m.since.Unix()))
 	}
-	if len(missing) == 0 {
-		return nil
+	for key := range r.previousMissing {
+		if _, current := nextMissing[key]; !current {
+			r.metrics.DeleteLVGNodeMissingSince(key.group, key.node)
+		}
 	}
-
+	r.previousMissing = nextMissing
 	llvList := &v1alpha1.LVMLogicalVolumeList{}
-	if err := r.reader.List(ctx, llvList); err != nil {
-		return fmt.Errorf("listing the LVMLogicalVolumes: %w", err)
+	// The controller has no LLV cache (RBAC grants no watch); an unseen volume
+	// must not allow its LVMVolumeGroup to be released.
+	if len(missing) > 0 {
+		if err := r.reader.List(ctx, llvList); err != nil {
+			return fmt.Errorf("listing the LVMLogicalVolumes: %w", err)
+		}
 	}
 	llvsList := &v1alpha1.LVMLogicalVolumeSnapshotList{}
-	if err := r.reader.List(ctx, llvsList); err != nil && !meta.IsNoMatchError(err) {
+	if err := r.cl.List(ctx, llvsList); err != nil && !meta.IsNoMatchError(err) {
 		return fmt.Errorf("listing the LVMLogicalVolumeSnapshots: %w", err)
 	}
 	llvs := make(map[string]*v1alpha1.LVMLogicalVolume, len(llvList.Items))
@@ -204,8 +233,33 @@ func (r *missingNodeRelease) pass(ctx context.Context, now time.Time) error {
 
 	for i := range llvsList.Items {
 		snapshot := &llvsList.Items[i]
-		lvg := snapshotLVG(snapshot, llvs, lvgs)
+		// Every matching group is still needed to resolve a held snapshot,
+		// even when its placement does not identify a unique group.
+		for name, group := range lvgs {
+			if snapshotMatchesGroup(snapshot, group) {
+				inUse[name] = struct{}{}
+			}
+		}
+		lvg := snapshotLVG(snapshot, lvgs)
 		if lvg == nil {
+			if snapshot.DeletionTimestamp != nil && controllerutil.ContainsFinalizer(snapshot, internal.AgentFinalizer) {
+				r.log.Debug(fmt.Sprintf("keeping finalizer of LVMLogicalVolumeSnapshot %s: recorded node and Volume Group are missing or do not identify a unique LVMVolumeGroup", snapshot.Name))
+				node := ""
+				if snapshot.Status != nil {
+					node = snapshot.Status.NodeName
+				}
+				// Without a recorded node there is no safe way to establish
+				// presence or grace. Report the unresolved placement with an
+				// empty node label rather than silently keeping the finalizer.
+				state, seen := presence[node]
+				if node != "" && !seen {
+					state = r.nodePresence(ctx, node, cached)
+					presence[node] = state
+				}
+				if node == "" || state == nodeGone {
+					held[heldKey{kind: kindLVMLogicalVolumeSnapshot, node: node, reason: heldReasonPlacementUnknown}]++
+				}
+			}
 			continue
 		}
 		inUse[lvg.Name] = struct{}{}
@@ -228,12 +282,37 @@ func (r *missingNodeRelease) pass(ctx context.Context, now time.Time) error {
 		if _, used := inUse[name]; used {
 			blocker = heldReasonVolumesLeft
 		}
+		if release, _ := releaseVerdict(m.lvg, m.since, now, r.grace, blocker); release {
+			// A cached absence of snapshots must not let their placement
+			// context disappear while the informer is catching up.
+			snapshots := &v1alpha1.LVMLogicalVolumeSnapshotList{}
+			if err := r.reader.List(ctx, snapshots); err != nil && !meta.IsNoMatchError(err) {
+				r.log.Warn(fmt.Sprintf("keeping finalizer of LVMVolumeGroup %s: unable to confirm snapshot absence: %s", name, err))
+				held[heldKey{kind: kindLVMVolumeGroup, node: m.lvg.Spec.Local.NodeName, reason: heldReasonVolumesLeft}]++
+				continue
+			}
+			for i := range snapshots.Items {
+				if snapshotMatchesGroup(&snapshots.Items[i], m.lvg) {
+					blocker = heldReasonVolumesLeft
+					break
+				}
+			}
+		}
 		r.consider(ctx, m.lvg, kindLVMVolumeGroup, m, now, blocker, held)
 	}
 
+	// Publish the new observations before retiring stale series. In particular,
+	// a slow or failed API read must not erase a held signal between passes and
+	// keep resetting an alert's pending interval.
 	for key, count := range held {
 		r.metrics.MissingNodeResourcesHeld(key.kind, key.node, key.reason).Set(float64(count))
 	}
+	for key := range r.previousHeld {
+		if _, current := held[key]; !current {
+			r.metrics.DeleteMissingNodeResourcesHeld(key.kind, key.node, key.reason)
+		}
+	}
+	r.previousHeld = held
 	return nil
 }
 
@@ -326,19 +405,18 @@ func volumeLVG(llv *v1alpha1.LVMLogicalVolume, lvgs map[string]*v1alpha1.LVMVolu
 	return lvgByNodeAndVG(lvgs, llv.Status.NodeName, llv.Status.ActualVGNameOnTheNode)
 }
 
-// snapshotLVG returns the LVMVolumeGroup snapshot is on: the one of the volume
-// it was taken from, or else, when that volume is gone, the one on the node and
-// Volume Group its status names.
-func snapshotLVG(snapshot *v1alpha1.LVMLogicalVolumeSnapshot, llvs map[string]*v1alpha1.LVMLogicalVolume, lvgs map[string]*v1alpha1.LVMVolumeGroup) *v1alpha1.LVMVolumeGroup {
-	if llv, ok := llvs[snapshot.Spec.LVMLogicalVolumeName]; ok {
-		if lvg := volumeLVG(llv, lvgs); lvg != nil {
-			return lvg
-		}
-	}
+// snapshotLVG resolves only the placement recorded by the snapshot itself.
+// A source volume can have been recreated elsewhere under the same name.
+func snapshotLVG(snapshot *v1alpha1.LVMLogicalVolumeSnapshot, lvgs map[string]*v1alpha1.LVMVolumeGroup) *v1alpha1.LVMVolumeGroup {
 	if snapshot.Status == nil {
 		return nil
 	}
-	return lvgByNodeAndVG(lvgs, snapshot.Status.NodeName, snapshot.Status.ActualVGNameOnTheNode)
+	return uniqueLVGByNodeAndVG(lvgs, snapshot.Status.NodeName, snapshot.Status.ActualVGNameOnTheNode)
+}
+
+func snapshotMatchesGroup(snapshot *v1alpha1.LVMLogicalVolumeSnapshot, group *v1alpha1.LVMVolumeGroup) bool {
+	return snapshot.Status != nil && snapshot.Status.NodeName != "" && snapshot.Status.ActualVGNameOnTheNode != "" &&
+		snapshot.Status.NodeName == group.Spec.Local.NodeName && snapshot.Status.ActualVGNameOnTheNode == group.Spec.ActualVGNameOnTheNode
 }
 
 func lvgByNodeAndVG(lvgs map[string]*v1alpha1.LVMVolumeGroup, nodeName, vgName string) *v1alpha1.LVMVolumeGroup {
@@ -351,6 +429,23 @@ func lvgByNodeAndVG(lvgs map[string]*v1alpha1.LVMVolumeGroup, nodeName, vgName s
 		}
 	}
 	return nil
+}
+
+// uniqueLVGByNodeAndVG rejects ambiguous placement when resolving a snapshot.
+func uniqueLVGByNodeAndVG(lvgs map[string]*v1alpha1.LVMVolumeGroup, nodeName, vgName string) *v1alpha1.LVMVolumeGroup {
+	if nodeName == "" || vgName == "" {
+		return nil
+	}
+	var match *v1alpha1.LVMVolumeGroup
+	for _, lvg := range lvgs {
+		if lvg.Spec.Local.NodeName == nodeName && lvg.Spec.ActualVGNameOnTheNode == vgName {
+			if match != nil {
+				return nil
+			}
+			match = lvg
+		}
+	}
+	return match
 }
 
 // releaseVerdict says whether the agent's finalizer can be removed from obj, a
@@ -399,8 +494,9 @@ func (r *missingNodeRelease) consider(ctx context.Context, obj client.Object, ki
 
 // release removes the agent's finalizer from obj. The resource is read again
 // past the cache and the finalizer is removed only if it is still the only one
-// on a resource being deleted; the patch carries the resourceVersion read, so a
-// finalizer added in between makes it fail rather than be lost.
+// on the same resource and, for a snapshot, the same recorded placement. The
+// patch carries the resourceVersion read, so a finalizer added in between makes
+// it fail rather than be lost.
 func (r *missingNodeRelease) release(ctx context.Context, obj client.Object, kind, nodeName string, since time.Time) error {
 	fresh, ok := obj.DeepCopyObject().(client.Object)
 	if !ok {
@@ -410,6 +506,17 @@ func (r *missingNodeRelease) release(ctx context.Context, obj client.Object, kin
 	// The cache may still show an earlier set of finalizers.
 	if err := r.reader.Get(ctx, client.ObjectKeyFromObject(obj), fresh); err != nil {
 		return client.IgnoreNotFound(err)
+	}
+	if fresh.GetUID() != obj.GetUID() {
+		return nil
+	}
+	if snapshot, ok := obj.(*v1alpha1.LVMLogicalVolumeSnapshot); ok {
+		current := fresh.(*v1alpha1.LVMLogicalVolumeSnapshot)
+		if current.Status == nil ||
+			snapshot.Status.NodeName != current.Status.NodeName ||
+			snapshot.Status.ActualVGNameOnTheNode != current.Status.ActualVGNameOnTheNode {
+			return nil
+		}
 	}
 	if fresh.GetDeletionTimestamp() == nil || !slices.Equal(fresh.GetFinalizers(), []string{internal.AgentFinalizer}) {
 		return nil

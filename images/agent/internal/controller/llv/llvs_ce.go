@@ -22,9 +22,22 @@ import (
 	"context"
 	"errors"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
 )
 
-func (r *Reconciler) snapshotSourceLVName(_ context.Context, _ *v1alpha1.LVMLogicalVolume, _ *v1alpha1.LVMVolumeGroup) (string, bool, error) {
-	return "", false, errors.New("LVMLocalVolumeSnapshot as a source is not supported in your edition")
+func (*Reconciler) checkPendingSnapshots(context.Context, client.Reader, internal.LVData) error {
+	return nil
+}
+
+func (r *Reconciler) snapshotSource(_ context.Context, _ *v1alpha1.LVMLogicalVolume, _ *v1alpha1.LVMVolumeGroup) (cloneSource, bool, error) {
+	return cloneSource{}, false, errors.New("LVMLocalVolumeSnapshot as a source is not supported in your edition")
+}
+
+// checkSnapshotVolume is not reached in this edition: snapshotSource returns
+// no snapshot.
+func checkSnapshotVolume(_ []internal.LVData, _ *v1alpha1.LVMLogicalVolume, _ *v1alpha1.LVMVolumeGroup, _ cloneSource) (string, error) {
+	return "", errors.New("LVMLocalVolumeSnapshot as a source is not supported in your edition")
 }

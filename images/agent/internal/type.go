@@ -17,6 +17,8 @@ limitations under the License.
 package internal
 
 import (
+	"fmt"
+	"math"
 	"strconv"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -34,7 +36,7 @@ type LVMVolumeGroupCandidate struct {
 	Partial               bool
 	MissingPVUUIDs        []string
 	Message               string
-	StatusThinPools       []LVMVGStatusThinPool
+	StatusThinPools       []ThinPoolInput
 	VGSize                resource.Quantity
 	VGFree                resource.Quantity
 	VGUUID                string
@@ -89,13 +91,23 @@ type LVMVolumeGroupCandidate struct {
 	UnnamedPVs []string
 }
 
-type LVMVGStatusThinPool struct {
-	Name          string
-	ActualSize    resource.Quantity
-	UsedSize      resource.Quantity
-	AllocatedSize resource.Quantity
-	Ready         bool
-	Message       string
+// ThinPoolInput captures the scan topology and diagnostics consumed by both
+// status writers. Derived capacity and measured figures are computed at publication.
+type ThinPoolInput struct {
+	Ready          bool
+	Message        string
+	LV             LVData
+	VG             VGData
+	Volumes        []LVData
+	MetadataLVSize *resource.Quantity
+	// SpareLVSize is the size of the largest spare metadata volume
+	// (pmspare) of the Volume Group, nil when it has none.
+	SpareLVSize *resource.Quantity
+	// LargestMetadataLVSize is the size of the largest metadata volume of the
+	// thin pools of the Volume Group, which LVM grows the spare to after a
+	// metadata step of any of them; nil when it lists none.
+	LargestMetadataLVSize *resource.Quantity
+	Issue                 string
 }
 
 type LVMVGDevice struct {
@@ -178,8 +190,7 @@ type ThinPoolUsage struct {
 	// (lvol0_pmspare), which `lvconvert --repair` writes into; zero when there
 	// is none.
 	SpareBytes int64
-	// AllocatedBytes is the total size of the thin volumes and snapshots in
-	// the pool.
+	// AllocatedBytes is the allocation charge of the pool's volumes and snapshots.
 	AllocatedBytes int64
 }
 
@@ -284,6 +295,12 @@ type VGData struct {
 	VGTags       string            `json:"vg_tags"`
 	VGUUID       string            `json:"vg_uuid"`
 	VGExtentSize resource.Quantity `json:"vg_extent_size"`
+	// Outdated is the cache's, not LVM's: the row of the group and the sizes
+	// of its volumes the cache holds were read before a command changed them,
+	// and no read after the command has been stored yet (cache.Cache
+	// MarkVGOutdated). Its free space and the sizes of its volumes are not
+	// known until one is.
+	Outdated bool `json:"-"`
 }
 
 type LVReport struct {
@@ -295,9 +312,10 @@ type LV struct {
 }
 
 type LVData struct {
-	LVName string `json:"lv_name"`
-	VGAttr string `json:"vg_attr,omitempty"`
-	// LVUuid is requested by Commands.GetLV and Commands.GetAllLVs only.
+	ChunkSize resource.Quantity `json:"chunk_size"`
+	LVName    string            `json:"lv_name"`
+	VGAttr    string            `json:"vg_attr,omitempty"`
+	// LVUuid identifies the volume even if another LV takes its name.
 	LVUuid          string            `json:"lv_uuid"`
 	VGName          string            `json:"vg_name"`
 	VGUuid          string            `json:"vg_uuid"`
@@ -305,6 +323,7 @@ type LVData struct {
 	LVSize          resource.Quantity `json:"lv_size"`
 	PoolName        string            `json:"pool_lv"`
 	Origin          string            `json:"origin"`
+	OriginUUID      string            `json:"origin_uuid"`
 	DataPercent     string            `json:"data_percent"`
 	MetadataPercent string            `json:"metadata_percent"`
 	MovePv          string            `json:"move_pv"`
@@ -320,19 +339,17 @@ type LVData struct {
 	Discards        string            `json:"discards"`
 }
 
+// GetUsedSize returns nil without error when LVM supplied no measurement.
 func (lv LVData) GetUsedSize() (*resource.Quantity, error) {
-	var (
-		err         error
-		dataPercent float64
-	)
-
 	if lv.DataPercent == "" {
-		dataPercent = 0.0
-	} else {
-		dataPercent, err = strconv.ParseFloat(lv.DataPercent, 64)
-		if err != nil {
-			return nil, err
-		}
+		return nil, nil
+	}
+	dataPercent, err := strconv.ParseFloat(lv.DataPercent, 64)
+	if err != nil {
+		return nil, err
+	}
+	if math.IsNaN(dataPercent) || dataPercent < 0 || dataPercent > 100 {
+		return nil, fmt.Errorf("invalid Data%% %q for %s/%s", lv.DataPercent, lv.VGName, lv.LVName)
 	}
 
 	aproxBytes := float64(lv.LVSize.Value()) * dataPercent * 0.01

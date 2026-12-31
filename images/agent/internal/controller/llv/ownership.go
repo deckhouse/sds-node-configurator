@@ -147,7 +147,7 @@ func (r *Reconciler) tagLV(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, 
 		return fmt.Errorf("unable to add the tag %s to LV %s of VG %s: %w", tag, lv.LVName, lv.VGName, err)
 	}
 
-	tagged, cmd, _, err := r.commands.GetLV(lv.VGName, lv.LVName)
+	tagged, cmd, _, err := r.commands.GetLV(ctx, lv.VGName, lv.LVName)
 	r.log.Debug(fmt.Sprintf("ran cmd: %s", cmd))
 	if err != nil {
 		return fmt.Errorf("unable to read LV %s of VG %s after adding the tag %s: %w", lv.LVName, lv.VGName, tag, err)
@@ -164,7 +164,7 @@ func (r *Reconciler) tagLV(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, 
 // readLVOwnership decides on what LVM reports now. The cache is as old as the last
 // scan, and the name may have been given to another Logical Volume since.
 func (r *Reconciler) readLVOwnership(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, vgName string) (internal.LVData, utils.LVOwnership, error) {
-	data, cmd, _, err := r.commands.GetLV(vgName, llv.Spec.ActualLVNameOnTheNode)
+	data, cmd, _, err := r.commands.GetLV(ctx, vgName, llv.Spec.ActualLVNameOnTheNode)
 	r.log.Debug(fmt.Sprintf("ran cmd: %s", cmd))
 	if err != nil {
 		return internal.LVData{}, utils.LVOwnership{}, fmt.Errorf("unable to read LV %s of VG %s: %w", llv.Spec.ActualLVNameOnTheNode, vgName, err)
@@ -190,9 +190,9 @@ func (r *Reconciler) checkOwnLVOnNode(ctx context.Context, llv *v1alpha1.LVMLogi
 // checkSourceLV makes sure that the Logical Volume a new one is about to be created
 // from is the one of the source resource. lvcreate addresses it by name, and
 // whatever has the name would be copied without a word.
-func (r *Reconciler) checkSourceLV(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, vgName, sourceLVName string) error {
+func (r *Reconciler) checkSourceLV(ctx context.Context, llv *v1alpha1.LVMLogicalVolume, vgName, sourceLVName, expected string) error {
 	source := llv.Spec.Source
-	lv, cmd, _, err := r.commands.GetLV(vgName, sourceLVName)
+	lv, cmd, _, err := r.commands.GetLV(ctx, vgName, sourceLVName)
 	r.log.Debug(fmt.Sprintf("ran cmd: %s", cmd))
 	if err != nil {
 		return fmt.Errorf("unable to read the source LV %s of VG %s: %w", sourceLVName, vgName, err)
@@ -206,7 +206,7 @@ func (r *Reconciler) checkSourceLV(ctx context.Context, llv *v1alpha1.LVMLogical
 	}
 
 	sourceLLV := &v1alpha1.LVMLogicalVolume{}
-	if err := r.cl.Get(ctx, client.ObjectKey{Name: source.Name}, sourceLLV); err != nil {
+	if err := r.apiReader.Get(ctx, client.ObjectKey{Name: source.Name}, sourceLLV); err != nil {
 		return fmt.Errorf("unable to get the source LVMLogicalVolume %s: %w", source.Name, err)
 	}
 	ownership, err := r.llvCl.LVOwnership(ctx, sourceLLV, &lv)
@@ -219,6 +219,9 @@ func (r *Reconciler) checkSourceLV(ctx context.Context, llv *v1alpha1.LVMLogical
 	if !ownership.Tagged() {
 		return fmt.Errorf("the source LV %s of VG %s has not been tagged for the LVMLogicalVolume %s yet", sourceLVName, vgName, source.Name)
 	}
+	if lv.LVUuid != expected || lv.PoolName != llv.Spec.Thin.PoolName || sourceLLV.Spec.ActualLVNameOnTheNode != sourceLVName {
+		return errors.New("source volume changed its UUID, name or pool")
+	}
 	return nil
 }
 
@@ -226,10 +229,13 @@ func (r *Reconciler) deleteLVIfNeeded(ctx context.Context, vgName string, llv *v
 	log := r.log
 	lvName := llv.Spec.ActualLVNameOnTheNode
 
+	if utils.LVCommandInFlight(r.outstandingCommands(), vgName, lvName) {
+		return true, nil
+	}
 	cached := r.sdsCache.FindLV(vgName, lvName)
 	var lv *internal.LVData
 	if cached != nil && cached.Exist {
-		data, cmd, _, err := r.commands.GetLV(vgName, lvName)
+		data, cmd, _, err := r.commands.GetLV(ctx, vgName, lvName)
 		log.Debug(fmt.Sprintf("ran cmd: %s", cmd))
 		if err == nil {
 			lv = &data
@@ -245,7 +251,7 @@ func (r *Reconciler) deleteLVIfNeeded(ctx context.Context, vgName string, llv *v
 			return true, r.unreadableLVM(err)
 		}
 		if !vgFound {
-			return true, holdDeletion("VG %s is not found on the node %s, so nothing confirms that LV %s is gone: its disk may be missing. If the Volume Group is lost for good, delete its LVMVolumeGroup", vgName, r.cfg.NodeName, lvName)
+			return true, holdDeletion("VG %s is not found on the node %s, so nothing confirms that LV %s is gone: its disk may be missing. Restore access first. Only if the group is permanently lost and you have accounted for dependent snapshots, delete its LVMVolumeGroup. See https://deckhouse.io/modules/sds-node-configurator/stable/faq.html#deleting-volumes-on-a-lost-node", vgName, r.cfg.NodeName, lvName)
 		}
 		if data == nil {
 			log.Info(fmt.Sprintf("LV %s is not in VG %s", lvName, vgName))
@@ -255,6 +261,9 @@ func (r *Reconciler) deleteLVIfNeeded(ctx context.Context, vgName string, llv *v
 		lv = data
 	}
 
+	if err := checkDeletionUUID(llv, *lv, ""); err != nil {
+		return true, err
+	}
 	ownership, err := r.llvCl.LVOwnership(ctx, llv, lv)
 	if err != nil {
 		return true, holdDeletion("unable to tell whether LV %s of VG %s belongs to the volume: the LVMLogicalVolumes cannot be read", lvName, vgName)
@@ -264,41 +273,99 @@ func (r *Reconciler) deleteLVIfNeeded(ctx context.Context, vgName string, llv *v
 		// a Logical Volume: the agent tags the ones it creates. Without either, this
 		// may well be the volume's own one, changed since.
 		if !ownership.Foreign && utils.WasLLVCreated(llv) {
-			return true, holdDeletion("%s. Otherwise remove or rename the LV to finish the deletion", ownership.Reason)
+			return true, holdDeletion("%s. Verify ownership and usage before any action. Never rename an open LV or a volume in use by an LVMLogicalVolume. See https://deckhouse.io/modules/sds-node-configurator/stable/faq.html#deleting-volumes-on-a-lost-node", ownership.Reason)
 		}
 		log.Warn(fmt.Sprintf("LV %s of VG %s is left in place while deleting the LVMLogicalVolume %s: %s", lvName, vgName, llv.Name, ownership.Reason))
 		return false, nil
 	}
 
+	if lv.LVUuid == "" {
+		return true, holdDeletion("Cannot delete LV %s/%s without its LV UUID. Check lv_uuid on the node", vgName, lvName)
+	}
+	if (utils.HasCloneUID(lv.LvTags) || llv.Spec.Source != nil && llv.Status != nil && llv.Status.OriginUUID != "" && !utils.WasLLVCreated(llv)) && !utils.CloneOwnedBy(lv.LvTags, llv.UID) {
+		return true, holdDeletion("Cannot confirm cloneUID %s on LV %s/%s; verify ownership as described in the FAQ", llv.UID, vgName, lvName)
+	}
 	if ownership.NeedsTag {
 		// The volume was served before the tags were introduced, and its deletion came
 		// first. Nothing is erased or removed without the tag.
 		if err := r.tagLV(ctx, llv, *lv); err != nil {
 			return true, holdDeletion("LV %s of VG %s is not removed without its tag: %s", lvName, vgName, err.Error())
 		}
+		// The removal selector needs the complete tag set after the migration.
+		tagged, owner, err := r.readLVOwnership(ctx, llv, vgName)
+		if err != nil {
+			return true, r.unreadableLVM(err)
+		}
+		if err := checkDeletionUUID(llv, tagged, lv.LVUuid); err != nil {
+			return true, err
+		}
+		if !owner.Tagged() || utils.HasCloneUID(tagged.LvTags) && !utils.CloneOwnedBy(tagged.LvTags, llv.UID) {
+			return true, holdDeletion("Cannot confirm ownership of LV %s/%s after tagging", vgName, lvName)
+		}
+		lv = &tagged
 	}
 
+	if err := r.checkDependents(ctx, r.cl, llv, *lv); err != nil {
+		return true, err
+	}
+	var erased erasedVolume
 	if method := llv.Spec.VolumeCleanup; method != nil {
 		// A volume erased by the previous pass, which could not go on to the removal,
 		// is not erased again. Its ownership has just been read.
-		erased := erasedVolume{uid: llv.UID, lvUUID: lv.LVUuid, method: *method, size: lv.LVSize.Value()}
-		if _, done := r.erased.LoadAndDelete(erased); !done || lv.LVUuid == "" {
+		erased = erasedVolume{uid: llv.UID, lvUUID: lv.LVUuid, method: *method, size: lv.LVSize.Value()}
+		if _, done := r.erased.LoadAndDelete(erased); !done {
 			// The cleanup finds the thin pool of the volume through the cache.
 			if cached == nil || !cached.Exist || cached.Data.LVName == "" {
 				return true, holdDeletion("LV %s of VG %s cannot be cleaned up yet: the agent has not scanned it", lvName, vgName)
 			}
-			if shouldRequeue, err := r.cleanup(ctx, llv, &cache.LVData{Data: cached.Data, Exist: true}, vgName, *method); err != nil {
+			// Updating the phase and reading a thin pool's block map can take
+			// time. Confirm ownership again just before opening the device.
+			beforeWrite := func() error {
+				if err := r.checkDependents(ctx, r.apiReader, llv, *lv); err != nil {
+					return err
+				}
+				fresh, owner, err := r.readLVOwnership(ctx, llv, vgName)
+				if err != nil {
+					return holdDeletion("cannot confirm LV %s/%s before cleanup: %s", vgName, lvName, err)
+				}
+				if err := checkDeletionUUID(llv, fresh, lv.LVUuid); err != nil {
+					return err
+				}
+				if !owner.Tagged() || fresh.LvTags != lv.LvTags {
+					return holdDeletion("LV %s/%s tags changed before cleanup of LVMLogicalVolume %s; cleanup is suspended", vgName, lvName, llv.Name)
+				}
+				return nil
+			}
+			if shouldRequeue, err := r.cleanup(ctx, llv, &cache.LVData{Data: *lv, Exist: true}, *method, beforeWrite); err != nil {
 				return shouldRequeue, err
 			}
 			// Erasing takes long enough for the name to pass to another Logical Volume.
-			if err := r.checkOwnLVOnNode(ctx, llv, vgName); err != nil {
+			after, owner, err := r.readLVOwnership(ctx, llv, vgName)
+			if err == nil {
+				err = checkDeletionUUID(llv, after, lv.LVUuid)
+			}
+			if err != nil {
 				r.erased.Store(erased, struct{}{})
-				return true, holdDeletion("LV %s of VG %s is not removed after the cleanup: %s", lvName, vgName, err.Error())
+				return true, holdDeletion("LV %s of VG %s is not removed after the cleanup: %s", lvName, vgName, err)
+			}
+			if !owner.Tagged() || after.LvTags != lv.LvTags {
+				r.erased.Store(erased, struct{}{})
+				return true, holdDeletion("LV %s of VG %s is not removed after the cleanup: its tags changed", lvName, vgName)
+			}
+			if err := r.checkDependents(ctx, r.cl, llv, after); err != nil {
+				r.erased.Store(erased, struct{}{})
+				return true, err
 			}
 		}
 	}
 
-	cmd, err := r.commands.RemoveLV(vgName, lvName)
+	if err := r.checkDependents(ctx, r.apiReader, llv, *lv); err != nil {
+		if erased.lvUUID != "" {
+			r.erased.Store(erased, struct{}{})
+		}
+		return true, err
+	}
+	cmd, err := r.commands.RemoveLVIfUnchanged(ctx, *lv)
 	log.Debug(fmt.Sprintf("runs cmd: %s", cmd))
 	if errors.Is(err, utils.ErrLVMChangePending) {
 		return true, holdDeletion("LV %s of VG %s is not removed yet: %s", lvName, vgName, utils.ErrLVMChangePending)
@@ -308,8 +375,47 @@ func (r *Reconciler) deleteLVIfNeeded(ctx context.Context, vgName string, llv *v
 		return true, err
 	}
 
+	_, cmd, _, err = r.commands.GetLV(ctx, vgName, lvName)
+	log.Debug(fmt.Sprintf("ran cmd: %s", cmd))
+	var absent *utils.LVNotFoundError
+	if !errors.As(err, &absent) {
+		return true, err
+	}
 	log.Debug(fmt.Sprintf("mark LV %s in the cache as removed", lvName))
 	r.sdsCache.MarkLVAsRemoved(vgName, lvName)
 
 	return false, nil
+}
+
+// A verified clone is pinned across reconciliations. During cleanup the LV
+// must also match the one whose block map was read, even for a legacy LLV.
+func checkDeletionUUID(llv *v1alpha1.LVMLogicalVolume, lv internal.LVData, previous string) error {
+	var verified string
+	if llv.Status != nil {
+		verified = llv.Status.VerifiedLVUUID
+	}
+	for _, expected := range []string{verified, previous} {
+		if expected != "" && lv.LVUuid != expected {
+			return holdDeletion("Cannot delete LV %s/%s: expected LV UUID %q, got %q. Check all LV UUIDs in the complete VG and verify ownership before renaming a replacement. See https://deckhouse.io/modules/sds-node-configurator/stable/faq.html#verify-llv-deletion", lv.VGName, lv.LVName, expected, lv.LVUuid)
+		}
+	}
+	return nil
+}
+
+// Cached children can postpone the operation. Only a fresh API read can
+// authorize it. Run both checks again after a potentially long cleanup.
+func (r *Reconciler) checkDependents(ctx context.Context, reader client.Reader, llv *v1alpha1.LVMLogicalVolume, lv internal.LVData) error {
+	if llv.Spec.Thin == nil {
+		return nil
+	}
+	if lv.LVUuid == "" {
+		return holdDeletion("Cannot check pending clones without the LV UUID of %s/%s", lv.VGName, lv.LVName)
+	}
+	if err := utils.CheckPendingClones(ctx, reader, r.commands, lv); err != nil {
+		return holdDeletion("%s", err)
+	}
+	if err := r.checkPendingSnapshots(ctx, reader, lv); err != nil {
+		return holdDeletion("%s", err)
+	}
+	return nil
 }

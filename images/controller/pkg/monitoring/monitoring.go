@@ -96,7 +96,7 @@ var (
 	missingNodeResourcesHeld = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespace,
 		Name:      "missing_node_resources_held",
-		Help:      "How many resources being deleted, whose node has been gone for longer than the grace period, still carry the agent's finalizer, and why it is not removed.",
+		Help:      "How many resources being deleted retain the agent's finalizer and why: resources past the missing-node grace period, or snapshots whose placement cannot authorize release. An empty node label means no node is recorded.",
 	}, []string{"resource", "node", "reason"})
 )
 
@@ -175,8 +175,9 @@ func (m Metrics) LVGNodeMissingSince(lvgName, nodeName string) prometheus.Gauge 
 	return lvgNodeMissingSince.WithLabelValues(lvgName, nodeName)
 }
 
-// MissingNodeResourcesHeld is the gauge of the resources of nodeName whose
-// agent finalizer is kept past the grace period for reason.
+// MissingNodeResourcesHeld counts retained agent finalizers by reason.
+// PlacementUnknown can be reported before a grace period is established;
+// nodeName is empty when the snapshot has no recorded node.
 func (m Metrics) MissingNodeResourcesHeld(resourceName, nodeName, reason string) prometheus.Gauge {
 	return missingNodeResourcesHeld.WithLabelValues(strings.ToLower(resourceName), nodeName, reason)
 }
@@ -187,4 +188,15 @@ func (m Metrics) MissingNodeResourcesHeld(resourceName, nodeName, reason string)
 func (m Metrics) ResetMissingNodeGauges() {
 	lvgNodeMissingSince.Reset()
 	missingNodeResourcesHeld.Reset()
+}
+
+// DeleteLVGNodeMissingSince removes a series after a completed pass no longer
+// finds the group on a missing node.
+func (m Metrics) DeleteLVGNodeMissingSince(lvgName, nodeName string) {
+	lvgNodeMissingSince.DeleteLabelValues(lvgName, nodeName)
+}
+
+// DeleteMissingNodeResourcesHeld removes a reason absent from a completed pass.
+func (m Metrics) DeleteMissingNodeResourcesHeld(resourceName, nodeName, reason string) {
+	missingNodeResourcesHeld.DeleteLabelValues(strings.ToLower(resourceName), nodeName, reason)
 }

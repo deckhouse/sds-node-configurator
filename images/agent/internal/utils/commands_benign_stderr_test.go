@@ -76,7 +76,7 @@ func signalError(t *testing.T) error {
 	return err
 }
 
-// lvm.static under nsenter routinely exits non-zero on an operation that in fact
+// The agent's lvm under nsenter routinely exits non-zero on an operation that in fact
 // succeeded, printing nothing but a leaked-file-descriptor warning. Reporting
 // that as a failure is what made the create rollback delete a live PV's backing
 // file, so a benign-only stderr has to count as success.
@@ -132,7 +132,7 @@ func TestErrIfNotBenign(t *testing.T) {
 	})
 
 	t.Run("a killed command is a failure even with benign stderr", func(t *testing.T) {
-		// An OOM-killed lvm.static may well have printed the fd-leak warning
+		// An OOM-killed lvm of the agent may well have printed the fd-leak warning
 		// before dying. It is an *exec.ExitError like any other, so only the
 		// signal check stands between this and CreatePV reporting a PV label that
 		// was never written.

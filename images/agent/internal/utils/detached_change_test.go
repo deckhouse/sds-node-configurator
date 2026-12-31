@@ -27,8 +27,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestEarliestUnfinishedChange(t *testing.T) {
+	r := changeRegistry{pending: make(map[string]*pendingChange)}
+	first := &lvmChange{command: "lvremove", keys: []string{"vg"}, started: time.Unix(1, 0)}
+	second := &lvmChange{command: "lvcreate", keys: []string{"vg"}, started: time.Unix(2, 0)}
+	r.abandon(first)
+	r.abandon(second)
+	require.ErrorContains(t, r.check(first.keys), "lvremove")
+	r.exit(first)
+	require.ErrorContains(t, r.check(first.keys), "lvcreate")
+}
+
 func TestRunChangeReturnsWhatTheProcessWrote(t *testing.T) {
-	c := commands{changeDeadline: time.Minute}
+	c := commands{deadline: time.Minute}
 	cmd := exec.Command("/usr/bin/env", "sh", "-c", "echo out; echo err >&2; exit 5")
 	stdout, stderr, err := c.runChange(context.Background(), cmd, t.Name())
 
@@ -44,7 +55,7 @@ func TestChangeWithinDeadlineNeedsAFreshScanForReporting(t *testing.T) {
 	key := t.Name()
 	before, _ := SnapshotLVMChanges()
 	cmd := exec.Command("/usr/bin/env", "true")
-	require.NoError(t, lvmChanges.start(t.Context(), cmd, []string{key}))
+	require.NoError(t, lvmChanges.start(t.Context(), cmd, &lvmChange{keys: []string{key}}))
 	started := time.Now()
 	ConfirmLVMRead(started)
 	assert.True(t, before.ChangedKeys()[key])
@@ -67,7 +78,7 @@ func TestChangeWithinDeadlineNeedsAFreshScanForReporting(t *testing.T) {
 }
 
 func TestAbandonedChangeHoldsItsKeysUntilLVMIsReadAgain(t *testing.T) {
-	c := commands{changeDeadline: 100 * time.Millisecond}
+	c := commands{deadline: 100 * time.Millisecond}
 	vg, pv := t.Name()+"-vg", t.Name()+"-pv"
 	cmd := exec.Command("/usr/bin/env", "sleep", "30")
 	_, _, err := c.runChange(context.Background(), cmd, vg, pv)
@@ -79,7 +90,8 @@ func TestAbandonedChangeHoldsItsKeysUntilLVMIsReadAgain(t *testing.T) {
 	_, _, err = c.runChange(context.Background(), refused, pv)
 	require.ErrorIs(t, err, ErrLVMChangePending)
 	assert.Nil(t, refused.Process, "nothing is started on the same device")
-	_, _, err = c.runChange(context.Background(), exec.Command("/usr/bin/env", "true"), t.Name()+"-other")
+	other := commands{deadline: 10 * time.Second}
+	_, _, err = other.runChange(context.Background(), exec.Command("/usr/bin/env", "true"), t.Name()+"-other")
 	require.NoError(t, err, "another Volume Group is not held")
 
 	ConfirmLVMRead(time.Now())
@@ -120,7 +132,7 @@ func TestChangeOutstandingFollowsTheProcess(t *testing.T) {
 
 func TestLVMSubcommandNamesTheCommand(t *testing.T) {
 	for _, c := range LVMChangeCommands {
-		assert.Equal(t, c, lvmSubcommand(lvmCommand([]string{c, "vg"})))
+		assert.Equal(t, c, lvmSubcommand(lvmCmd([]string{c, "vg"})))
 	}
 }
 
@@ -157,7 +169,7 @@ func TestRunChange_IsNotStartedIfCancelledWhileItWaited(t *testing.T) {
 func TestAnAbandonedChangeTellsHowItEnded(t *testing.T) {
 	for script, succeeded := range map[string]bool{"sleep 0.3": true, "sleep 0.3; exit 5": false} {
 		t.Run(script, func(t *testing.T) {
-			c := commands{changeDeadline: 50 * time.Millisecond}
+			c := commands{deadline: 50 * time.Millisecond}
 			_, _, err := c.runChange(context.Background(), exec.Command("/usr/bin/env", "sh", "-c", script), t.Name())
 			var pending, refused *PendingChangeError
 			require.ErrorAs(t, err, &pending)

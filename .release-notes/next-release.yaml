@@ -1,22 +1,51 @@
 # Draft scaffold for the next release. Before tagging, rename to vX.Y.Z.yaml
 # (the file name must match the git tag) and fill it in.
 date: "2026-xx-xx"
-summary: ""
-highlights: []
+summary: "The agent automatically extends thin-pool metadata, reports capacity limits and verifies snapshot ownership by UID."
 
-# Optional sections — delete rather than leave empty.
-# new_features: []
-# improvements: []
+highlights:
+  - "After the upgrade, existing managed thin pools can consume free Volume Group space for metadata. Extension can briefly suspend pool I/O."
+  - "New snapshots are read-only. Existing writable snapshots, clones and volumes restored from snapshots remain writable."
+
+upgrade_notes:
+  - "Check `status.vgFree` before upgrading, especially for `size: 100%`. Leave room for metadata and for the repair spare (`pmspare`) to grow to the largest metadata volume in the group; add a physical volume or expand the LUN if necessary."
+  - "The agent extends metadata of active, ready, measured pools in `spec.thinPools` at 50% occupancy, or earlier if a snapshot needs it. The `ThinPoolMetadataExtended` event reports the old and new sizes."
+  - "Verify legacy `Created` snapshots before upgrading: a replacement with the same name tag is indistinguishable before the first UUID record. The agent saves `status.lvUUID` before adding the UID tag and blocks tagging and deletion if the UUID changes."
+  - "Finish snapshots, clones and restores before upgrading the CRDs and then the agent. If the agent runs first, requests may wait for UUID fields; check the CRDs and verify ownership as described in the FAQ before retrying interrupted operations."
+  - "Check `AgentReady` and each pool's `ready` and `message` after rollout. Until discovery and a subsequent measurement finish, the agent is not ready and new snapshot requests may wait."
+  - "Remove duplicate pool names from `LVMVolumeGroup` and `LVMVolumeGroupSet` manifests before restoring them. User requests to add or change a non-empty pool list require an available validating webhook."
+  - "Before rollback, finish snapshot creation and deletion, clones, restores and cleanup of rejected volumes (`Failed`, `Unexpected origin_uuid`); see the FAQ. An older agent may publish an unverified volume as `Created` or delete another snapshot with the same name tag."
+
+breaking:
+  - "`AgentReady` now requires measurements from a full LVM scan started after initial discovery and no more than five minutes old. A scan still running after ten command deadlines also makes the agent unready."
+  - "The scheduler excludes pools with `ready=false` from new Pod and replica placement, even in a `Ready` group. Volume creation and expansion wait for pool recovery; deletion and thick volumes are unaffected."
+  - "`allocatedSize` counts active, measured read-only thin volumes by rounded-up usage and other volumes by declared size. Only this pool's volumes count, so `availableSpace` can increase without adding disks."
+  - "A snapshot fails with `metadataVerdict: CriticalNotExtendable` or if its metadata needs cannot be met. `Failed` is final: check `status.reason`, fix the cause and request a new snapshot."
+  - "Restores require a `Created` snapshot with a matching UID tag and `status.lvUUID`. Set `spec.thin.poolName` to the snapshot's `status.actualThinPoolNameOnTheNode`; a different pool results in `Failed`."
+
+new_features:
+  - "`LVMVolumeGroup.status.thinPools[]` reports `metadataSize`, `metadataUsedSize`, `metadataVerdict` and the time of the first unresolved extension failure, `metadataExtensionFailedAt`. Check `message` for the cause of a shortfall."
+  - "`chunkSize` and `maxAddressableSize` show the actual chunk and pool size limit. LVM chooses the chunk for new pools; existing and adopted pools retain theirs."
+  - "`LVMLogicalVolume.status.usedSize` is a rounded-up estimate of occupied space. An absent value means no measurement has been published; zero means measured empty."
+  - "For a `Created` snapshot, `VolumePresent` is `True` for matching name and UID tags and LV UUID, `False` for confirmed absence and `Unknown` if placement or ownership is uncertain. `status.actualThinPoolNameOnTheNode` identifies the pool."
+  - "`LVMLogicalVolumeSnapshot.status.sourceRef` records the source kind, name and UID. Before publishing a snapshot, clone or restored volume, the agent verifies `origin_uuid` against `status.originUUID`; a mismatch fails the request and triggers removal of the new volume by UUID."
+  - "`D8SdsNodeConfiguratorThinPoolMetadataFreeSpace` warns at 50% metadata usage sustained for 10 minutes. `D8SdsNodeConfiguratorThinPoolMetadataLVMSizeLimit` warns when the requirement exceeds the LVM limit of 16192 MiB."
+  - "`D8SdsNodeConfiguratorThinPoolMetadataCritical` signals that metadata are at least 80% full and cannot grow. `D8SdsNodeConfiguratorThinPoolMetadataUsage90` and `D8SdsNodeConfiguratorThinPoolMetadataUsage95` warn at 90% and 95%."
+  - "`D8SdsNodeConfiguratorThinPoolOutOfMetadataSpace` signals a read-only pool without `needs_check`. `D8SdsNodeConfiguratorThinPoolNeedsRepair` signals a failed pool or a required metadata check; see the FAQ before attempting repair."
+  - "`D8SdsNodeConfiguratorThinPoolsUnreadable` identifies nodes with pools the agent cannot measure. `D8SdsNodeConfiguratorThinPoolDuplicateNames` identifies groups and templates with repeated pool names."
+  - "`D8SdsNodeConfiguratorAgentUnavailable` and `D8SdsNodeConfiguratorControllerTargetAbsent` report missing monitoring targets after five minutes. Monitoring also covers unready agent pods."
+  - "`D8SdsNodeConfiguratorAgentUnavailableWithPoolsAtRisk` and `D8SdsNodeConfiguratorAgentAndControllerUnavailableWithPoolsAtRisk` fire after one minute if the last known metadata usage was at least 90% or the verdict was `CriticalNotExtendable`."
+
+improvements:
+  - "Pools share space in `spec.thinPools` order, reserving metadata first: absolute sizes grow in full or wait, percentage sizes may grow partially. A shortage alone keeps `VGConfigurationApplied=True` and freeing space triggers a retry."
+  - "`ThinPoolAddressLimit` on `VGConfigurationApplied` indicates that further growth requires a new pool and data migration. The API warns when raising `allocationLimit` would require more metadata than LVM supports."
+  - "Snapshot admission checks measured source usage, allocation capacity including `OnDemand`, and free metadata. Once the node is known, the agent retries temporary shortages in `Pending` without a time limit."
+  - "For replicated PVC clones and restores, `Local` requires a node with ready source data; `PreferablyLocal` and `EventuallyLocal` prefer one. Only `Any` allows placement while the source is unresolved."
+  - "The agent checks multipath devices every minute and keeps known devices without working paths excluded during status read failures. `sds_node_configurator_lvm_info` reports the LVM version in use."
+
 fixes:
-  - "When deleting an LVMVolumeGroup, the agent retries a failed `pvremove` even after a restart. The `VGConfigurationApplied` condition explains what holds up deletion."
-# security: []
-# breaking: []
-# upgrade_notes: []
-# known_issues: []
-# docs: []
-# dependencies:
-#   - name: component
-#     from: "1.0"
-#     to: "1.1"
-#     changelog_url: "https://..."
-#     notes: "..."
+  - "`OnDemand` now counts measured read-only snapshots by occupied space and excludes unfunded allocations from `potentialSize`. Check `availableSpace` after upgrading: requests that previously fit only on paper may be refused."
+  - "If measurements stop, pools keep their last published usage and any `CriticalNotExtendable` verdict. A missing pool in the same Volume Group retains its status row while requested and is not recreated automatically."
+  - "The physical snapshot name is fixed at creation, defaulting to `metadata.name`. A conflicting `LVMLogicalVolume` cannot take over, resize or delete a snapshot volume."
+  - "The agent retries failed `pvremove` commands after a restart. For snapshots with ambiguous placement, `D8SdsNodeConfiguratorResourcesOfMissingNodeStuck` reports `PlacementUnknown`."
+  - "`D8SdsNodeConfiguratorLVMScanAbandoned` now counts only scans past their deadline, until the process exits. It no longer fires for ordinary scans still in progress."

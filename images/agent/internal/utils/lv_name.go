@@ -17,6 +17,7 @@ limitations under the License.
 package utils
 
 import (
+	"context"
 	"fmt"
 	"strings"
 )
@@ -59,12 +60,12 @@ func NewLVNameProblem(vg, lv string, thinPool bool) string {
 // CheckNewLVName confirms a cache miss before reporting a permanent failure:
 // a volume being imported or a snapshot created before a restart may already
 // exist. In that case the caller waits for the cache to catch up.
-func CheckNewLVName(commands Commands, vg, lv string) (problem string, retry bool, err error) {
+func CheckNewLVName(ctx context.Context, commands Commands, vg, lv string) (problem string, retry bool, err error) {
 	problem = NewLVNameProblem(vg, lv, false)
 	if problem == "" {
 		return "", false, nil
 	}
-	lvs, _, _, err := commands.GetVGLVs(vg)
+	lvs, _, _, err := commands.GetVGLogicalVolumes(ctx, vg)
 	if err != nil {
 		return "", true, err
 	}

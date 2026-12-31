@@ -199,6 +199,10 @@ func TestShouldLVGSetWatcherReconcileLVGUpdateEvent(t *testing.T) {
 	assert.False(t, shouldLVGSetWatcherReconcileLVGUpdateEvent(&base, &statusDetail),
 		"the agent rewrites the status of a group all the time; only its phase is the set's business")
 
+	measured := base
+	measured.Status.ThinPools = []v1alpha1.LVMVolumeGroupThinPoolStatus{{Name: "pool", UsedSize: resource.MustParse("2Gi")}}
+	assert.False(t, shouldLVGSetWatcherReconcileLVGUpdateEvent(&base, &measured),
+		"the agent publishes the occupancy of the thin pools of a group; it is not the set's business")
 	marked := base
 	marked.Labels = map[string]string{v1alpha1.LocalStorageClassUIDLabel: "uid-a"}
 	assert.True(t, shouldLVGSetWatcherReconcileLVGUpdateEvent(&base, &marked), "the class label added")
@@ -273,7 +277,7 @@ func TestProvideLVMVolumeGroupsPerNodeRecreatesADeletedGroup(t *testing.T) {
 	require.NoError(t, cl.Create(ctx, lvgSet))
 	nodes := nodesByName("node-0", "node-1")
 
-	require.NoError(t, discardConflicts(provideLVMVolumeGroupsPerNode(ctx, cl, cl, logger.NewNop(), monitoring.GetMetrics(""), lvgSet, nodes)))
+	require.NoError(t, provideLVMVolumeGroupsPerNodeForTest(ctx, cl, cl, logger.NewNop(), monitoring.GetMetrics(""), lvgSet, nodes))
 	require.Equal(t, []v1alpha1.LVMVolumeGroupSetStatusLVG{
 		{LVMVolumeGroupName: "set-a-0", NodeName: "node-0"},
 		{LVMVolumeGroupName: "set-a-1", NodeName: "node-1"},
@@ -286,7 +290,7 @@ func TestProvideLVMVolumeGroupsPerNodeRecreatesADeletedGroup(t *testing.T) {
 	require.NoError(t, cl.Update(ctx, ready))
 	require.NoError(t, cl.Delete(ctx, &v1alpha1.LVMVolumeGroup{ObjectMeta: metav1.ObjectMeta{Name: "set-a-0"}}))
 
-	require.NoError(t, discardConflicts(provideLVMVolumeGroupsPerNode(ctx, cl, cl, logger.NewNop(), monitoring.GetMetrics(""), lvgSet, nodes)))
+	require.NoError(t, provideLVMVolumeGroupsPerNodeForTest(ctx, cl, cl, logger.NewNop(), monitoring.GetMetrics(""), lvgSet, nodes))
 
 	recreated := &v1alpha1.LVMVolumeGroup{}
 	require.NoError(t, cl.Get(ctx, client.ObjectKey{Name: "set-a-0"}, recreated))

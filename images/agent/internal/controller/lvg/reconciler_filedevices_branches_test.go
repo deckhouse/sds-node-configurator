@@ -584,7 +584,7 @@ func TestShouldReconcileLVGByCreateFunc_DoesNotRecreateAVGThatExistsOnTheNode(t 
 // did not create is not ours, so it must not stand in the way of creating one.
 //
 // Before spec.fileDevices removed `loop` from LVMGlobalFilter such a VG was
-// invisible to lvm.static. Taking it for ours has no way out: create is refused
+// invisible to the agent's lvm. Taking it for ours has no way out: create is refused
 // because "the VG is there", update finds nothing in the cache, and the resource
 // sits in CacheStale forever while the condition points the operator at a cache
 // that is not the problem.
@@ -876,7 +876,7 @@ func TestFileDeviceRequeueAfter(t *testing.T) {
 
 	// The backoff is shared with the other state that does not clear itself:
 	// ReasonVGCheckFailed, where the agent cannot read the node's Volume Groups at
-	// all. A missing lvm.static or a broken nsenter is not a question whose answer
+	// all. A missing lvm of the agent or a broken nsenter is not a question whose answer
 	// changes in five seconds, and polling it at the scan interval has every
 	// affected node re-running `vgs` — plus a `pvs` and a `losetup` per loop PV via
 	// vgExistsOnNode — forever. Its sibling, ReasonCacheStale, DOES clear itself on

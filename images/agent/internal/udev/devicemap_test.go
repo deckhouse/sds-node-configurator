@@ -232,6 +232,18 @@ func TestFillFromCrawler_ReplacesAll(t *testing.T) {
 	assert.NoError(t, err, "missing udev DB files (ErrNotExist) are silently ignored")
 }
 
+func TestFillFromCrawler_SkipsBadDevices(t *testing.T) {
+	dm := NewDeviceMap("/nonexistent")
+	devices := []crawler.Device{
+		{KObj: "/devices/block/sda", Env: makeEnv("8", "0", "sda")},
+		{KObj: "/devices/block/bad", Env: map[string]string{"DEVNAME": "bad"}},
+	}
+	require.NoError(t, fillFromDevices(t.Context(), dm, devices))
+	assert.Equal(t, 1, dm.Len())
+	assert.Contains(t, dm.All(), "8:0")
+	assert.Contains(t, dm.unknown["name:bad"], "MAJOR")
+}
+
 func TestFillFromCrawler_MalformedDeviceDoesNotHideHealthyDisk(t *testing.T) {
 	dm := NewDeviceMap("/nonexistent")
 	require.NoError(t, dm.HandleEvent("add", makeEnv("8", "16", "bad")))

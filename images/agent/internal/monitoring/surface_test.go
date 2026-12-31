@@ -17,7 +17,9 @@ limitations under the License.
 package monitoring
 
 import (
+	"errors"
 	"fmt"
+	"math/big"
 	"sort"
 	"strings"
 	"testing"
@@ -29,7 +31,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 )
 
 // wantSurface is every series family this agent publishes: name, Prometheus type
@@ -69,6 +73,8 @@ var wantSurface = []string{
 	"sds_node_configurator_lvg_vg_size_bytes                                GAUGE   lvg_name,node,volume_group",
 	"sds_node_configurator_lvm_activation_total                             COUNTER node,result,volume_group",
 	"sds_node_configurator_lvm_changes_outstanding                          GAUGE   command,node",
+	"sds_node_configurator_lvm_commands_outstanding                         GAUGE   command,node",
+	"sds_node_configurator_lvm_info                                         GAUGE   node,version",
 	"sds_node_configurator_lvm_logical_volume_size_bytes                    GAUGE   logical_volume,node,volume_group",
 	"sds_node_configurator_lvm_logical_volume_used_bytes                    GAUGE   logical_volume,node,volume_group",
 	"sds_node_configurator_lvm_logical_volume_used_percent                  GAUGE   logical_volume,node,volume_group",
@@ -90,6 +96,13 @@ var wantSurface = []string{
 	"sds_node_configurator_published_devices_directory_present              GAUGE   node",
 	"sds_node_configurator_reconcile_duration_seconds                       SUMMARY controller,node",
 	"sds_node_configurator_reconciles_count_total                           COUNTER controller,node",
+	"sds_node_configurator_thin_pool_metadata_deficit_bytes                 GAUGE   node,reason,thin_pool,volume_group",
+	"sds_node_configurator_thin_pool_metadata_extensions_total              COUNTER node,result,thin_pool,volume_group",
+	"sds_node_configurator_thin_pool_metadata_required_bytes                GAUGE   node,thin_pool,volume_group",
+	"sds_node_configurator_thin_pool_metadata_verdict_critical              GAUGE   node,thin_pool,volume_group",
+	"sds_node_configurator_thin_pool_pass_publisher_errors_total            COUNTER node,publisher",
+	"sds_node_configurator_thin_pool_write_stopped                          GAUGE   cause,node,thin_pool,volume_group",
+	"sds_node_configurator_thin_pools_unreadable                            GAUGE   node",
 	"sds_node_configurator_unreadable_multipath_maps                        GAUGE   node",
 	"sds_node_configurator_utils_commands_errors_count_total                COUNTER controller,method,node",
 	"sds_node_configurator_utils_commands_execution_count_total             COUNTER controller,method,node",
@@ -132,6 +145,16 @@ func touchEverySeries(m *Metrics) {
 	m.FileDeviceGrowth("lvg", "ok")
 	m.SetFileDeviceSizeLimits(map[[2]string]int64{{"lvg", "fd"}: 1})
 	m.SetUnreadableMultipathMaps(1)
+	m.SetThinPoolsUnreadable(1)
+	m.ThinPoolPassNeutralErrors(logger.NewNop())("p", errors.New("failed"))
+	m.SetThinPoolMetadataBudget("vg", "tp", big.NewInt(1024), MetadataDeficitVGFree, 512)
+	m.ThinPoolMetadataExtension("vg", "tp", "success")
+	m.SetThinPoolMetadataVerdictCritical("vg", "tp", true)
+	m.UpdateThinPoolPass(thinpoolusage.Pass{Pools: map[thinpoolusage.PoolKey]thinpoolusage.Pool{{VG: "vg", Pool: "tp"}: {Active: true}}}, nil)
+	m.LVMScanAbandoned("lvs")
+	m.SetLVMScanOutstanding("lvs", true)
+	m.LVMCommandsOutstanding("lvcreate").Set(1)
+	m.SetLVMVersion("2.03.42(2)")
 	m.SetPublishedBlockDevices(1, true)
 	m.LVMScanAbandoned("lvs")
 	m.SetLVMScanOutstanding("lvs", true)

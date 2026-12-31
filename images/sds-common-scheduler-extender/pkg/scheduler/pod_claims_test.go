@@ -120,7 +120,7 @@ func TestFilter_PoolMustHoldAllPodPVCs(t *testing.T) {
 				continue
 			}
 			assert.Empty(t, *res.NodeNames, "free %d, dry run %v", tc.free, dryRun)
-			assert.Contains(t, res.FailedNodes["node-a"], "and the Pod's other PVCs in it")
+			assert.Contains(t, res.FailedNodes["node-a"], "[space] pool lvg-a: free 30Gi, the Pod's PVCs in it request 40Gi (pvc-1 20Gi, pvc-2 20Gi)")
 		}
 	}
 }
@@ -141,7 +141,8 @@ func filterNodeA(t *testing.T, pvcNames []string, dryRun bool, objects ...client
 }
 
 // The pool must hold all the Pod's PVCs placed in it, replicated ones and local ones on an LVG
-// shared with an RSP too. The reason names the first PVC of the pool by name, so it is stable.
+// shared with an RSP too. The reason names the pool, its free space, and what each PVC of the Pod
+// asks of it, in PVC name order, so it is stable.
 func TestFilter_PoolMustHoldReplicatedAndSharedClaims(t *testing.T) {
 	shared := func(free int64) []client.Object {
 		return []client.Object{
@@ -178,9 +179,9 @@ func TestFilter_PoolMustHoldReplicatedAndSharedClaims(t *testing.T) {
 		reason  string
 	}{
 		{"local and replicated on a shared LVG", []string{"pvc-b-local", "pvc-a-repl"}, shared, 60 * oneGiB, 70 * oneGiB,
-			"LVMVolumeGroup lvg-a does not have enough space for PVC pvc-a-repl and the Pod's other PVCs in it"},
+			"pool lvg-a: free 60Gi, the Pod's PVCs in it request 70Gi (pvc-a-repl 50Gi, pvc-b-local 20Gi)"},
 		{"two replicated in one pool", []string{"pvc-2", "pvc-1"}, replicated, 30 * oneGiB, 40 * oneGiB,
-			"LVMVolumeGroup lvg-a does not have enough space for PVC pvc-1 and the Pod's other PVCs in it"},
+			"pool lvg-a: free 30Gi, the Pod's PVCs in it request 40Gi (pvc-1 20Gi, pvc-2 20Gi)"},
 	} {
 		for _, dryRun := range []bool{true, false} {
 			assert.Contains(t, filterNodeA(t, tc.pvcs, dryRun, tc.objects(tc.tight)...), tc.reason, "%s, dry run %v", tc.name, dryRun)
@@ -223,7 +224,7 @@ func TestFilter_ZeroClaimPassesOverReservedPool(t *testing.T) {
 				assert.Equal(t, nodeNames, *res.NodeNames, "failed nodes: %v", res.FailedNodes)
 				return
 			}
-			assert.Contains(t, res.FailedNodes["node-a"], "does not have enough space")
+			assert.Contains(t, res.FailedNodes["node-a"], "pool lvg-a: free -10Gi, the Pod's PVCs in it request 1Gi (pvc-bound 1Gi)")
 		})
 	}
 }

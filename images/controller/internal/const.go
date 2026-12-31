@@ -16,7 +16,12 @@ limitations under the License.
 
 package internal
 
+import "github.com/deckhouse/sds-node-configurator/api/v1alpha1"
+
 const (
+	// ReasonWaitingForThinPoolStatus keeps Ready false until discovery sees the published pool rows.
+	ReasonWaitingForThinPoolStatus = "WaitingForThinPoolStatus"
+
 	SdsNodeConfiguratorNamespace = "d8-sds-node-configurator"
 
 	ReasonUpdating         = "Updating"
@@ -44,6 +49,10 @@ const (
 	// broken. Treating it as a failure would let one oversized entry appended to
 	// a healthy LVMVolumeGroup stop the scheduler from placing volumes on it.
 	ReasonFileDeviceNotApplied = "FileDeviceNotApplied"
+
+	// ReasonThinPoolAddressLimit keeps serving storage whose requested capacity exceeds its fixed chunk addressing.
+	ReasonThinPoolAddressLimit = "ThinPoolAddressLimit"
+
 	// ReasonThinPoolHasVolumes mirrors the agent-side constant of the same name:
 	// a thin pool was removed from spec.thinPools while it still holds thin
 	// volumes, so the agent keeps it. The Volume Group keeps serving every volume.
@@ -111,7 +120,7 @@ const (
 	// it manages on the node is usable.
 	TypeVGReady    = "VGReady"
 	TypeNodeReady  = "NodeReady"
-	TypeAgentReady = "AgentReady"
+	TypeAgentReady = v1alpha1.LVMVolumeGroupConditionAgentReady
 
 	// AgentFinalizer mirrors the agent-side SdsNodeConfiguratorFinalizer
 	// (images/agent/internal/const.go): the finalizer the agent of a node puts on

@@ -1,0 +1,227 @@
+# The agent of a node is the source of every alert about that node's LVM. When it
+# stops answering, its series go away, and an alert built on them resolves instead
+# of firing: at once, or, for the alerts on the metadata occupancy and the write
+# stop of a thin pool, which read the agent's last report over ten minutes, ten
+# minutes later. These rules watch the source itself.
+#
+# What the agent of a node is expected to report comes from the controller
+# (sds_node_configurator_lvg_*), which reads it from the LVMVolumeGroup objects:
+# their status keeps the last figures the agent published, however long the agent
+# has been gone. So an alert on a missing agent does not run out with some window
+# while the agent stays gone (up != 1), and it can tell whether the pools of the
+# node were at risk when the agent was last heard from. The last figures decide,
+# not the highest of the window: the metadata of a pool extended from 92% to 45%
+# just before the agent left is not at risk. The controller reads the
+# metadataVerdict the agent published and does not judge the figures of the
+# status again: a pool the agent cannot measure (it cannot be read, is inactive
+# or has failed) keeps a CriticalNotExtendable published for it, so it stays at
+# risk, across a restart of the controller as well, and a pool whose verdict is
+# Unknown or empty has no critical series. Such a pool has no occupancy series
+# while its status keeps no metadataUsedSize.
+#
+# The rules read the controller's series as they are now. The ten minute
+# windows over them bridge a restart of the controller, and count only while it
+# has no sds_node_configurator_lvg_expected series at all: while the controller
+# runs, the node of deleted LVMVolumeGroups stops being expected at once, and
+# taking it out of the module right after that raises nothing; a deleted pool,
+# or one whose series no longer show the risk, stops putting its node at risk at
+# once; and the figures of a controller that has just been replaced do not
+# count against those of the new one. The windows cannot tell a restart of the
+# controller from the deletion of the last LVMVolumeGroup of the cluster: then
+# the node of that group stays expected, with the risk of its pools, for ten
+# more minutes, and an agent that leaves it within the first five of them
+# raises D8SdsNodeConfiguratorAgentUnavailable. Nor can they tell the last
+# series of a controller that has left from series it stopped publishing a
+# little earlier: an LVMVolumeGroup or a pool deleted less than ten minutes
+# before the controller leaves counts again, with its last figures, until ten
+# minutes have passed since them.
+#
+# Besides the agent answering again, an alert on a missing agent resolves when
+# the LVMVolumeGroups of the node are deleted, and when the controller's series
+# have been gone for longer than the ten minutes, which
+# D8SdsNodeConfiguratorControllerTargetAbsent reports.
+#
+# D8SdsNodeConfiguratorAgentUnavailable fires whatever the risk to the pools of
+# the node, and D8SdsNodeConfiguratorAgentUnavailableWithPoolsAtRisk fires on top
+# of it while they are at risk. The plain alert does not stand aside for the
+# critical one: with their different `for`, it would leave a minute with neither
+# firing when the risk appears, five when it clears, and nothing at all while
+# the occupancy flips around 90% before the risk holds for the critical alert's
+# minute, which an agent still running with only its metrics port closed keeps
+# publishing.
+#
+# When the controller is gone too, the agent's own series over the last day are
+# what is left to tell a node at risk; past that day only the controller's own
+# alert remains.
+# An explicit node-missing-since annotation suppresses all three agent alerts,
+# including their historical and daily fallbacks. Keep the last node flag for
+# one day when the controller cannot report it: the longest agent alert window.
+# A current zero on return overrides history, even across controller replicas.
+- name: kubernetes.sds_node_configurator.agent_availability
+  rules:
+    # Record the current flag without replica labels, including zero on return.
+    # Its last value bridges controller outages without reviving an older
+    # replica's flag after a returned node has already been reported present.
+    - record: sds_node_configurator:node_missing
+      expr: max by (node) (sds_node_configurator_lvg_node_missing)
+    - alert: D8SdsNodeConfiguratorAgentUnavailable
+      expr: |
+        (
+          max by (node) (sds_node_configurator_lvg_expected)
+          or
+          (
+            max by (node) (max_over_time(sds_node_configurator_lvg_expected[10m]))
+            unless on () group(sds_node_configurator_lvg_expected)
+          )
+        )
+        unless on (node) (up{job="sds-node-configurator-agent"} == 1)
+        unless on (node) (
+          sds_node_configurator:node_missing == 1
+          or
+          (
+            last_over_time(sds_node_configurator:node_missing[1d]) == 1
+            unless on () group(sds_node_configurator_lvg_node_missing)
+          )
+        )
+      for: 5m
+      labels:
+        severity_level: "4"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: The sds-node-configurator agent on node {{ $labels.node }} is not answering
+        description: |
+          Node `{{ $labels.node }}` holds LVMVolumeGroups, and Prometheus has not scraped the sds-node-configurator agent on it successfully for 5 minutes: the agent pod is missing, not running, or not answering.
+
+          While the agent is gone, nothing on this node is watched or managed:
+          - every alert built on the agent's metrics is silent for the node; the alerts on the metadata occupancy and the write stop of its thin pools hold the last figures the agent reported for 10 minutes and then resolve too;
+          - the LVMVolumeGroup and BlockDevice resources of the node are not updated;
+          - volumes are not created, resized or deleted, and snapshots are not taken.
+
+          The alert fires whatever the last thin pool figures the agent published; when they put a pool of the node at risk, `D8SdsNodeConfiguratorAgentUnavailableWithPoolsAtRisk` fires for the node as well. This alert resolves when the agent answers again. It also resolves when the LVMVolumeGroups of the node are deleted, and when the sds-node-configurator controller has been unavailable for longer than 10 minutes, which `D8SdsNodeConfiguratorControllerTargetAbsent` reports.
+
+          This alert is suppressed while the node's LVMVolumeGroup carries `storage.deckhouse.io/node-missing-since`: the Node has been deleted and no kubelet or agent is expected. The missing-node alert `D8SdsNodeConfiguratorLVMVolumeGroupNodeMissing` remains after 6 hours. Removing the annotation when the Node returns enables this alert again. This alert can briefly fire after a Node is deleted, before the controller sets the `storage.deckhouse.io/node-missing-since` annotation.
+
+          The recommended course of action:
+          1. Find the agent pod of the node and its state: `d8 k -n d8-sds-node-configurator get pods -l app=sds-node-configurator -o wide --field-selector spec.nodeName={{ $labels.node }}`.
+          2. Read why it is not running or not ready: `d8 k -n d8-sds-node-configurator describe pod <pod>` and `d8 k -n d8-sds-node-configurator logs <pod> --previous` for a pod that restarts.
+          3. On the node, look for a stuck `lvm` process: `ps -o pid,stat,wchan:24,lstart,cmd -C lvm`. A scan blocked on a device holds the agent; `D8SdsNodeConfiguratorLVMScanAbandoned` describes how to release it.
+    - alert: D8SdsNodeConfiguratorAgentUnavailableWithPoolsAtRisk
+      expr: |
+        (
+          max by (node) (sds_node_configurator_lvg_expected)
+          or
+          (
+            max by (node) (max_over_time(sds_node_configurator_lvg_expected[10m]))
+            unless on () group(sds_node_configurator_lvg_expected)
+          )
+        )
+        unless on (node) (up{job="sds-node-configurator-agent"} == 1)
+        and on (node) (
+          max by (node) (sds_node_configurator_lvg_thin_pool_metadata_used_ratio) >= 0.90
+          or
+          max by (node) (sds_node_configurator_lvg_thin_pool_metadata_critical) == 1
+          or
+          (
+            (
+              max by (node) (last_over_time(sds_node_configurator_lvg_thin_pool_metadata_used_ratio[10m])) >= 0.90
+              or
+              max by (node) (last_over_time(sds_node_configurator_lvg_thin_pool_metadata_critical[10m])) == 1
+            )
+            unless on () group(sds_node_configurator_lvg_expected)
+          )
+        )
+        unless on (node) (
+          sds_node_configurator:node_missing == 1
+          or
+          (
+            last_over_time(sds_node_configurator:node_missing[1d]) == 1
+            unless on () group(sds_node_configurator_lvg_node_missing)
+          )
+        )
+      for: 1m
+      labels:
+        severity_level: "1"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: The sds-node-configurator agent on node {{ $labels.node }} is not answering, and a thin pool of the node was nearly out of metadata
+        description: |
+          The sds-node-configurator agent on node `{{ $labels.node }}` is not answering, and when it was last heard from, the metadata of a thin pool on the node was at least 90% occupied, or the metadata verdict of the pool was `CriticalNotExtendable`: the `metadataVerdict` its LVMVolumeGroup reports, which keeps a `CriticalNotExtendable` while the agent cannot measure the pool; an `Unknown` or empty verdict does not count. The occupancy is the `metadataUsedSize` of the status, an upper bound of the occupancy LVM prints as a percentage, above it by up to 0.02% of `metadataSize` (up to 0.42% for metadata above 16192 MiB), rounded up to a cell of 0.1% of `metadataSize`, at least 128 KiB, so the alert can fire while the metadata are below 90% by up to one cell plus that margin: with 2 MiB of metadata, the smallest LVM creates, the cell is 6.25%. When the metadata of a thin pool fills up, writes to the volumes of the pool fail wherever they need a new chunk or go to a chunk shared with a snapshot.
+
+          `D8SdsNodeConfiguratorAgentUnavailable` fires for the node as well, after its 5 minutes; this alert adds the risk to its pools.
+
+          While the agent is gone, nobody extends that metadata, and nothing reports how full it gets: the alerts on the metadata occupancy of the node's thin pools hold the last figures the agent reported for 10 minutes and then resolve. The volumes of the pool keep writing, and every write may take more metadata. This alert resolves when the agent answers again. It also resolves when the LVMVolumeGroups of the node are deleted, and when the sds-node-configurator controller has been unavailable for longer than 10 minutes, which `D8SdsNodeConfiguratorControllerTargetAbsent` reports; `D8SdsNodeConfiguratorAgentAndControllerUnavailableWithPoolsAtRisk` then stands in for this alert.
+
+          This alert is suppressed while the node's LVMVolumeGroup carries `storage.deckhouse.io/node-missing-since`: the Node has been deleted and no kubelet or agent is expected. The missing-node alert `D8SdsNodeConfiguratorLVMVolumeGroupNodeMissing` remains after 6 hours. Removing the annotation when the Node returns enables this alert again. This alert can briefly fire after a Node is deleted, before the controller sets the `storage.deckhouse.io/node-missing-since` annotation.
+
+          The recommended course of action:
+          1. Bring the agent back first; the pools at risk are in the LVMVolumeGroups of the node: `d8 k get lvmvolumegroups -o wide`, `metadataUsedSize`, `metadataSize` and `metadataVerdict` under `status.thinPools`.
+          2. Find the agent pod of the node and its state: `d8 k -n d8-sds-node-configurator get pods -l app=sds-node-configurator -o wide --field-selector spec.nodeName={{ $labels.node }}`.
+          3. Read why it is not running or not ready: `d8 k -n d8-sds-node-configurator describe pod <pod>` and `d8 k -n d8-sds-node-configurator logs <pod> --previous` for a pod that restarts.
+          4. On the node, look for a stuck `lvm` process: `ps -o pid,stat,wchan:24,lstart,cmd -C lvm`. A scan blocked on a device holds the agent; `D8SdsNodeConfiguratorLVMScanAbandoned` describes how to release it.
+          5. Until the agent is back, check the pool by hand on the node: `lvs -o lv_name,vg_name,data_percent,metadata_percent`, and stop creating volumes and snapshots in it.
+    - alert: D8SdsNodeConfiguratorControllerTargetAbsent
+      expr: absent(up{job="sds-health-watcher-controller"} == 1)
+      for: 5m
+      labels:
+        severity_level: "4"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: Prometheus cannot scrape the sds-node-configurator controller
+        description: |
+          No sds-node-configurator controller has been scraped successfully for 5 minutes.
+
+          The alerts the agents raise about their own nodes keep working. What is lost is the backup source: the controller reports which nodes hold LVMVolumeGroups and how full their thin pool metadata was last seen, and without it `D8SdsNodeConfiguratorAgentUnavailable` and `D8SdsNodeConfiguratorAgentUnavailableWithPoolsAtRisk` cannot fire when an agent disappears. `D8SdsNodeConfiguratorAgentAndControllerUnavailableWithPoolsAtRisk` still covers a node whose agent is gone too, if the agent reported a pool of the node at risk within the last day: the day counts from the agent's last report of the risk, not from when the controller went away.
+
+          The recommended course of action:
+          1. Find the controller pod and its state: `d8 k -n d8-sds-node-configurator get pods -l app=controller -o wide`.
+          2. Read why it is not running or not ready: `d8 k -n d8-sds-node-configurator describe pod <pod>` and `d8 k -n d8-sds-node-configurator logs <pod>`.
+    - alert: D8SdsNodeConfiguratorAgentAndControllerUnavailableWithPoolsAtRisk
+      expr: |
+        (
+          max by (node) (max_over_time(sds_node_configurator_lvm_thin_pool_metadata_used_percent[1d])) >= 90
+          or
+          max by (node) (max_over_time(sds_node_configurator_thin_pool_metadata_verdict_critical[1d])) == 1
+        )
+        unless on (node) (up{job="sds-node-configurator-agent"} == 1)
+        and on () absent(up{job="sds-health-watcher-controller"} == 1)
+        unless on (node) (
+          sds_node_configurator:node_missing == 1
+          or
+          (
+            last_over_time(sds_node_configurator:node_missing[1d]) == 1
+            unless on () group(sds_node_configurator_lvg_node_missing)
+          )
+        )
+      for: 1m
+      labels:
+        severity_level: "1"
+        tier: cluster
+      annotations:
+        plk_markup_format: "markdown"
+        plk_protocol_version: "1"
+        plk_create_group_if_not_exists__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        plk_grouped_by__d8_sds_node_configurator_malfunctioning: "D8SdsNodeConfiguratorMalfunctioning,tier=cluster,prometheus=deckhouse,kubernetes=~kubernetes"
+        summary: The sds-node-configurator agent on node {{ $labels.node }} and the controller are both unavailable, and a thin pool of the node was nearly out of metadata
+        description: |
+          Neither the sds-node-configurator agent on node `{{ $labels.node }}` nor the controller is answering, and within the last day the agent reported the metadata of a thin pool on the node at least 90% occupied, or reported its verdict `CriticalNotExtendable`. When the metadata of a thin pool fills up, writes to the volumes of the pool fail wherever they need a new chunk or go to a chunk shared with a snapshot.
+
+          While the agent is gone, nobody extends that metadata and nothing reports how full it gets. With the controller gone as well, `D8SdsNodeConfiguratorAgentUnavailableWithPoolsAtRisk` cannot fire; this alert stands in for it, for one day after the agent's last report. After that day only `D8SdsNodeConfiguratorControllerTargetAbsent` remains.
+
+          This alert is suppressed while the node's LVMVolumeGroup carries `storage.deckhouse.io/node-missing-since`: the Node has been deleted and no kubelet or agent is expected. The missing-node alert `D8SdsNodeConfiguratorLVMVolumeGroupNodeMissing` remains after 6 hours. Removing the annotation when the Node returns enables this alert again. This alert can briefly fire after a Node is deleted, before the controller sets the `storage.deckhouse.io/node-missing-since` annotation.
+
+          The recommended course of action:
+          1. Bring the agent back first: `d8 k -n d8-sds-node-configurator get pods -l app=sds-node-configurator -o wide --field-selector spec.nodeName={{ $labels.node }}`, then `describe` and `logs --previous` of its pod.
+          2. On the node, look for a stuck `lvm` process: `ps -o pid,stat,wchan:24,lstart,cmd -C lvm`, and check the pool by hand: `lvs -o lv_name,vg_name,data_percent,metadata_percent`.
+          3. Bring the controller back as `D8SdsNodeConfiguratorControllerTargetAbsent` describes.

@@ -46,19 +46,68 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/deckhouse/sds-common-lib/logger"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 )
 
 // ErrScanStillRunning is returned when a scan of the same kind, abandoned by an
 // earlier deadline, has not finished yet.
 var ErrScanStillRunning = errors.New("the previous scan is still running")
 
+// ErrCommandStillRunning reports an earlier invocation that still owns its key.
+var ErrCommandStillRunning = errors.New("the previous command is still running")
+
+// ErrCommandNotStarted marks the error of a command whose process could not be
+// started: it ran nothing.
+var ErrCommandNotStarted = errors.New("the command did not start")
+
 var outstandingScans struct {
-	mu        sync.Mutex
-	started   map[string]time.Time
-	abandoned map[string]struct{}
+	mu      sync.Mutex
+	started map[string]*outstandingEntry
+	// observer learns the moment a whole-node scan is abandoned by its waiting
+	// deadline and the moment such an abandoned scan exits. It is called with mu
+	// held, so the two calls for one process cannot arrive out of order.
+	observer func(command string, abandoned bool)
+}
+
+// outstandingEntry is one claim of a key. A pointer identifies the claim, so the
+// waiter that leaves at its deadline marks its own process and not a later one
+// that took the key after the first exited.
+type outstandingEntry struct {
+	since time.Time
+	done  chan struct{}
+	// abandoned is set when the caller stopped waiting while the process ran.
+	abandoned bool
+}
+
+// SetAbandonedScanObserver installs the function told when a pvs, vgs or lvs
+// scan is abandoned by its deadline (true) and when an abandoned scan exits
+// (false). A scan that is merely slow, or a scan whose caller had no deadline,
+// is never reported: the observer exists for the scan nobody waits for anymore,
+// which is the one that holds a device without anyone noticing.
+//
+// As it is installed, the observer is told the state of each of the three
+// scans, which publishes their series from the start. It is the only one told
+// the state, and is told under the lock that orders the abandonments and the
+// exits: a state read without that lock and written after it could overwrite
+// an abandonment reported in between.
+func SetAbandonedScanObserver(observer func(command string, abandoned bool)) {
+	outstandingScans.mu.Lock()
+	defer outstandingScans.mu.Unlock()
+
+	outstandingScans.observer = observer
+	if observer == nil {
+		return
+	}
+	for _, command := range []string{"pvs", "vgs", "lvs"} {
+		entry, running := outstandingScans.started[command]
+		observer(command, running && entry.abandoned)
+	}
 }
 
 type scanOutcome struct {
@@ -77,92 +126,184 @@ type scanOutcome struct {
 // cmd must come from exec.Command, not exec.CommandContext, or the context would
 // kill the process behind this function's back.
 func runScanDetached(ctx context.Context, key string, cmd *exec.Cmd) (stdout, stderr bytes.Buffer, err error) {
-	if err := claimScan(key); err != nil {
+	return runCommandDetached(ctx, key, cmd, logger.NewNop(), nil)
+}
+
+// runCommandDetached is the process executor of the scans (runScanDetached) and
+// of the LVM commands started through runLVMCommand. LVM commands started with
+// cmd.Run() do not go through it, and have neither its deadline nor its account
+// of the processes left running. Deadlines stop waiting without signalling the
+// process. A key remains occupied until Wait reaps the process, including after
+// the caller has returned. The caller must construct cmd with exec.Command so
+// cancellation cannot kill it.
+func runCommandDetached(ctx context.Context, key string, cmd *exec.Cmd, log logger.Logger, metrics *monitoring.Metrics) (stdout, stderr bytes.Buffer, err error) {
+	if err := ctx.Err(); err != nil {
 		return stdout, stderr, err
 	}
-	run := scanStartedAt(key)
-
+	entry, err := claimEntry(key)
+	if err != nil {
+		return stdout, stderr, err
+	}
+	command, target, nonScan := strings.Cut(key, ":")
+	observed := nonScan && metrics != nil
+	if observed {
+		metrics.LVMCommandsOutstanding(command).Inc()
+	}
+	release := func() {
+		if observed {
+			metrics.LVMCommandsOutstanding(command).Dec()
+		}
+		releaseEntry(key, entry)
+	}
+	if nonScan && slices.Contains(LVMChangeCommands, command) {
+		vg, _, _ := strings.Cut(target, "/")
+		stdout, stderr, err = runChangeDetached(ctx, cmd, command, []string{vg}, release)
+		if errors.Is(err, ErrLVMChangePending) && !errors.Is(err, ErrCommandNotStarted) && log.Logger != nil {
+			log.Warn(fmt.Sprintf("LVM command %s exceeded its waiting context; waiting for exit and a fresh scan: %v", key, ctx.Err()))
+		}
+		return stdout, stderr, err
+	}
 	out := &scanOutcome{}
 	cmd.Stdout = &out.stdout
 	cmd.Stderr = &out.stderr
 	if err := cmd.Start(); err != nil {
-		releaseScan(key)
-		return stdout, stderr, err
+		release()
+		return stdout, stderr, fmt.Errorf("%w: %w", ErrCommandNotStarted, err)
 	}
-
 	done := make(chan *scanOutcome, 1)
 	go func() {
 		out.err = cmd.Wait()
-		releaseScan(key)
+		release()
 		done <- out
 	}()
-
 	select {
 	case res := <-done:
 		return res.stdout, res.stderr, res.err
 	case <-ctx.Done():
-		abandonScan(key, run)
+		if !nonScan {
+			markAbandoned(key, entry)
+		}
+		if nonScan && log.Logger != nil {
+			log.Warn(fmt.Sprintf("LVM command %s exceeded its waiting context; leaving the process running and its key occupied until it exits: %v", key, ctx.Err()))
+		}
 		return stdout, stderr, ctx.Err()
 	}
 }
 
-// ScanOutstanding reports whether a scan of the command, of the whole node or of
-// one Volume Group, was abandoned at its deadline and is still running.
-func ScanOutstanding(command string) bool {
+// OutstandingCommands reports every running detached command and its start time,
+// including whole-node scans and commands whose callers stopped waiting.
+func OutstandingCommands() map[string]time.Time {
 	outstandingScans.mu.Lock()
 	defer outstandingScans.mu.Unlock()
 
-	for key := range outstandingScans.abandoned {
-		if key == command || strings.HasPrefix(key, command+" ") {
-			return true
+	out := make(map[string]time.Time, len(outstandingScans.started))
+	for key, entry := range outstandingScans.started {
+		out[key] = entry.since
+	}
+
+	return out
+}
+
+// CommandDone returns the completion signal of the current command under key,
+// or nil when there is none. The signal belongs to that invocation even if the
+// key is reused. A deadline does not close it: the process must finish first.
+func CommandDone(key string) <-chan struct{} {
+	outstandingScans.mu.Lock()
+	defer outstandingScans.mu.Unlock()
+	if entry := outstandingScans.started[key]; entry != nil {
+		return entry.done
+	}
+	return nil
+}
+
+// OutstandingScans retains the whole-node scan keys used by the scanner.
+func OutstandingScans() map[string]time.Time {
+	out := OutstandingCommands()
+	for key := range out {
+		if key != "pvs" && key != "vgs" && key != "lvs" {
+			delete(out, key)
 		}
 	}
-
-	return false
+	return out
 }
 
-func scanStartedAt(key string) time.Time {
-	outstandingScans.mu.Lock()
-	defer outstandingScans.mu.Unlock()
-
-	return outstandingScans.started[key]
-}
-
-// abandonScan marks the run of key that started at run. That one may have exited
-// by now, and the key may belong to the next one.
-func abandonScan(key string, run time.Time) {
-	outstandingScans.mu.Lock()
-	defer outstandingScans.mu.Unlock()
-
-	if since, running := outstandingScans.started[key]; !running || !since.Equal(run) {
-		return
-	}
-	if outstandingScans.abandoned == nil {
-		outstandingScans.abandoned = make(map[string]struct{})
-	}
-	outstandingScans.abandoned[key] = struct{}{}
-}
-
-func claimScan(key string) error {
+func claimEntry(key string) (*outstandingEntry, error) {
 	outstandingScans.mu.Lock()
 	defer outstandingScans.mu.Unlock()
 
 	if outstandingScans.started == nil {
-		outstandingScans.started = make(map[string]time.Time)
+		outstandingScans.started = make(map[string]*outstandingEntry)
 	}
-	if since, running := outstandingScans.started[key]; running {
-		return fmt.Errorf("%w: %s started %s ago and was abandoned by its deadline; it holds whatever device it blocked on until that device is dealt with",
-			ErrScanStillRunning, key, time.Since(since).Round(time.Second))
+	if entry, running := outstandingScans.started[key]; running {
+		return nil, fmt.Errorf("%w: %s started %s ago and was abandoned by its deadline; it holds whatever device it blocked on until that device is dealt with",
+			outstandingError(key), key, time.Since(entry.since).Round(time.Second))
 	}
-	outstandingScans.started[key] = time.Now()
+	entry := &outstandingEntry{since: time.Now(), done: make(chan struct{})}
+	outstandingScans.started[key] = entry
 
-	return nil
+	return entry, nil
 }
 
-func releaseScan(key string) {
+// releaseEntry frees the key held by entry and, when entry was abandoned, tells
+// the observer that the abandoned scan is gone.
+func releaseEntry(key string, entry *outstandingEntry) {
 	outstandingScans.mu.Lock()
 	defer outstandingScans.mu.Unlock()
 
-	delete(outstandingScans.started, key)
-	delete(outstandingScans.abandoned, key)
+	if outstandingScans.started[key] == entry {
+		delete(outstandingScans.started, key)
+	}
+	if entry.done != nil {
+		close(entry.done)
+		entry.done = nil
+	}
+	if entry.abandoned && outstandingScans.observer != nil {
+		outstandingScans.observer(key, false)
+	}
+}
+
+// markAbandoned records that the caller of entry left at its deadline. A process
+// that exited in the meantime has already released its key and is not marked:
+// nothing is left running for the observer to report.
+func markAbandoned(key string, entry *outstandingEntry) {
+	outstandingScans.mu.Lock()
+	defer outstandingScans.mu.Unlock()
+
+	if outstandingScans.started[key] != entry {
+		return
+	}
+	entry.abandoned = true
+	if outstandingScans.observer != nil {
+		outstandingScans.observer(key, true)
+	}
+}
+
+func outstandingError(key string) error {
+	if strings.Contains(key, ":") {
+		return ErrCommandStillRunning
+	}
+	return ErrScanStillRunning
+}
+
+// LVCommandInFlight matches every operation for this exact VG/LV pair. A timed
+// out command keeps its key until the process exits, even after its caller left.
+func LVCommandInFlight(outstanding map[string]time.Time, vgName, lvName string) bool {
+	for key := range outstanding {
+		_, target, ok := strings.Cut(key, ":")
+		if ok && target == vgName+"/"+lvName {
+			return true
+		}
+	}
+	return false
+}
+
+func ScanOutstanding(command string) bool {
+	outstandingScans.mu.Lock()
+	defer outstandingScans.mu.Unlock()
+	for key, entry := range outstandingScans.started {
+		if entry.abandoned && (key == command || strings.HasPrefix(key, command+" ")) {
+			return true
+		}
+	}
+	return false
 }

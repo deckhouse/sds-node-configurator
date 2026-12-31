@@ -108,7 +108,7 @@ func TestUnplacedVolumesAreReportedOnce(t *testing.T) {
 		"orphan-deleted": {f.llv(t, "orphan-deleted").Status.Conditions, f.llv(t, "orphan-deleted").Status.Phase, conditions.ReasonDeleting, "waiting for the finalizers " + testForeignFinal},
 		"no-source":      {f.llvs(t, "no-source").Status.Conditions, f.llvs(t, "no-source").Status.Phase, conditions.ReasonPending, "source LVMLogicalVolume lost-llv does not exist"},
 		"no-group":       {f.llvs(t, "no-group").Status.Conditions, f.llvs(t, "no-group").Status.Phase, conditions.ReasonPending, "LVMVolumeGroup lost of the source"},
-		"deleted":        {f.llvs(t, "deleted").Status.Conditions, f.llvs(t, "deleted").Status.Phase, conditions.ReasonDeleting, "faq.html#removing-the-agents-finalizer-by-hand"},
+		"deleted":        {f.llvs(t, "deleted").Status.Conditions, f.llvs(t, "deleted").Status.Phase, conditions.ReasonDeleting, "faq.html#verify-snapshot-ownership"},
 	} {
 		ready := conditions.Get(tc.conds, conditions.TypeReady)
 		require.NotNil(t, ready, name)

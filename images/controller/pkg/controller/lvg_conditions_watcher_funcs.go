@@ -127,7 +127,8 @@ type lvgVerdict struct {
 // The precedence reproduces what the branching in reconcileLVGConditions did:
 // a missing condition outranks everything, then the first Creating or
 // Terminating reason encountered, then any unacceptable False, and a Volume
-// Group with none of those is Ready.
+// Group with none of those is Ready. Pool publication waiting keeps that phase
+// priority, but an accompanying error always supplies the Warning reason.
 func decideLVGReadyAndPhase(lvg *v1alpha1.LVMVolumeGroup) lvgVerdict {
 	verdict := func(phase string, status metav1.ConditionStatus, reason, message string) lvgVerdict {
 		return lvgVerdict{
@@ -146,6 +147,28 @@ func decideLVGReadyAndPhase(lvg *v1alpha1.LVMVolumeGroup) lvgVerdict {
 				Message: conditions.TruncateMessage(message),
 			},
 		}
+	}
+
+	falseConditions := make([]string, 0, len(lvg.Status.Conditions))
+	waitingForPools := false
+	for _, c := range lvg.Status.Conditions {
+		if c.Type == internal.TypeReady || c.Status == metav1.ConditionTrue || c.Reason == internal.ReasonCreating || c.Reason == internal.ReasonTerminating {
+			continue
+		}
+		if c.Type == internal.TypeVGReady && c.Status == metav1.ConditionUnknown && c.Reason == internal.ReasonWaitingForThinPoolStatus {
+			waitingForPools = true
+		} else if blocksTheVerdict(&c) {
+			falseConditions = append(falseConditions, c.Type)
+		}
+	}
+	// Progress keeps its existing phase priority. Pool publication cannot
+	// hide a real failure behind a progress reason whose Warning is filtered.
+	progressVerdict := func(phase, reason, message string) lvgVerdict {
+		if waitingForPools && len(falseConditions) > 0 {
+			reason = "InvalidConditionStates"
+			message += fmt.Sprintf("; blocking conditions: %s", strings.Join(falseConditions, ","))
+		}
+		return verdict(phase, metav1.ConditionFalse, reason, message)
 	}
 
 	if missing := missingConditionTypes(lvg); len(missing) > 0 {
@@ -168,10 +191,9 @@ func decideLVGReadyAndPhase(lvg *v1alpha1.LVMVolumeGroup) lvgVerdict {
 				message, blocking.Type, blocking.Status, blocking.Reason, blocking.Message)
 		}
 
-		return verdict(v1alpha1.PhasePending, metav1.ConditionFalse, conditions.ReasonPending, message)
+		return progressVerdict(v1alpha1.PhasePending, conditions.ReasonPending, message)
 	}
 
-	falseConditions := make([]string, 0, len(lvg.Status.Conditions))
 	for _, c := range lvg.Status.Conditions {
 		// Ready is the verdict being computed, not an input to it.
 		if c.Type == internal.TypeReady || c.Status == metav1.ConditionTrue {
@@ -182,17 +204,11 @@ func decideLVGReadyAndPhase(lvg *v1alpha1.LVMVolumeGroup) lvgVerdict {
 		// loop that used to break here.
 		switch c.Reason {
 		case internal.ReasonCreating:
-			return verdict(v1alpha1.PhasePending, metav1.ConditionFalse, conditions.ReasonPending,
+			return progressVerdict(v1alpha1.PhasePending, conditions.ReasonPending,
 				fmt.Sprintf("condition %s has Creating reason", c.Type))
 		case internal.ReasonTerminating:
-			return verdict(v1alpha1.PhaseTerminating, metav1.ConditionFalse, internal.ReasonTerminating,
+			return progressVerdict(v1alpha1.PhaseTerminating, internal.ReasonTerminating,
 				fmt.Sprintf("condition %s has Terminating reason", c.Type))
-		}
-
-		// The same predicate firstBlockingCondition reads for its message — see
-		// blocksTheVerdict, which is where the reasoning lives now.
-		if blocksTheVerdict(&c) {
-			falseConditions = append(falseConditions, c.Type)
 		}
 	}
 
@@ -201,6 +217,10 @@ func decideLVGReadyAndPhase(lvg *v1alpha1.LVMVolumeGroup) lvgVerdict {
 			fmt.Sprintf("conditions %s has False status", strings.Join(falseConditions, ",")))
 	}
 
+	if waitingForPools {
+		return verdict(v1alpha1.PhaseNotReady, metav1.ConditionFalse, internal.ReasonWaitingForThinPoolStatus,
+			"waiting for status rows of discovered thin pools")
+	}
 	return verdict(v1alpha1.PhaseReady, metav1.ConditionTrue, "ValidConditionStates",
 		"every condition has a proper state")
 }

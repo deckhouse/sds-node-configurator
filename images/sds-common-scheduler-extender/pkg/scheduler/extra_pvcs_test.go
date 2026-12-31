@@ -342,7 +342,7 @@ func TestFilter_AnnotationPVC_LocalRejectsNodeWithoutSpace(t *testing.T) {
 
 	require.NotNil(t, result.NodeNames)
 	assert.Equal(t, []string{"node-a"}, *result.NodeNames, "only the node with free space must survive")
-	assert.Contains(t, result.FailedNodes["node-b"], "does not have enough space for PVC",
+	assert.Contains(t, result.FailedNodes["node-b"], "the Pod's PVCs in it request",
 		"the rejection reason must name the space problem so it surfaces in the Pod's FailedScheduling event")
 
 	assert.True(t, c.HasReservation("default/pvc-hotplug"),

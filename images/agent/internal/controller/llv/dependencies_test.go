@@ -42,7 +42,7 @@ import (
 
 func dependencyReconciler(cl client.Client) *Reconciler {
 	return NewReconciler(cl, cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), nil, nil,
-		ReconcilerConfig{NodeName: "node-1", VolumeGroupScanInterval: time.Second, ThinPools: &thinpoolalloc.Locks{}})
+		ReconcilerConfig{NodeName: "node-1", VolumeGroupScanInterval: time.Second, ThinPools: &thinpoolalloc.Locks{}, PoolFigures: noFigures})
 }
 
 func TestReconcile_MissingLVMVolumeGroupIsReportedOnlyByTheNodeOfTheVolume(t *testing.T) {

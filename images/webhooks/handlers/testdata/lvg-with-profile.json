@@ -1,0 +1,44 @@
+{
+  "apiVersion": "storage.deckhouse.io/v1alpha1",
+  "kind": "LVMVolumeGroup",
+  "metadata": {
+    "name": "vg-with-profile"
+  },
+  "spec": {
+    "type": "Local",
+    "actualVGNameOnTheNode": "vg",
+    "local": {
+      "nodeName": "node"
+    },
+    "blockDeviceSelector": {
+      "matchLabels": {
+        "storage": "test"
+      }
+    },
+    "thinPools": [
+      {
+        "name": "a",
+        "size": "1Ti",
+        "allocationLimit": "150%",
+        "chunkProfile": "Capacity"
+      },
+      {
+        "name": "b",
+        "size": "1Ti",
+        "allocationLimit": "150%",
+        "chunkProfile": "Snapshots"
+      }
+    ]
+  },
+  "status": {
+    "thinPools": [
+      {
+        "name": "a",
+        "actualSize": "1Ti",
+        "usedSize": "0",
+        "allocationLimit": "150%",
+        "chunkSize": "512Ki"
+      }
+    ]
+  }
+}

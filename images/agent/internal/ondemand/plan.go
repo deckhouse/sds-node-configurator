@@ -96,8 +96,7 @@ type Pool struct {
 
 	// DataBytes is the current size of the pool's data.
 	DataBytes int64
-	// AllocatedBytes is the total size of the thin volumes and snapshots in it,
-	// including any being created.
+	// AllocatedBytes is the allocation charge of its volumes and snapshots.
 	AllocatedBytes int64
 	// AllocationLimitPercent is the pool's allocationLimit (150 for 150%).
 	AllocationLimitPercent int64
@@ -133,8 +132,7 @@ type Budget struct {
 	// Share as far as the filesystem has room above its reserve, and never past
 	// LimitBytes.
 	Growth int64
-	// PotentialDataBytes is the size the pool's data can reach: what it has, what
-	// is already promised and its share. availableSpace is computed from it.
+	// PotentialDataBytes includes only data growth the filesystem can fund.
 	PotentialDataBytes int64
 }
 
@@ -147,8 +145,7 @@ type Budget struct {
 // The reserve is never spent, promises or not: the files of one filesystem grow
 // by no more than it has above the reserve. When that is less than the
 // promises, metadata comes first (it has no queue to fall back on), then the
-// volumes' data, each in proportion; what is promised stays in the potential
-// size all the same, because the volumes exist.
+// volumes' data, each in proportion. Unfunded promises are not capacity.
 func Plan(pools []Pool, filesystems map[string]Filesystem) map[string]Budget {
 	out := make(map[string]Budget, len(pools))
 
@@ -201,7 +198,7 @@ func Plan(pools []Pool, filesystems map[string]Filesystem) map[string]Budget {
 				Service:            service[j],
 				Share:              share,
 				Growth:             serviceGrant[j] + obligationGrant[j] + share,
-				PotentialDataBytes: p.DataBytes + obligation[j] + share,
+				PotentialDataBytes: p.DataBytes + obligationGrant[j] + share,
 			}
 		}
 	}

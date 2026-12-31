@@ -17,7 +17,11 @@ limitations under the License.
 package monitoring
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
+	"math/big"
+	"math/bits"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,8 +31,10 @@ import (
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/deckhouse/sds-common-lib/logger"
 	"github.com/deckhouse/sds-node-configurator/api/v1alpha1"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 )
 
 const (
@@ -343,6 +349,38 @@ var (
 		Help:      "1 while an LVM command that changes something (lvcreate, vgextend and so on) and did not finish within CMD_DEADLINE_DURATION is still running on the node, 0 otherwise; while it is 1 the agent changes nothing else in the same Volume Group or on the same device.",
 	}, []string{"node", "command"})
 
+	// The lvm the agent runs. It is the one the module puts on the node, on a
+	// node with LVM of its own as well, and its version is otherwise known only
+	// to whoever looks into the module's build.
+	lvmInfo = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "lvm_info",
+		Help:      "1 for the version of the lvm the agent runs on the node, as `lvm version` prints it on its \"LVM version:\" line, e.g. 2.03.42(2); the agent runs the lvm the module puts in /var/lib/deckhouse/sds/bin, whether or not the node has LVM of its own. No series until the agent has read the version.",
+	}, []string{"node", "version"})
+
+	// A publisher of the thin pool measurement pass that does not hold
+	// readiness (thinpoolusage.ReadinessNeutral) fails without failing the pass: the
+	// agent stays ready, so this counter and the warning logged with it are
+	// where such a failure shows. The publisher label is the name the publisher
+	// reports; metadata_extender is the only one.
+	thinPoolPassPublisherErrorsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "thin_pool_pass_publisher_errors_total",
+		Help:      "Number of thin pool measurement passes in which a publisher that does not hold agent readiness failed; the pass completed regardless. publisher=metadata_extender: the agent could not list the LVMVolumeGroups or compute a thin pool status for the metadata budgets and extensions of the pass; the metadata budget series keep their previous values.",
+	}, []string{"node", "publisher"})
+
+	thinPoolsUnreadable = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "thin_pools_unreadable",
+		Help:      "Number of managed thin pools the last measurement pass did not measure: LVM reports the pool, its data or metadata volume suspended, or, while the pool has no device of its own, one of its thin volumes suspended; the pool needing a check; the pool partial, a physical volume of its Volume Group missing; or figures that cannot be read.",
+	}, []string{"node"})
+
+	lvmCommandsOutstanding = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "lvm_commands_outstanding",
+		Help:      "Number of unfinished logical-volume commands by LVM subcommand, including processes left running after their caller's deadline; a command key remains occupied until its process exits.",
+	}, []string{"node", "command"})
+
 	lvmVolumeGroupImportRefusedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "lvm_volume_group_import_refused_total",
@@ -380,7 +418,60 @@ var (
 	}, []string{"node", "reason"})
 )
 
+// thinPoolWriteStopped says why the kernel fails writes to a thin pool, one
+// series per cause: out_of_metadata_space (read-only mode without needs_check:
+// writes that need a new chunk or go to a chunk shared with a snapshot fail,
+// and reads and writes to a chunk the volume alone maps pass; the kernel puts
+// a pool in this mode when its metadata is full, but the mode does not prove
+// it: a pool whose device-mapper table sets read_only reports it with the
+// metadata not full), needs_check (the metadata needs a repair) and fail (LVM reports the
+// pool failed: the kernel has failed the pool, or the kernel status of the
+// pool cannot be read, which LVM reports the same way and which need not fail
+// writes). A pool the pass measured, and one LVM reports failed or as needing
+// a check, which the pass does not measure, have the series; a pool the pass
+// could not read otherwise, or an inactive one, has none.
+var thinPoolWriteStopped = prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: namespace, Name: "thin_pool_write_stopped", Help: "1 when LVM reports a thin pool in a state in which the kernel fails writes to it, for the cause, 0 otherwise: out_of_metadata_space (read-only mode without needs_check: writes that need a new chunk or go to a chunk shared with a snapshot fail, and reads and writes to a chunk the volume alone maps pass; the kernel puts a pool in this mode when its metadata is full, but the mode does not prove it: a pool whose device-mapper table sets read_only reports it with the metadata not full), needs_check (the metadata needs a repair) or fail (LVM reports the pool failed, both when the kernel failed it and when the kernel status of the pool cannot be read, which need not fail writes). Published for a measured pool, and for a pool LVM reports failed or as needing a check, which the pass does not measure."}, []string{"node", "volume_group", "thin_pool", "cause"})
+
+// thinPoolMetadataVerdictCritical is 1 while the metadata verdict of a pool is
+// CriticalNotExtendable, and 0 while it is Normal: the verdict of its row of
+// status.thinPools as the agent computes it on a pass, or, for a pool the
+// agent does not find in lvs, after a restart above all, the verdict published
+// in the status. A pool no measurement judges again — one the agent cannot
+// measure, and one it measured from 80% occupied on a listing of the group
+// that predates a command of the MetadataExtender — keeps a CriticalNotExtendable published for it
+// until a measurement judges it again; a pool with any other verdict it
+// cannot judge, Unknown, has no series (MetadataExtender.Publish).
+var thinPoolMetadataVerdictCritical = prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: namespace, Name: "thin_pool_metadata_verdict_critical", Help: "1 when the thin pool metadata are at least 80% occupied and cannot be extended by an extent (CriticalNotExtendable), 0 when they are Normal: the metadataVerdict the agent publishes for the pool. A CriticalNotExtendable stays while no measurement judges the pool again: the agent cannot measure it, or measures it at least 80% occupied before the free space of its Volume Group is read again after a metadata step for the occupancy or for a snapshot. No series while the verdict is Unknown."}, []string{"node", "volume_group", "thin_pool"})
+
+// Causes of thinPoolWriteStopped.
+const (
+	WriteStoppedOutOfMetadataSpace = "out_of_metadata_space"
+	WriteStoppedNeedsCheck         = "needs_check"
+	WriteStoppedFail               = "fail"
+)
+
+var writeStoppedCauses = []string{WriteStoppedOutOfMetadataSpace, WriteStoppedNeedsCheck, WriteStoppedFail}
+
+var thinPoolMetadataRequired = prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: namespace, Name: "thin_pool_metadata_required_bytes", Help: "Unclamped metadata bytes required to cover the effective allocation limit."}, []string{"node", "volume_group", "thin_pool"})
+var thinPoolMetadataDeficit = prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: namespace, Name: "thin_pool_metadata_deficit_bytes", Help: "Metadata bytes missing below what the allocations require while no step covers them, by cause: lvm_limit (whole extents below the LVM limit cannot reach the requirement), below_threshold (the metadata were measured less than 50% occupied, so no step is due), vg_free (no room for the step that is due or, for a pool not measured, for a step whose need is not known)."}, []string{"node", "volume_group", "thin_pool", "reason"})
+
+// Causes of thinPoolMetadataDeficit, judged in this order: the requirement is
+// out of reach of whole extents below the LVM limit, whatever room the Volume
+// Group has (lvm_limit); the metadata were measured less than 50% occupied, so
+// no step is due, whatever room the Volume Group has (below_threshold); the
+// Volume Group has no room for the step that is due or, for a pool not
+// measured, for a step whose need is not known (vg_free).
+const (
+	MetadataDeficitVGFree         = "vg_free"
+	MetadataDeficitLVMLimit       = "lvm_limit"
+	MetadataDeficitBelowThreshold = "below_threshold"
+)
+
+var metadataDeficitReasons = []string{MetadataDeficitVGFree, MetadataDeficitLVMLimit, MetadataDeficitBelowThreshold}
+var thinPoolMetadataExtensions = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: namespace, Name: "thin_pool_metadata_extensions_total", Help: "Thin pool metadata extension attempts by observed result."}, []string{"node", "volume_group", "thin_pool", "result"})
+
 func init() {
+	metrics.Registry.MustRegister(thinPoolMetadataRequired, thinPoolMetadataDeficit, thinPoolMetadataExtensions, thinPoolMetadataVerdictCritical, thinPoolWriteStopped)
 	metrics.Registry.MustRegister(unreferencedVolumes, unreferencedVolumeSize)
 	metrics.Registry.MustRegister(reconcilesCountTotal)
 	metrics.Registry.MustRegister(reconcileDuration)
@@ -427,6 +518,10 @@ func init() {
 	metrics.Registry.MustRegister(unreadableMultipathMaps)
 	metrics.Registry.MustRegister(lvmScansAbandonedTotal)
 	metrics.Registry.MustRegister(lvmScansOutstanding)
+	metrics.Registry.MustRegister(lvmCommandsOutstanding)
+	metrics.Registry.MustRegister(lvmInfo)
+	metrics.Registry.MustRegister(thinPoolsUnreadable)
+	metrics.Registry.MustRegister(thinPoolPassPublisherErrorsTotal)
 	metrics.Registry.MustRegister(lvmChangesOutstanding)
 	metrics.Registry.MustRegister(foreignLoopUdevEventsSkippedTotal)
 }
@@ -436,18 +531,21 @@ type Metrics struct {
 	c    clock.Clock
 
 	// State for tracking previous metrics to cleanup stale ones
-	mu                   sync.Mutex
+	mu                sync.Mutex
+	previousVGs       map[string]bool
+	previousThinPools map[string]bool
+	previousLVs       map[string]bool
+	previousLVGVGs    map[string]bool
+	previousLVGTPs    map[string]bool
+	previousFileDevs  map[string]bool
+	previousFileDirs  map[string]bool
+	// Series of the last measurement pass, apart from the LVM scan's.
+	scanVolumes          map[string]bool
+	passPools            map[string]bool
+	passVolumes          map[string]bool
+	passStopped          map[thinpoolusage.PoolKey]bool
 	previousUnreferenced map[VolumeLocation]VolumeTotals
-	previousVGs          map[string]bool
-	previousThinPools    map[string]bool
-	previousLVs          map[string]bool
-	previousLVGVGs       map[string]bool
-	previousLVGTPs       map[string]bool
-	// previousSizeLimits are the OnDemand file devices whose sizeLimit was
-	// published last time.
-	previousSizeLimits map[[2]string]bool
-	previousFileDevs   map[string]bool
-	previousFileDirs   map[string]bool
+	previousSizeLimits   map[[2]string]bool
 	// Reasons SetBlockDevicesMissing has published for this node, so a reason
 	// that no longer occurs drops to zero instead of keeping its last count.
 	missingReasons map[string]struct{}
@@ -770,6 +868,9 @@ func (m *Metrics) UpdateLVMMetrics(vgs []internal.VGData, lvs []internal.LVData,
 
 	// Update metrics for thin pools and logical volumes
 	currentThinPools := make(map[string]bool)
+	if m.passVolumes == nil {
+		m.scanVolumes = map[string]bool{}
+	}
 	currentLVs := make(map[string]bool)
 
 	for _, lv := range lvs {
@@ -793,7 +894,10 @@ func (m *Metrics) UpdateLVMMetrics(vgs []internal.VGData, lvs []internal.LVData,
 			sizeBytes := float64(lv.LVSize.Value())
 			m.LVMThinPoolSizeBytes(lv.VGName, lv.LVName).Set(sizeBytes)
 
-			// Calculate and update used bytes and percent
+			// Once the first measurement pass has run, it owns occupancy.
+			if m.passPools != nil {
+				continue
+			}
 			var usedBytes float64
 			var usedPercent float64
 			dataKnown := false
@@ -847,7 +951,12 @@ func (m *Metrics) UpdateLVMMetrics(vgs []internal.VGData, lvs []internal.LVData,
 			sizeBytes := float64(lv.LVSize.Value())
 			m.LVMLogicalVolumeSizeBytes(lv.VGName, lv.LVName).Set(sizeBytes)
 
-			// Calculate and update used bytes and percent
+			if isThinVolume(lv) {
+				if m.passVolumes != nil {
+					continue
+				}
+				m.scanVolumes[lv.VGName+"\x00"+lv.LVName] = true
+			}
 			var usedBytes float64
 			var usedPercent float64
 			usedKnown := false
@@ -1133,4 +1242,329 @@ func (m *Metrics) UpdateFileDeviceMetrics(lvgs map[string]v1alpha1.LVMVolumeGrou
 		}
 	}
 	m.previousFileDirs = currentDirs
+}
+
+// LVMCommandsOutstanding counts running non-scan commands, across all keys of a subcommand.
+func (m *Metrics) LVMCommandsOutstanding(command string) prometheus.Gauge {
+	return lvmCommandsOutstanding.WithLabelValues(m.node, command)
+}
+
+// SetLVMVersion publishes version as the version of the lvm the agent runs on
+// the node, in place of any version published before.
+func (m *Metrics) SetLVMVersion(version string) {
+	lvmInfo.DeletePartialMatch(prometheus.Labels{"node": m.node})
+	lvmInfo.WithLabelValues(m.node, version).Set(1)
+}
+
+func (m *Metrics) SetThinPoolsUnreadable(count int) {
+	thinPoolsUnreadable.WithLabelValues(m.node).Set(float64(count))
+}
+
+// ThinPoolPassNeutralErrors returns the thinpoolusage.Sampler.OnNeutralError of the
+// thin pool measurement pass: it logs the error of a publisher that does not
+// hold readiness and counts it in
+// sds_node_configurator_thin_pool_pass_publisher_errors_total by publisher.
+func (m *Metrics) ThinPoolPassNeutralErrors(log logger.Logger) func(publisher string, err error) {
+	return func(publisher string, err error) {
+		log.Warn("a thin pool measurement pass publisher that does not hold readiness failed; the pass completed", logger.Err(err), slog.String("publisher", publisher))
+		thinPoolPassPublisherErrorsTotal.WithLabelValues(m.node, publisher).Inc()
+	}
+}
+
+// DeleteThinPoolMetadataBudget removes the series of one pool.
+func (m *Metrics) DeleteThinPoolMetadataBudget(vg, pool string) {
+	thinPoolMetadataExtensions.DeletePartialMatch(prometheus.Labels{"node": m.node, "volume_group": vg, "thin_pool": pool})
+	thinPoolMetadataRequired.DeleteLabelValues(m.node, vg, pool)
+	thinPoolMetadataVerdictCritical.DeleteLabelValues(m.node, vg, pool)
+	for _, reason := range metadataDeficitReasons {
+		thinPoolMetadataDeficit.DeleteLabelValues(m.node, vg, pool, reason)
+	}
+}
+
+// DeleteThinPoolMetadataRequirement removes the requirement and deficit
+// series of one pool, leaving its verdict series: a pool whose budget cannot
+// be computed keeps its verdict.
+func (m *Metrics) DeleteThinPoolMetadataRequirement(vg, pool string) {
+	thinPoolMetadataRequired.DeleteLabelValues(m.node, vg, pool)
+	for _, reason := range metadataDeficitReasons {
+		thinPoolMetadataDeficit.DeleteLabelValues(m.node, vg, pool, reason)
+	}
+}
+
+// ResetThinPoolMetadataBudgets removes every metadata budget series of the node.
+func (m *Metrics) ResetThinPoolMetadataBudgets() {
+	thinPoolMetadataExtensions.DeletePartialMatch(prometheus.Labels{"node": m.node})
+	thinPoolMetadataRequired.DeletePartialMatch(prometheus.Labels{"node": m.node})
+	thinPoolMetadataDeficit.DeletePartialMatch(prometheus.Labels{"node": m.node})
+	thinPoolMetadataVerdictCritical.DeletePartialMatch(prometheus.Labels{"node": m.node})
+}
+
+// SetThinPoolMetadataBudget publishes what the metadata of a pool require
+// and, for the cause of their deficit (one of the MetadataDeficit reasons,
+// "" for none), how many bytes they miss; the series of the other causes are
+// 0, so a changed cause leaves no series of the previous one behind.
+func (m *Metrics) SetThinPoolMetadataBudget(vg, pool string, required *big.Int, cause string, metadata int64) {
+	value, _ := new(big.Float).SetInt(required).Float64()
+	thinPoolMetadataRequired.WithLabelValues(m.node, vg, pool).Set(value)
+	for _, reason := range metadataDeficitReasons {
+		missing := float64(0)
+		if reason == cause {
+			raw := new(big.Int).Sub(new(big.Int).Set(required), big.NewInt(metadata))
+			if raw.Sign() > 0 {
+				missing, _ = new(big.Float).SetInt(raw).Float64()
+			}
+		}
+		thinPoolMetadataDeficit.WithLabelValues(m.node, vg, pool, reason).Set(missing)
+	}
+}
+
+func (m *Metrics) ThinPoolMetadataExtension(vg, pool, result string) {
+	thinPoolMetadataExtensions.WithLabelValues(m.node, vg, pool, result).Inc()
+}
+
+// DeleteThinPoolMetadataVerdictCritical removes the verdict series of one
+// pool, leaving the rest of its budget series.
+func (m *Metrics) DeleteThinPoolMetadataVerdictCritical(vg, pool string) {
+	thinPoolMetadataVerdictCritical.DeleteLabelValues(m.node, vg, pool)
+}
+
+// SetThinPoolMetadataVerdictCritical publishes whether the metadata verdict of
+// a pool, as MetadataExtender.Publish gathers it, is CriticalNotExtendable.
+// DeleteThinPoolMetadataVerdictCritical and DeleteThinPoolMetadataBudget
+// remove it.
+func (m *Metrics) SetThinPoolMetadataVerdictCritical(vg, pool string, critical bool) {
+	value := float64(0)
+	if critical {
+		value = 1
+	}
+	thinPoolMetadataVerdictCritical.WithLabelValues(m.node, vg, pool).Set(value)
+}
+
+// PoolOccupancy is the occupancy of a thin pool as the status of its
+// LVMVolumeGroup records it: usedSize of actualSize, and metadataUsedSize of
+// metadataSize.
+type PoolOccupancy struct {
+	UsedBytes, SizeBytes                 uint64
+	MetadataUsedBytes, MetadataSizeBytes uint64
+}
+
+// PassPublisher publishes the occupancy figures and write-stop causes of every
+// measurement pass. It never fails the pass.
+type PassPublisher struct {
+	Metrics *Metrics
+	// Recorded returns the occupancy the LVMVolumeGroup statuses of the node
+	// record for their thin pools, keyed by Volume Group and pool; a pool the
+	// statuses hold no metadataUsedSize for is left out, and a failed read
+	// returns none. It is called only for a pass with a pool that the pass
+	// cannot measure and that has no series in this process; nil leaves such
+	// a pool without series. See UpdateThinPoolPass.
+	Recorded func(context.Context) map[thinpoolusage.PoolKey]PoolOccupancy
+}
+
+func (p PassPublisher) Publish(ctx context.Context, pass thinpoolusage.Pass) error {
+	var recorded map[thinpoolusage.PoolKey]PoolOccupancy
+	if p.Recorded != nil && p.Metrics.awaitsRecorded(pass) {
+		recorded = p.Recorded(ctx)
+	}
+	p.Metrics.UpdateThinPoolPass(pass, recorded)
+	return nil
+}
+
+// measurable tells whether a pass measured the occupancy of a pool: the pool is
+// active, the pass read it, it has not failed, and it reports its totals.
+func measurable(pool thinpoolusage.Pool) bool {
+	st := pool.Status
+	return pool.Active && pool.Error == "" && !st.Failed() && st.DataTotalBytes != 0 && st.MetadataTotalBytes != 0
+}
+
+// awaitsRecorded tells whether the pass has a pool it cannot measure and that
+// has no occupancy series in this process.
+func (m *Metrics) awaitsRecorded(pass thinpoolusage.Pass) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key, pool := range pass.Pools {
+		if !measurable(pool) && !m.passPools[key.VG+"\x00"+key.Pool] {
+			return true
+		}
+	}
+	return false
+}
+
+// UpdateThinPoolPass publishes the occupancy of thin pools and thin volumes from
+// a measurement pass. The percentages are the ones LVM prints; the bytes are
+// the upper bounds the pass takes from them (thinpoolusage.PoolStatus), of a
+// volume no more than its size.
+//
+// A pool the pass lists but does not measure — it is suspended or needs a
+// check, the pool is inactive or failed, or its figures cannot be read — keeps
+// the occupancy series of its last measurement, and so do those of its volumes
+// LVM still lists in it: a pool near full that turns unmeasured is still near
+// full, and the alerts on its occupancy must not go out over that; for an
+// unmeasured pool ThinPoolsUnreadable tells that the figures are not fresh. The
+// series go when the pool is gone from the pass, which lists the thin pools the
+// LVM scan reports in the Volume Groups of the LVMVolumeGroups of the node: the
+// pool, its Volume Group or its LVMVolumeGroup was removed. A volume goes when
+// LVM no longer lists it in its pool. An inactive or unmeasured volume of a
+// measured pool has no series.
+//
+// The held figures live in this process. A pool the pass cannot measure and
+// that has no series in it — after a restart of the agent, or once it is back
+// in the pass — takes the series of the pool from recorded, the occupancy its
+// LVMVolumeGroup status keeps from the last measurement the status recorded,
+// which need not be the last one taken, its percentages of the sizes of the
+// status (heldPercent), and holds them from then on like
+// measured ones; the first measurement replaces them. A pool
+// recorded holds nothing for, never measured, has no series. Recorded does not
+// restore the series of its volumes: after a restart they have no series until
+// the pool is measured, and the alerts on them, which read the last value over
+// 10 minutes, hold the last one scraped for that long. Nor is the metadata
+// verdict of the pool its concern: MetadataExtender publishes its series from
+// the row of the pool in the status, which keeps a CriticalNotExtendable
+// published for a pool without a measurement and holds Unknown otherwise.
+//
+// The write-stop causes are published for every pool the pass measured, and
+// for a pool LVM reports failed or as needing a check, which the pass does not
+// measure.
+func (m *Metrics) UpdateThinPoolPass(pass thinpoolusage.Pass, recorded map[thinpoolusage.PoolKey]PoolOccupancy) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// Retire startup observations even if a pool or a volume has
+	// disappeared between the first scan and the first measurement.
+	if m.passPools == nil {
+		for key := range m.previousThinPools {
+			parts := strings.SplitN(key, ":", 3)
+			if len(parts) == 3 {
+				lvmThinPoolUsedBytes.DeleteLabelValues(parts...)
+				lvmThinPoolUsedPercent.DeleteLabelValues(parts...)
+				lvmThinPoolMetadataUsedPercent.DeleteLabelValues(parts...)
+			}
+		}
+		m.passVolumes = m.scanVolumes
+		m.scanVolumes = nil
+	}
+	pools, volumes := map[string]bool{}, map[string]bool{}
+	for key, pool := range pass.Pools {
+		read := pool.Active && (pool.Error == "" || pool.Status.NeedsCheck)
+		for _, cause := range writeStoppedCauses {
+			if !read {
+				thinPoolWriteStopped.DeleteLabelValues(m.node, key.VG, key.Pool, cause)
+				continue
+			}
+			stopped := false
+			switch cause {
+			case WriteStoppedOutOfMetadataSpace:
+				stopped = pool.Status.Mode == "ro" && !pool.Status.NeedsCheck
+			case WriteStoppedNeedsCheck:
+				stopped = pool.Status.NeedsCheck
+			case WriteStoppedFail:
+				stopped = pool.Status.Failed()
+			}
+			value := float64(0)
+			if stopped {
+				value = 1
+			}
+			thinPoolWriteStopped.WithLabelValues(m.node, key.VG, key.Pool, cause).Set(value)
+		}
+		st := pool.Status
+		if !measurable(pool) {
+			// Held at the last measurement, the pool's and its volumes'.
+			if m.passPools[key.VG+"\x00"+key.Pool] {
+				pools[key.VG+"\x00"+key.Pool] = true
+				for name := range pool.Volumes {
+					if m.passVolumes[key.VG+"\x00"+name] {
+						volumes[key.VG+"\x00"+name] = true
+					}
+				}
+				continue
+			}
+			// Or at the one the LVMVolumeGroup status keeps, the pool's alone.
+			if rec, ok := recorded[key]; ok && rec.SizeBytes > 0 && rec.MetadataSizeBytes > 0 {
+				pools[key.VG+"\x00"+key.Pool] = true
+				m.LVMThinPoolUsedBytes(key.VG, key.Pool).Set(float64(rec.UsedBytes))
+				m.LVMThinPoolUsedPercent(key.VG, key.Pool).Set(heldPercent(rec.UsedBytes, rec.SizeBytes))
+				m.LVMThinPoolMetadataUsedPercent(key.VG, key.Pool).Set(heldPercent(rec.MetadataUsedBytes, thinpoolusage.MetadataCroppedCapacity(rec.MetadataSizeBytes)))
+			}
+			continue
+		}
+		pools[key.VG+"\x00"+key.Pool] = true
+		m.LVMThinPoolUsedBytes(key.VG, key.Pool).Set(float64(st.DataUsedBytes))
+		m.LVMThinPoolUsedPercent(key.VG, key.Pool).Set(printed(st.DataPercent))
+		m.LVMThinPoolMetadataUsedPercent(key.VG, key.Pool).Set(printed(st.MetadataPercent))
+		for name, volume := range pool.Volumes {
+			if volume.UsedBytes == nil {
+				continue
+			}
+			volumes[key.VG+"\x00"+name] = true
+			// The kernel counts the last chunk of the volume whole, past its
+			// end when its size is not a multiple of the chunk; that part is
+			// the pool's, and the bytes of the volume stop at its size. The
+			// percentage is the one LVM prints, of the size rounded up to
+			// whole chunks.
+			usedBytes := *volume.UsedBytes
+			if size := volume.LV.LVSize.Value(); size > 0 {
+				usedBytes = min(usedBytes, uint64(size))
+			}
+			m.LVMLogicalVolumeUsedBytes(key.VG, name).Set(float64(usedBytes))
+			m.LVMLogicalVolumeUsedPercent(key.VG, name).Set(printed(volume.Percent))
+		}
+	}
+	for key := range m.passPools {
+		if !pools[key] {
+			vg, pool, _ := strings.Cut(key, "\x00")
+			lvmThinPoolUsedBytes.DeleteLabelValues(m.node, vg, pool)
+			lvmThinPoolUsedPercent.DeleteLabelValues(m.node, vg, pool)
+			lvmThinPoolMetadataUsedPercent.DeleteLabelValues(m.node, vg, pool)
+		}
+	}
+	for key := range m.passVolumes {
+		if !volumes[key] {
+			vg, lv, _ := strings.Cut(key, "\x00")
+			lvmLogicalVolumeUsedBytes.DeleteLabelValues(m.node, vg, lv)
+			lvmLogicalVolumeUsedPercent.DeleteLabelValues(m.node, vg, lv)
+		}
+	}
+	for key := range m.passStopped {
+		if _, ok := pass.Pools[key]; !ok {
+			for _, cause := range writeStoppedCauses {
+				thinPoolWriteStopped.DeleteLabelValues(m.node, key.VG, key.Pool, cause)
+			}
+		}
+	}
+	m.passStopped = make(map[thinpoolusage.PoolKey]bool, len(pass.Pools))
+	for key := range pass.Pools {
+		m.passStopped[key] = true
+	}
+	m.passPools, m.passVolumes = pools, volumes
+}
+
+// heldPercent is the percentage an occupancy the status of a group keeps
+// (PoolOccupancy) is published at: used of total, rounded up to hundredths and
+// no more than 100. The occupancy the status keeps is at least the one of the
+// measurement it recorded, whose percentage LVM printed rounded to two
+// decimals; rounded up, its share of the total LVM printed it of is not below
+// the percentage printed. The total is the one the status has, actualSize and
+// metadataSize, which the agent publishes from its reads of LVM whether it
+// measures the pool or not. The metadata of a pool are taken against the
+// smaller of the capacities the kernel may address
+// (thinpoolusage.MetadataCroppedCapacity). The measurement the status recorded
+// is the last one whose write of the status the API server applied, which a
+// write that returned an error may have been.
+func heldPercent(used, total uint64) float64 {
+	if total == 0 {
+		return 0
+	}
+	hi, lo := bits.Mul64(used, 10000)
+	if hi >= total {
+		return 100
+	}
+	q, r := bits.Div64(hi, lo, total)
+	if r != 0 {
+		q++
+	}
+	return float64(min(q, 10000)) / 100
+}
+
+// printed is a percentage LVM printed, as a number.
+func printed(p thinpoolusage.Percent) float64 {
+	return float64(p) / 100
 }

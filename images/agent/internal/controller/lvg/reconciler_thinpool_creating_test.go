@@ -46,7 +46,7 @@ func droppedPoolsReconciler(t *testing.T, cached ...internal.LVData) (*Reconcile
 	return r, mc
 }
 
-func appliedCondition(t *testing.T, r *Reconciler, name string) *v1.Condition {
+func readAppliedCondition(t *testing.T, r *Reconciler, name string) *v1.Condition {
 	t.Helper()
 	got := &v1alpha1.LVMVolumeGroup{}
 	require.NoError(t, r.cl.Get(context.Background(), client.ObjectKey{Name: name}, got))
@@ -69,13 +69,20 @@ func TestThinPoolsDroppedRightAfterACreationWithNoUpdatePass(t *testing.T) {
 	require.NoError(t, r.cl.Create(ctx, lvg))
 
 	var node []internal.LVData
-	mc.EXPECT().CreateThinPool(gomock.Any(), thinPoolTestVG, gomock.Any(), gomock.Any()).Times(2).
-		DoAndReturn(func(name, vg string, _ int64, tag string) (string, error) {
-			node = append(node, thinPoolLV(vg, name, tag))
+	mc.EXPECT().GetVGLogicalVolumes(gomock.Any(), thinPoolTestVG).Times(2).DoAndReturn(func(context.Context, string) ([]internal.LVData, string, bytes.Buffer, error) {
+		return node, "lvs", bytes.Buffer{}, nil
+	})
+	mc.EXPECT().GetAllVGs(gomock.Any()).Times(2).Return([]internal.VGData{*r.sdsCache.FindVG(thinPoolTestVG)}, "vgs", bytes.Buffer{}, nil)
+	mc.EXPECT().CreateThinPool(gomock.Any(), gomock.Any(), thinPoolTestVG, lvg.Name, gomock.Any()).Times(2).
+		DoAndReturn(func(_ context.Context, name, vg, owner string, _ int64) (string, error) {
+			rows := createdThinPool(vg, name)
+			rows[0].LvTags = declaredThinPoolTag(owner)
+			node = append(node, rows...)
 			return "lvcreate", nil
 		})
-	failed, err := r.createThinPools(ctx, lvg, resource.MustParse("10Gi"), resource.MustParse("4Mi"))
+	unplaced, failed, err := r.createThinPools(ctx, lvg, internal.VGData{VGName: thinPoolTestVG, VGSize: resource.MustParse("10Gi"), VGFree: resource.MustParse("10Gi")}, resource.MustParse("4Mi"))
 	require.NoError(t, err)
+	require.Empty(t, unplaced)
 	require.Empty(t, failed)
 	node = append(node, thinLV(thinPoolTestVG, "pvc-1", "busy"))
 
@@ -88,14 +95,14 @@ func TestThinPoolsDroppedRightAfterACreationWithNoUpdatePass(t *testing.T) {
 	dropped.Spec.ThinPools = nil
 	require.True(t, r.shouldLVGWatcherReconcileUpdateEvent(described, dropped))
 
-	mc.EXPECT().ScanVGLVs(gomock.Any(), thinPoolTestVG).Return(node, "lvs", bytes.Buffer{}, nil)
+	mc.EXPECT().GetVGLogicalVolumes(gomock.Any(), thinPoolTestVG).Return(node, "lvs", bytes.Buffer{}, nil)
 	mc.EXPECT().RemoveEmptyThinPool(gomock.Any(), thinPoolTestVG, "empty").Return(true, "lvremove", nil)
 
 	requeueAfter, err := r.runEventReconcile(ctx, dropped, nil)
 	require.NoError(t, err)
 	assert.Positive(t, requeueAfter)
 
-	cond := appliedCondition(t, r, lvg.Name)
+	cond := readAppliedCondition(t, r, lvg.Name)
 	require.NotNil(t, cond)
 	assert.Equal(t, internal.ReasonThinPoolHasVolumes, cond.Reason)
 	assert.Contains(t, cond.Message, "thin pool busy")
@@ -108,7 +115,7 @@ func TestThinPoolsAreNotReportedAppliedWhenTheNodeCannotBeRead(t *testing.T) {
 	lvg := thinPoolLVG()
 	lvg.Status.VGUuid = "vg-uuid"
 	require.NoError(t, r.cl.Create(ctx, lvg))
-	mc.EXPECT().ScanVGLVs(gomock.Any(), thinPoolTestVG).
+	mc.EXPECT().GetVGLogicalVolumes(gomock.Any(), thinPoolTestVG).
 		DoAndReturn(func(ctx context.Context, _ string) ([]internal.LVData, string, bytes.Buffer, error) {
 			_, bounded := ctx.Deadline()
 			assert.True(t, bounded, "a hung lvs would hold the only worker of the controller")
@@ -119,7 +126,7 @@ func TestThinPoolsAreNotReportedAppliedWhenTheNodeCannotBeRead(t *testing.T) {
 	require.NoError(t, err)
 	assert.Positive(t, requeueAfter)
 
-	cond := appliedCondition(t, r, lvg.Name)
+	cond := readAppliedCondition(t, r, lvg.Name)
 	require.NotNil(t, cond)
 	assert.Equal(t, v1.ConditionFalse, cond.Status)
 	assert.Equal(t, internal.ReasonThinPoolReconcileFailed, cond.Reason)
@@ -134,14 +141,15 @@ func TestUntaggedThinPoolsOfAnEarlierVersion(t *testing.T) {
 	lvg := thinPoolLVG("declared")
 	lvg.Status.VGUuid = "vg-uuid"
 	require.NoError(t, r.cl.Create(ctx, lvg))
-	mc.EXPECT().ScanVGLVs(gomock.Any(), thinPoolTestVG).Return([]internal.LVData{
+	mc.EXPECT().GetVGLogicalVolumes(gomock.Any(), thinPoolTestVG).Return([]internal.LVData{
 		thinPoolLV(thinPoolTestVG, "declared", ""),
 		thinPoolLV(thinPoolTestVG, "dropped-earlier", ""),
 	}, "lvs", bytes.Buffer{}, nil)
+	mc.EXPECT().GetAllVGs(gomock.Any()).Return([]internal.VGData{*r.sdsCache.FindVG(thinPoolTestVG)}, "vgs", bytes.Buffer{}, nil)
 	mc.EXPECT().LVChangeAddTag(gomock.Any(), thinPoolTestVG, "declared", declaredThinPoolTag(lvg.Name)).Return("lvchange", nil)
 
 	requeueAfter, err := r.runEventReconcile(ctx, lvg, nil)
 	require.NoError(t, err)
 	assert.Zero(t, requeueAfter)
-	assert.Equal(t, internal.ReasonApplied, appliedCondition(t, r, lvg.Name).Reason)
+	assert.Equal(t, internal.ReasonApplied, readAppliedCondition(t, r, lvg.Name).Reason)
 }

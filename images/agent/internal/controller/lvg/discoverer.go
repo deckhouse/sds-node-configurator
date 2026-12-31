@@ -42,7 +42,6 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/controller"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/repository"
-	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolalloc"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
@@ -51,10 +50,11 @@ const DiscovererName = "lvm-volume-group-discover-controller"
 const missingPVName = "[unknown]"
 
 type Discoverer struct {
-	cl    client.Client
-	log   logger.Logger
-	lvgCl *repository.LVGClient
-	bdCl  *repository.BDClient
+	lvgCl      *repository.LVGClient
+	poolSource *PoolStatusSource
+	cl         client.Client
+	log        logger.Logger
+	bdCl       *repository.BDClient
 	// bdAPICl reads BlockDevices straight from the API server, bypassing the
 	// informer cache bdCl reads through. It is only used to re-read them when the
 	// cached list turned out not to describe a Volume Group's Physical Volumes
@@ -181,10 +181,6 @@ type DiscovererConfig struct {
 	// path its own validation will accept; see buildSpecFileDevicesFromCandidate.
 	// Empty means "no restriction", matching ReconcilerConfig.
 	FileDevicesDirectory string
-	// ThinPools are the agent's shared thin pool locks; through them the
-	// discoverer learns the potential sizes of OnDemand thin pools for
-	// status.thinPools[].potentialSize and availableSpace. Nil: none.
-	ThinPools *thinpoolalloc.Locks
 }
 
 // UncachedReader is a reader that does not go through the informer cache —
@@ -209,20 +205,28 @@ func NewDiscoverer(
 	metrics *monitoring.Metrics,
 	sdsCache *cache.Cache,
 	commands utils.Commands,
-	recorder conditions.EventRecorder,
+	lvgCl *repository.LVGClient,
 	cfg DiscovererConfig,
+	source *PoolStatusSource,
 ) *Discoverer {
+	if source == nil {
+		panic("the LVMVolumeGroup discoverer requires the source of the thin pool figures")
+	}
+	if lvgCl == nil {
+		lvgCl = repository.NewLVGClient(cl, bdAPIReader, log, metrics, cfg.NodeName, DiscovererName, nil)
+	}
 	return &Discoverer{
-		cl:       cl,
-		log:      log.Named(DiscovererName),
-		lvgCl:    repository.NewLVGClient(cl, bdAPIReader, log, metrics, cfg.NodeName, DiscovererName, recorder),
-		bdCl:     repository.NewBDClient(cl, metrics),
-		bdAPICl:  repository.NewBDClient(bdAPIReader, metrics),
-		metrics:  metrics,
-		sdsCache: sdsCache,
-		cfg:      cfg,
-		commands: commands,
-		resolver: utils.HostNsenterCanonicalResolver,
+		lvgCl:      lvgCl,
+		poolSource: source,
+		cl:         cl,
+		log:        log.Named(DiscovererName),
+		bdCl:       repository.NewBDClient(cl, metrics),
+		bdAPICl:    repository.NewBDClient(bdAPIReader, metrics),
+		metrics:    metrics,
+		sdsCache:   sdsCache,
+		cfg:        cfg,
+		commands:   commands,
+		resolver:   utils.HostNsenterCanonicalResolver,
 
 		refusedImports:  make(map[string]string),
 		unnamedPVPasses: make(map[string]int),
@@ -255,6 +259,12 @@ func (d *Discoverer) Discover(ctx context.Context) (controller.Result, error) {
 
 func (d *Discoverer) LVMVolumeGroupDiscoverReconcile(ctx context.Context) bool {
 	log := d.log
+	// The scan this pass runs over has refreshed the cache the figures
+	// publisher reads the topology from, so the publisher writes the rows of
+	// status.thinPools again, a pool LVM created or removed among them.
+	// Whatever this pass ends in: the rows follow the cache,
+	// not the LVMVolumeGroup objects this pass writes.
+	defer d.poolSource.wakeFigures()
 
 	reconcileStart := time.Now()
 	log.Info("starts the reconciliation")
@@ -274,7 +284,7 @@ func (d *Discoverer) LVMVolumeGroupDiscoverReconcile(ctx context.Context) bool {
 	if err != nil {
 		d.log.Error("unable to GetAPIBlockDevices", logger.Err(err))
 		for _, lvg := range currentLVMVGs {
-			err = d.lvgCl.UpdateLVGConditionIfNeeded(ctx, &lvg, metav1.ConditionFalse, internal.TypeVGReady, "NoBlockDevices", fmt.Sprintf("unable to get block devices resources, err: %s", err.Error()))
+			err = d.lvgCl.UpdateLVGConditionIfCurrent(ctx, &lvg, metav1.ConditionFalse, internal.TypeVGReady, "NoBlockDevices", fmt.Sprintf("unable to get block devices resources, err: %s", err.Error()))
 			if err != nil {
 				log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGReady, lvg.Name), logger.Err(err))
 			}
@@ -323,7 +333,7 @@ func (d *Discoverer) LVMVolumeGroupDiscoverReconcile(ctx context.Context) bool {
 		d.log.Error("unable to run GetLVMVolumeGroupCandidates", logger.Err(err))
 		for _, lvg := range filteredLVGs {
 			log.Trace(fmt.Sprintf("turn LVMVolumeGroup %s to non operational. LVG struct: %+v ", lvg.Name, lvg))
-			err = d.lvgCl.UpdateLVGConditionIfNeeded(ctx, &lvg, metav1.ConditionFalse, internal.TypeVGReady, "DataConfigurationFailed", fmt.Sprintf("unable to configure data, err: %s", err.Error()))
+			err = d.lvgCl.UpdateLVGConditionIfCurrent(ctx, &lvg, metav1.ConditionFalse, internal.TypeVGReady, "DataConfigurationFailed", fmt.Sprintf("unable to configure data, err: %s", err.Error()))
 			if err != nil {
 				log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGReady, lvg.Name), logger.Err(err))
 			}
@@ -378,7 +388,7 @@ func (d *Discoverer) LVMVolumeGroupDiscoverReconcile(ctx context.Context) bool {
 			if !dup {
 				continue
 			}
-			if updErr := d.lvgCl.UpdateLVGConditionIfNeeded(ctx, &lvg, metav1.ConditionFalse, internal.TypeVGReady, internal.ReasonScanFailed, duplicateVGMessage(lvg.Spec.ActualVGNameOnTheNode, uuids)); updErr != nil {
+			if updErr := d.lvgCl.UpdateLVGConditionIfCurrent(ctx, &lvg, metav1.ConditionFalse, internal.TypeVGReady, internal.ReasonScanFailed, duplicateVGMessage(lvg.Spec.ActualVGNameOnTheNode, uuids)); updErr != nil {
 				log.Error(fmt.Sprintf("unable to add VGReady=False condition for duplicate VG name to the LVMVolumeGroup %s", lvg.Name), logger.Err(updErr))
 				shouldRequeue = true
 			}
@@ -480,7 +490,7 @@ func (d *Discoverer) LVMVolumeGroupDiscoverReconcile(ctx context.Context) bool {
 			log.Trace(fmt.Sprintf("candidate: %+v", candidate))
 			log.Trace(fmt.Sprintf("lvg: %+v", lvg))
 
-			if !hasLVMVolumeGroupDiff(d.log, lvg, candidate, d.potentials()) {
+			if !hasLVMVolumeGroupDiff(d.log, lvg, candidate) {
 				log.Debug(fmt.Sprintf("no data to update for LVMVolumeGroup, name: \"%s\"", lvg.Name))
 				// The published verdict, not an unconditional True: a candidate with an
 				// unnamed PV reaches this branch on every pass once its status has settled,
@@ -488,8 +498,10 @@ func (d *Discoverer) LVMVolumeGroupDiscoverReconcile(ctx context.Context) bool {
 				// condition writes per pass, forever, saying opposite things. The status this
 				// branch found nothing to change in is a published one, written by an earlier
 				// pass of this same partial branch.
-				readyStatus, readyReason, readyMessage := vgReadyForPublishedStatus(candidate)
-				err = d.lvgCl.UpdateLVGConditionIfNeeded(ctx, &lvg, readyStatus, internal.TypeVGReady, readyReason, readyMessage)
+				err = d.updateVGReadyForCandidate(ctx, &lvg, candidate)
+				if waitingForThinPoolStatus(&lvg) {
+					shouldRequeue = true
+				}
 				if err != nil {
 					log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGReady, lvg.Name), logger.Err(err))
 					shouldRequeue = true
@@ -503,6 +515,10 @@ func (d *Discoverer) LVMVolumeGroupDiscoverReconcile(ctx context.Context) bool {
 					lvg.Name, d.cfg.VolumeGroupScanInterval.String()), logger.Err(err))
 				shouldRequeue = true
 				continue
+			}
+
+			if waitingForThinPoolStatus(&lvg) {
+				shouldRequeue = true
 			}
 
 			log.Info(fmt.Sprintf("updated LVMVolumeGroup, name: \"%s\"", lvg.Name))
@@ -661,15 +677,17 @@ func (d *Discoverer) LVMVolumeGroupDiscoverReconcile(ctx context.Context) bool {
 			// It went unnoticed while this branch was near-unreachable (a
 			// block-backed VG waits for its BlockDevices instead); automatic
 			// re-import of a file-backed VG makes it a normal path.
-			err = d.lvgCl.UpdateLVGConditionIfNeeded(ctx, createdLvg, metav1.ConditionTrue, internal.TypeVGConfigurationApplied, internal.ReasonApplied, "all configuration has been applied")
+			err = d.lvgCl.UpdateLVGConditionIfCurrent(ctx, createdLvg, metav1.ConditionTrue, internal.TypeVGConfigurationApplied, internal.ReasonApplied, "all configuration has been applied")
 			if err != nil {
 				log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, createdLvg.Name), logger.Err(err))
 				shouldRequeue = true
 				continue
 			}
 
-			readyStatus, readyReason, readyMessage := vgReadyForPublishedStatus(candidate)
-			err = d.lvgCl.UpdateLVGConditionIfNeeded(ctx, createdLvg, readyStatus, internal.TypeVGReady, readyReason, readyMessage)
+			err = d.updateVGReadyForCandidate(ctx, createdLvg, candidate)
+			if waitingForThinPoolStatus(createdLvg) {
+				shouldRequeue = true
+			}
 			if err != nil {
 				log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGReady, createdLvg.Name), logger.Err(err))
 				shouldRequeue = true
@@ -682,15 +700,13 @@ func (d *Discoverer) LVMVolumeGroupDiscoverReconcile(ctx context.Context) bool {
 
 	d.rememberState(refusedThisPass, unnamedPVPassesThisPass)
 
-	if shouldRequeue {
-		log.Warn(fmt.Sprintf("some problems have been occurred while iterating the lvmvolumegroup resources. Retry the reconcile in %s", d.cfg.VolumeGroupScanInterval.String()))
-		return true
-	}
-
 	log.Info("END discovery loop")
 	d.metrics.ReconcileDuration(DiscovererName).Observe(d.metrics.GetEstimatedTimeInSeconds(reconcileStart))
 	d.metrics.ReconcilesCountTotal(DiscovererName).Inc()
-	return false
+	if shouldRequeue {
+		log.Warn(fmt.Sprintf("some problems have been occurred while iterating the lvmvolumegroup resources. Retry the reconcile in %s", d.cfg.VolumeGroupScanInterval.String()))
+	}
+	return shouldRequeue
 }
 
 // publishLVGMetrics publishes the capacity gauges built from the LVMVolumeGroup
@@ -768,15 +784,17 @@ func (d *Discoverer) ReconcileUnhealthyLVMVolumeGroups(
 		}
 		// this means VG was actually created on the node before
 		if len(lvg.Status.VGUuid) > 0 {
-			messageBldr := strings.Builder{}
+			scanMessage := ""
+			missingVGMessage := ""
+			missingPools := make(map[string]string)
 			candidate, exist := candidateMap[lvg.Spec.ActualVGNameOnTheNode]
 			if !exist {
 				log.Warn(fmt.Sprintf("the LVMVolumeGroup %s misses its VG %s", lvg.Name, lvg.Spec.ActualVGNameOnTheNode))
+				missingVGMessage = fmt.Sprintf("Unable to find VG %s (it should be created with special tag %s)", lvg.Spec.ActualVGNameOnTheNode, internal.LVMTags[0])
 				if utils.VGTakenBack(&lvg, vgs) {
-					messageBldr.WriteString(utils.VGTakenBackMessage(&lvg))
-				} else {
-					fmt.Fprintf(&messageBldr, "Unable to find VG %s (it should be created with special tag %s). ", lvg.Spec.ActualVGNameOnTheNode, internal.LVMTags[0])
+					missingVGMessage = utils.VGTakenBackMessage(&lvg)
 				}
+				scanMessage = appendPoolMessage(scanMessage, missingVGMessage)
 			} else if candidate.Partial {
 				// The partial VG path also marks unreported pools unavailable.
 				continue
@@ -787,9 +805,9 @@ func (d *Discoverer) ReconcileUnhealthyLVMVolumeGroups(
 				log.Warn(fmt.Sprintf("the Physical Volumes of the BlockDevices %s are no longer in VG %s, the status of the LVMVolumeGroup %s is updated from the node", strings.Join(lost, ", "), candidate.ActualVGNameOnTheNode, lvg.Name))
 			} else {
 				// candidate exists, check thin pools
-				candidateTPs := make(map[string]internal.LVMVGStatusThinPool, len(candidate.StatusThinPools))
+				candidateTPs := make(map[string]internal.ThinPoolInput, len(candidate.StatusThinPools))
 				for _, tp := range candidate.StatusThinPools {
-					candidateTPs[tp.Name] = tp
+					candidateTPs[tp.LV.LVName] = tp
 				}
 
 				specTPs := make(map[string]struct{}, len(lvg.Spec.ThinPools))
@@ -798,33 +816,62 @@ func (d *Discoverer) ReconcileUnhealthyLVMVolumeGroups(
 				}
 
 				// take thin-pools from status instead of spec to prevent miss never-created ones
-				for i, statusTp := range lvg.Status.ThinPools {
+				for _, statusTp := range lvg.Status.ThinPools {
 					if candidateTp, exist := candidateTPs[statusTp.Name]; !exist {
 						// A pool dropped from spec.thinPools is removed from the node
 						// once it is empty, so its absence is the expected outcome.
 						// Reporting it would take the LVMVolumeGroup out of the
-						// reconcile, which is the only path that rewrites
-						// status.thinPools from the node.
+						// reconcile for an expected removal. FiguresPublisher drops
+						// the stale row from status.thinPools.
 						if _, inSpec := specTPs[statusTp.Name]; !inSpec {
 							continue
 						}
 						log.Warn(fmt.Sprintf("the LVMVolumeGroup %s misses its ThinPool %s", lvg.Name, statusTp.Name))
-						fmt.Fprintf(&messageBldr, "Unable to find ThinPool %s. ", statusTp.Name)
-						lvg.Status.ThinPools[i].Ready = false
+						missingPools[statusTp.Name] = fmt.Sprintf("Unable to find ThinPool %s", statusTp.Name)
+						scanMessage = appendPoolMessage(scanMessage, missingPools[statusTp.Name])
 					} else {
 						extentSize := extentSizeForThinPoolAlign(&lvg, nil)
 						vgTpDiff := candidate.VGSize.Value() - statusTp.ActualSize.Value()
 						isFullVG := vgTpDiff >= 0 && vgTpDiff <= extentSize.Value()
-						if !isFullVG && candidateTp.ActualSize.Value()+extentSize.Value() < statusTp.ActualSize.Value() {
-							log.Warn(fmt.Sprintf("the LVMVolumeGroup %s ThinPool %s size %s is less than status one %s", lvg.Name, statusTp.Name, candidateTp.ActualSize.String(), statusTp.ActualSize.String()))
-							fmt.Fprintf(&messageBldr, "ThinPool %s on the node has size %s which is less than status one %s. ", statusTp.Name, candidateTp.ActualSize.String(), statusTp.ActualSize.String())
+						if !isFullVG && candidateTp.LV.LVSize.Value()+extentSize.Value() < statusTp.ActualSize.Value() {
+							log.Warn(fmt.Sprintf("the LVMVolumeGroup %s ThinPool %s size %s is less than status one %s", lvg.Name, statusTp.Name, candidateTp.LV.LVSize.String(), statusTp.ActualSize.String()))
+							scanMessage = appendPoolMessage(scanMessage, fmt.Sprintf("ThinPool %s on the node has size %s which is less than status one %s", statusTp.Name, candidateTp.LV.LVSize.String(), statusTp.ActualSize.String()))
 						}
 					}
 				}
 			}
 
-			if messageBldr.Len() > 0 {
-				err = d.lvgCl.UpdateLVGConditionIfNeeded(ctx, &lvg, metav1.ConditionFalse, internal.TypeVGReady, internal.ReasonScanFailed, messageBldr.String())
+			if scanMessage != "" {
+				// Publish the failure and its pool flags together. Mutate the current
+				// rows by name so a conflict retry keeps newer figures and other fields.
+				_, err = d.lvgCl.UpdateLVGStatusIfCurrent(ctx, &lvg, func(fresh *v1alpha1.LVMVolumeGroup) {
+					for i := range fresh.Status.ThinPools {
+						pool := &fresh.Status.ThinPools[i]
+						message := missingVGMessage
+						if message == "" {
+							message = missingPools[pool.Name]
+							// A concurrent spec update may have made this absence expected.
+							if !slices.ContainsFunc(fresh.Spec.ThinPools, func(spec v1alpha1.LVMVolumeGroupThinPoolSpec) bool { return spec.Name == pool.Name }) {
+								continue
+							}
+						}
+						if message != "" {
+							pool.Ready = false
+							pool.Message = message
+							// Nothing measures a missing pool: a
+							// CriticalNotExtendable published for it stays
+							// until a measurement judges it again, as the
+							// figures publisher keeps it
+							// (thinPoolStatuses); any other verdict is
+							// Unknown.
+							if pool.MetadataVerdict != v1alpha1.ThinPoolMetadataVerdictCriticalNotExtendable {
+								pool.MetadataVerdict = v1alpha1.ThinPoolMetadataVerdictUnknown
+							}
+						}
+					}
+					conditions.Set(&fresh.Status.Conditions, metav1.Condition{Type: internal.TypeVGReady, Status: metav1.ConditionFalse,
+						ObservedGeneration: fresh.Generation, Reason: internal.ReasonScanFailed, Message: conditions.TruncateMessage(scanMessage)})
+				})
 				if err != nil {
 					log.Error(fmt.Sprintf("unable to update the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
 					return nil, err
@@ -943,7 +990,7 @@ func (d *Discoverer) GetLVMVolumeGroupCandidates(ctx context.Context, bds map[st
 	var lvIssues map[string]map[string]string
 	if lvErrs.Len() != 0 {
 		log.Warn("some errors have been occurred while executing lvs command")
-		lvIssues = d.sortThinPoolIssuesByVG(d.log, thinPools)
+		lvIssues = d.sortThinPoolIssuesByVG(ctx, d.log, thinPools)
 	}
 
 	// Sort PV,BlockDevices and LV by VG to fill needed information for LVMVolumeGroup resource further.
@@ -953,6 +1000,7 @@ func (d *Discoverer) GetLVMVolumeGroupCandidates(ctx context.Context, bds map[st
 	log.Trace(fmt.Sprintf("sorted BlockDevices: %+v", sortedBDs))
 	sortedThinPools := sortThinPoolsByVG(thinPools, vgWithTag)
 	sortedLVByThinPool := sortLVByThinPool(lvs)
+	d.poolSource.setIssues(lvIssues, vgWithTag)
 
 	for _, vg := range vgWithTag {
 		allocateSize := getVGAllocatedSize(vg)
@@ -978,7 +1026,7 @@ func (d *Discoverer) GetLVMVolumeGroupCandidates(ctx context.Context, bds map[st
 			AllocatedSize:         *resource.NewQuantity(allocateSize.Value(), resource.BinarySI),
 			Health:                health,
 			Message:               message,
-			StatusThinPools:       getStatusThinPools(d.log, sortedThinPools, sortedLVByThinPool, vg, lvIssues),
+			StatusThinPools:       poolInputs(sortedThinPools, sortedLVByThinPool, vg, lvIssues, lvs),
 			VGSize:                *resource.NewQuantity(vg.VGSize.Value(), resource.BinarySI),
 			VGFree:                *resource.NewQuantity(vg.VGFree.Value(), resource.BinarySI),
 			VGUUID:                vg.VGUUID,
@@ -1265,15 +1313,6 @@ func (d *Discoverer) CreateLVMVolumeGroupByCandidate(
 ) (lvmVolumeGroup *v1alpha1.LVMVolumeGroup, created bool, err error) {
 	log := d.log
 
-	thinPools, err := convertStatusThinPools(v1alpha1.LVMVolumeGroup{}, candidate.StatusThinPools)
-	if err != nil {
-		return nil, false, err
-	}
-	thinPools, err = withPotentials(thinPools, candidate.ActualVGNameOnTheNode, d.potentials())
-	if err != nil {
-		return nil, false, err
-	}
-
 	// Reconstruct spec.fileDevices from the backing files found on the node. The
 	// basename encodes the owning LVMVolumeGroup and the entry name, and the
 	// PV size gives the size, so a file-backed Volume Group can be re-adopted
@@ -1298,10 +1337,11 @@ func (d *Discoverer) CreateLVMVolumeGroupByCandidate(
 			Local:                 v1alpha1.LVMVolumeGroupLocalSpec{NodeName: d.cfg.NodeName},
 			FileDevices:           specFileDevices,
 		},
+		// No status.thinPools: the figures publisher writes them
+		// (FiguresPublisher), on the pass the discovery wakes.
 		Status: v1alpha1.LVMVolumeGroupStatus{
 			AllocatedSize: candidate.AllocatedSize,
 			Nodes:         convertLVMVGNodes(candidate.Nodes, candidate.FileDeviceNodes),
-			ThinPools:     thinPools,
 			VGSize:        candidate.VGSize,
 			VGUuid:        candidate.VGUUID,
 			VGFree:        candidate.VGFree,
@@ -1360,6 +1400,13 @@ func (d *Discoverer) UpdateLVMVolumeGroupByCandidate(
 	candidate internal.LVMVolumeGroupCandidate,
 ) error {
 	log := d.log
+	// The caller hands in the group it matched to the candidate by node and
+	// Volume Group, so this never holds; were it to, writing the spec of
+	// another group from this candidate must not pass for success.
+	if lvg.Spec.Local.NodeName != d.cfg.NodeName || lvg.Spec.ActualVGNameOnTheNode != candidate.ActualVGNameOnTheNode {
+		return fmt.Errorf("the LVMVolumeGroup %s (node %s, Volume Group %s) is not the one of the candidate (node %s, Volume Group %s)",
+			lvg.Name, lvg.Spec.Local.NodeName, lvg.Spec.ActualVGNameOnTheNode, d.cfg.NodeName, candidate.ActualVGNameOnTheNode)
+	}
 
 	// The one write to spec in this file, and it happens once: candidate.UnnamedPVs
 	// has to be empty for it, because BlockDevicesNames is built by the same match
@@ -1381,57 +1428,140 @@ func (d *Discoverer) UpdateLVMVolumeGroupByCandidate(
 	// Check if VG has some problems
 	if candidate.Health == internal.NonOperational {
 		log.Warn(fmt.Sprintf("candidate for LVMVolumeGroup %s has NonOperational health, message %s. Update the VGReady condition to False", lvg.Name, candidate.Message))
-		updErr := d.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, metav1.ConditionFalse, internal.TypeVGReady, internal.ReasonScanFailed, candidate.Message)
+		updErr := d.lvgCl.UpdateLVGConditionIfCurrent(ctx, lvg, metav1.ConditionFalse, internal.TypeVGReady, internal.ReasonScanFailed, candidate.Message)
 		if updErr != nil {
 			log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGReady, lvg.Name), logger.Err(updErr))
 		}
 		return updErr
 	}
 
-	thinPools, err := convertStatusThinPools(*lvg, candidate.StatusThinPools)
-	if err == nil {
-		thinPools, err = withPotentials(thinPools, lvg.Spec.ActualVGNameOnTheNode, d.potentials())
-	}
-	if err != nil {
-		log.Error(fmt.Sprintf("unable to convert status thin pools for the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
-		return err
-	}
-
-	lvg.Status.AllocatedSize = candidate.AllocatedSize
-	// Wholesale, not merged into what is already there. Twenty lines that computed a
-	// per-node merge used to sit above and were thrown away by this assignment; they
-	// are gone, because the wholesale write is the invariant several decisions in
-	// this file depend on. It is why a candidate that names no device at all must not
-	// be published — an empty status.nodes loses the node name itself, and with it
-	// the AgentReady condition the controller only sets on an LVMVolumeGroup whose
-	// status.nodes names a node. Making this a merge would silently make all of that
-	// reasoning wrong, so it must not be changed without revisiting
-	// handleUnnamedPVs, LVMVolumeGroupCandidate.UnnamedPVs and both VGReady verdicts.
-	lvg.Status.Nodes = convertLVMVGNodes(candidate.Nodes, candidate.FileDeviceNodes)
-	lvg.Status.ThinPools = thinPools
-	lvg.Status.VGSize = candidate.VGSize
-	lvg.Status.VGFree = candidate.VGFree
-	lvg.Status.VGUuid = candidate.VGUUID
-	lvg.Status.ExtentSize = candidate.ExtentSize
-
 	start := time.Now()
-	err = d.cl.Status().Update(ctx, lvg)
+	// The versioned status update protects concurrent condition and number writers.
+	// Reads use the manager client: no irreversible action depends on an absence.
+	updated, err := d.lvgCl.UpdateLVGStatusIfCurrent(ctx, lvg, func(fresh *v1alpha1.LVMVolumeGroup) {
+		fresh.Status.AllocatedSize = candidate.AllocatedSize
+		// Once a PV is confirmed removed, a missing pool must not keep
+		// the size of its predecessor across a recreation on a smaller VG.
+		if d.sdsCache != nil && losesDevice(*fresh, candidate) {
+			pvs, _ := d.sdsCache.GetPVs()
+			if len(pvsGoneFromVG(*fresh, candidate, pvs)) > 0 {
+				fresh.Status.ThinPools = slices.DeleteFunc(fresh.Status.ThinPools, func(row v1alpha1.LVMVolumeGroupThinPoolStatus) bool {
+					return !slices.ContainsFunc(candidate.StatusThinPools, func(pool internal.ThinPoolInput) bool { return pool.LV.LVName == row.Name })
+				})
+			}
+		}
+		// Wholesale, not merged into what is already there. Twenty lines that computed a
+		// per-node merge used to sit above and were thrown away by this assignment; they
+		// are gone, because the wholesale write is the invariant several decisions in
+		// this file depend on. It is why a candidate that names no device at all must not
+		// be published — an empty status.nodes loses the node name itself, and with it
+		// the AgentReady condition the controller only sets on an LVMVolumeGroup whose
+		// status.nodes names a node. Making this a merge would silently make all of that
+		// reasoning wrong, so it must not be changed without revisiting
+		// handleUnnamedPVs, LVMVolumeGroupCandidate.UnnamedPVs and both VGReady verdicts.
+		//
+		// The wholesale write covers what the discoverer describes: status.nodes and
+		// the sizes and identity of the Volume Group. status.thinPools is not among
+		// them. FiguresPublisher computes and replaces its rows on every pass
+		// from the measurement and the topology the cache holds. MetadataExtender
+		// sets only the failed extension of the metadata in them; this pass wakes
+		// the publisher
+		// (LVMVolumeGroupDiscoverReconcile); a second writer computing them from its
+		// own scan and an older pass would put back figures the publisher had already
+		// replaced. None of the reasoning above rests on the rows naming the node. The
+		// VGReady update below waits for their names before allowing readiness.
+		// ReconcileUnhealthyLVMVolumeGroups reads them to find a pool gone from the node
+		// and marks unreadable rows without recomputing their figures.
+		//
+		// One exception to "the publisher alone writes the rows": when this write puts
+		// into the status the UUID of a Volume Group recreated under the same name, it
+		// resets the metadata verdict of every row to Unknown and drops every
+		// metadataExtensionFailedAt, in the same write. Both are about the Volume Group
+		// that is gone. The publisher keeps a CriticalNotExtendable and a failure only
+		// while the status names the Volume Group it computes the rows from, and by the
+		// next publication the status names the new one; left to the publisher, the
+		// verdict and the failure of the old group would pass to a pool of the same
+		// name in the new one, where a CriticalNotExtendable refuses every snapshot
+		// for good. Reset in a write of its own after this one, the first version of
+		// the status with the new UUID would still carry them. The first UUID written
+		// into an empty status resets nothing.
+		if fresh.Status.VGUuid != "" && fresh.Status.VGUuid != candidate.VGUUID {
+			for i := range fresh.Status.ThinPools {
+				row := &fresh.Status.ThinPools[i]
+				row.MetadataVerdict = v1alpha1.ThinPoolMetadataVerdictUnknown
+				row.MetadataExtensionFailedAt = nil
+				// The next publisher will already see the new UUID. It must
+				// not reuse the previous group's OnDemand window.
+				if !row.PotentialSize.IsZero() {
+					row.PotentialSize = resource.Quantity{}
+					available, err := utils.GetThinPoolAvailableSpace(row.ActualSize, row.AllocatedSize, row.AllocationLimit)
+					if err != nil {
+						available = resource.Quantity{}
+					}
+					row.AvailableSpace = available
+				}
+			}
+		}
+		fresh.Status.Nodes = convertLVMVGNodes(candidate.Nodes, candidate.FileDeviceNodes)
+		fresh.Status.VGSize = candidate.VGSize
+		fresh.Status.VGFree = candidate.VGFree
+		fresh.Status.VGUuid = candidate.VGUUID
+		fresh.Status.ExtentSize = candidate.ExtentSize
+	})
 	d.metrics.APIMethodsDuration(DiscovererName, "update").Observe(d.metrics.GetEstimatedTimeInSeconds(start))
 	d.metrics.APIMethodsExecutionCount(DiscovererName, "update").Inc()
 	if err != nil {
 		d.metrics.APIMethodsErrors(DiscovererName, "update").Inc()
-		return fmt.Errorf(`[UpdateLVMVolumeGroupByCandidate] unable to update LVMVolumeGroup, name: "%s", err: %w`, lvg.Name, err)
+		return fmt.Errorf("unable to update LVMVolumeGroup %s: %w", lvg.Name, err)
+	}
+	if !updated {
+		return nil
 	}
 
 	// The status that was just written is the published one, so the verdict is about
 	// it: an unnamed PV means the devices in it are not all there.
-	readyStatus, readyReason, readyMessage := vgReadyForPublishedStatus(candidate)
-	err = d.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, readyStatus, internal.TypeVGReady, readyReason, readyMessage)
+	err = d.updateVGReadyForCandidate(ctx, lvg, candidate)
 	if err != nil {
 		log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGReady, lvg.Name), logger.Err(err))
 	}
 
 	return err
+}
+
+// updateVGReadyForCandidate waits for the publisher's rows, including before
+// an acceptable False verdict. Recheck inside the mutation so a conflict retry
+// decides against the newly read rows rather than the previous attempt's rows.
+func (d *Discoverer) updateVGReadyForCandidate(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, candidate internal.LVMVolumeGroupCandidate) error {
+	_, err := d.lvgCl.UpdateLVGStatusIfCurrent(ctx, lvg, func(fresh *v1alpha1.LVMVolumeGroup) {
+		status, reason, message := vgReadyForPublishedStatus(candidate)
+		published := make(map[string]struct{}, len(fresh.Status.ThinPools))
+		for _, pool := range fresh.Status.ThinPools {
+			published[pool.Name] = struct{}{}
+		}
+		var missing []string
+		for _, pool := range candidate.StatusThinPools {
+			if _, found := published[pool.LV.LVName]; !found {
+				missing = append(missing, pool.LV.LVName)
+			}
+		}
+		if len(missing) > 0 {
+			status = metav1.ConditionUnknown
+			reason = internal.ReasonWaitingForThinPoolStatus
+			message = fmt.Sprintf("waiting for status rows of discovered thin pools: %s", strings.Join(missing, ", "))
+		}
+		conditions.Set(&fresh.Status.Conditions, metav1.Condition{
+			Type: internal.TypeVGReady, Status: status, ObservedGeneration: fresh.Generation,
+			Reason: reason, Message: conditions.TruncateMessage(message),
+		})
+	})
+	return err
+}
+
+// The publisher's notification can precede the informer cache update. Keep an
+// interval retry until discovery actually sees the rows, even after a lost wakeup.
+func waitingForThinPoolStatus(lvg *v1alpha1.LVMVolumeGroup) bool {
+	ready := conditions.Get(lvg.Status.Conditions, internal.TypeVGReady)
+	return ready != nil && ready.Status == metav1.ConditionUnknown && ready.Reason == internal.ReasonWaitingForThinPoolStatus
 }
 
 // vgReadyForPublishedStatus is the VGReady verdict that goes with a status.nodes
@@ -1443,9 +1573,10 @@ func (d *Discoverer) UpdateLVMVolumeGroupByCandidate(
 // missing that device's entry — the write is wholesale, so a device that had an
 // entry until its BlockDevice went away loses it on this same pass. It is
 // deliberately the acceptable
-// ReasonBlockDeviceNotFound: the capacity figures in the status were all refreshed
-// this pass and the Volume Group keeps serving its volumes, so the missing entry
-// must not take it out of service. Use vgReadyForWithheldStatus where that is not
+// ReasonBlockDeviceNotFound: the figures of the Volume Group in the status were
+// all refreshed this pass, and those of its thin pools follow on the pass of the
+// figures publisher it wakes, and the Volume Group keeps serving its volumes, so
+// the missing entry must not take it out of service. Use vgReadyForWithheldStatus where that is not
 // true.
 func vgReadyForPublishedStatus(candidate internal.LVMVolumeGroupCandidate) (status metav1.ConditionStatus, reason, message string) {
 	// BlockDeviceNotFound keeps the group schedulable. A missing disk does not.
@@ -1519,7 +1650,7 @@ func (d *Discoverer) reportUnnamedPVs(
 	}
 
 	status, reason, message := vgReadyForWithheldStatus(candidate)
-	if err := d.lvgCl.UpdateLVGConditionIfNeeded(ctx, &lvg, status, internal.TypeVGReady, reason, message); err != nil {
+	if err := d.lvgCl.UpdateLVGConditionIfCurrent(ctx, &lvg, status, internal.TypeVGReady, reason, message); err != nil {
 		d.log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGReady, lvg.Name), logger.Err(err))
 		return false
 	}
@@ -2065,7 +2196,7 @@ func removeDuplicates(strList []string) []string {
 	return result
 }
 
-func (d *Discoverer) sortThinPoolIssuesByVG(log logger.Logger, lvs []internal.LVData) map[string]map[string]string {
+func (d *Discoverer) sortThinPoolIssuesByVG(ctx context.Context, log logger.Logger, lvs []internal.LVData) map[string]map[string]string {
 	var lvIssuesByVG = make(map[string]map[string]string, len(lvs))
 
 	// One map per Volume Group, created once and added to. Re-creating it per
@@ -2084,7 +2215,7 @@ func (d *Discoverer) sortThinPoolIssuesByVG(log logger.Logger, lvs []internal.LV
 	}
 
 	for _, lv := range lvs {
-		_, cmd, stdErr, err := d.commands.GetLV(lv.VGName, lv.LVName)
+		_, cmd, stdErr, err := d.commands.GetLV(ctx, lv.VGName, lv.LVName)
 		log.Debug(fmt.Sprintf("runs cmd: %s", cmd))
 
 		if err != nil {
@@ -2281,46 +2412,39 @@ func getThinPools(lvs []internal.LVData) []internal.LVData {
 	return thinPools
 }
 
-func getStatusThinPools(log logger.Logger, thinPools, sortedLVs map[string][]internal.LVData, vg internal.VGData, lvIssues map[string]map[string]string) []internal.LVMVGStatusThinPool {
+func poolInputs(thinPools, sortedLVs map[string][]internal.LVData, vg internal.VGData, lvIssues map[string]map[string]string, allLVs ...[]internal.LVData) []internal.ThinPoolInput {
 	tps := thinPools[vg.VGName+vg.VGUUID]
-	result := make([]internal.LVMVGStatusThinPool, 0, len(tps))
-
-	for _, thinPool := range tps {
-		usedSize, err := thinPool.GetUsedSize()
-		log.Trace(fmt.Sprintf("LV %v for VG name %s", thinPool, vg.VGName))
-		if err != nil {
-			log.Error("unable to getThinPoolUsedSize", logger.Err(err))
+	// The largest metadata of the group as the division of the room of the
+	// metadata steps reads it (groupMetadataVolumes): the verdict and the
+	// division cost the growth of the spare alike.
+	var largest *resource.Quantity
+	for _, lvs := range allLVs {
+		if _, size := groupMetadataVolumes(vg.VGName, lvs); size > 0 && (largest == nil || byteQuantity(size).Cmp(*largest) > 0) {
+			largest = byteQuantity(size)
 		}
-
-		allocatedSize := getThinPoolAllocatedSize(thinPool.LVName, sortedLVs[thinPoolKey(vg.VGName, vg.VGUUID, thinPool.LVName)])
-		tp := internal.LVMVGStatusThinPool{
-			Name:          thinPool.LVName,
-			ActualSize:    *resource.NewQuantity(thinPool.LVSize.Value(), resource.BinarySI),
-			UsedSize:      *resource.NewQuantity(usedSize.Value(), resource.BinarySI),
-			AllocatedSize: *resource.NewQuantity(allocatedSize, resource.BinarySI),
-			Ready:         true,
-			Message:       "",
+	}
+	result := make([]internal.ThinPoolInput, 0, len(tps))
+	for _, pool := range tps {
+		input := internal.ThinPoolInput{Message: lvIssues[vg.VGName+vg.VGUUID][pool.LVName], LV: pool, VG: vg, Volumes: sortedLVs[thinPoolKey(pool.VGName, pool.VGUuid, pool.LVName)], Issue: lvIssues[vg.VGName+vg.VGUUID][pool.LVName]}
+		if largest != nil {
+			q := largest.DeepCopy()
+			input.LargestMetadataLVSize = &q
 		}
-
-		if lvErrs, exist := lvIssues[vg.VGName+vg.VGUUID][thinPool.LVName]; exist {
-			tp.Ready = false
-			tp.Message = lvErrs
+		for _, lvs := range allLVs {
+			for _, lv := range lvs {
+				if pool.MetadataLv != "" && lv.VGName == vg.VGName && strings.Trim(lv.LVName, "[]") == strings.Trim(pool.MetadataLv, "[]") {
+					q := lv.LVSize.DeepCopy()
+					input.MetadataLVSize = &q
+				}
+				if lv.VGName == vg.VGName && strings.HasSuffix(strings.Trim(lv.LVName, "[]"), "_pmspare") && (input.SpareLVSize == nil || lv.LVSize.Cmp(*input.SpareLVSize) > 0) {
+					q := lv.LVSize.DeepCopy()
+					input.SpareLVSize = &q
+				}
+			}
 		}
-
-		result = append(result, tp)
+		result = append(result, input)
 	}
 	return result
-}
-
-func getThinPoolAllocatedSize(tpName string, lvs []internal.LVData) int64 {
-	var size int64
-	for _, lv := range lvs {
-		if lv.PoolName == tpName {
-			size += lv.LVSize.Value()
-		}
-	}
-
-	return size
 }
 
 func getBlockDevicesNames(bds map[string][]v1alpha1.BlockDevice, vg internal.VGData) []string {
@@ -2371,29 +2495,16 @@ func filterLVGsByNode(lvgs map[string]v1alpha1.LVMVolumeGroup, currentNode strin
 	return filtered
 }
 
-func hasLVMVolumeGroupDiff(log logger.Logger, lvg v1alpha1.LVMVolumeGroup, candidate internal.LVMVolumeGroupCandidate, potentials thinpoolalloc.PotentialSource) bool {
-	convertedStatusPools, err := convertStatusThinPools(lvg, candidate.StatusThinPools)
-	if err == nil {
-		convertedStatusPools, err = withPotentials(convertedStatusPools, lvg.Spec.ActualVGNameOnTheNode, potentials)
-	}
-	if err != nil {
-		log.Error(fmt.Sprintf("unable to identify candidate difference for the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
-		return false
-	}
+// hasLVMVolumeGroupDiff reports whether the status the discoverer writes
+// differs from the candidate. status.thinPools is not compared: the figures
+// publisher writes it (UpdateLVMVolumeGroupByCandidate).
+func hasLVMVolumeGroupDiff(log logger.Logger, lvg v1alpha1.LVMVolumeGroup, candidate internal.LVMVolumeGroupCandidate) bool {
 	log.Trace(fmt.Sprintf(`AllocatedSize, candidate: %s, lvg: %s`, candidate.AllocatedSize.String(), lvg.Status.AllocatedSize.String()))
-	log.Trace(fmt.Sprintf(`ThinPools, candidate: %+v, lvg: %+v`, convertedStatusPools, lvg.Status.ThinPools))
-	for _, tp := range convertedStatusPools {
-		log.Trace(fmt.Sprintf("Candidate ThinPool name: %s, actual size: %s, used size: %s", tp.Name, tp.ActualSize.String(), tp.UsedSize.String()))
-	}
-	for _, tp := range lvg.Status.ThinPools {
-		log.Trace(fmt.Sprintf("Resource ThinPool name: %s, actual size: %s, used size: %s", tp.Name, tp.ActualSize.String(), tp.UsedSize.String()))
-	}
 	log.Trace(fmt.Sprintf(`VGSize, candidate: %s, lvg: %s`, candidate.VGSize.String(), lvg.Status.VGSize.String()))
 	log.Trace(fmt.Sprintf(`VGUUID, candidate: %s, lvg: %s`, candidate.VGUUID, lvg.Status.VGUuid))
 	log.Trace(fmt.Sprintf(`Nodes, candidate: %+v, lvg: %+v`, convertLVMVGNodes(candidate.Nodes, candidate.FileDeviceNodes), lvg.Status.Nodes))
 
 	return candidate.AllocatedSize.Value() != lvg.Status.AllocatedSize.Value() ||
-		hasStatusPoolDiff(convertedStatusPools, lvg.Status.ThinPools) ||
 		candidate.VGSize.Value() != lvg.Status.VGSize.Value() ||
 		candidate.VGFree.Value() != lvg.Status.VGFree.Value() ||
 		candidate.VGUUID != lvg.Status.VGUuid ||
@@ -2478,13 +2589,20 @@ func hasStatusPoolDiff(first, second []v1alpha1.LVMVolumeGroupThinPoolStatus) bo
 
 	for i := range first {
 		if first[i].Name != second[i].Name ||
-			hasThinPoolUsedSizeDiff(first[i], second[i]) ||
-			first[i].ActualSize.Value() != second[i].ActualSize.Value() ||
-			first[i].AllocatedSize.Value() != second[i].AllocatedSize.Value() ||
+			first[i].UsedSize.Cmp(second[i].UsedSize) != 0 ||
+			first[i].ActualSize.Cmp(second[i].ActualSize) != 0 ||
+			first[i].AllocatedSize.Cmp(second[i].AllocatedSize) != 0 ||
 			first[i].Ready != second[i].Ready ||
 			first[i].Message != second[i].Message ||
-			first[i].AvailableSpace.Value() != second[i].AvailableSpace.Value() ||
-			first[i].PotentialSize.Value() != second[i].PotentialSize.Value() {
+			first[i].PotentialSize.Cmp(second[i].PotentialSize) != 0 ||
+			first[i].AvailableSpace.Cmp(second[i].AvailableSpace) != 0 ||
+			first[i].AllocationLimit != second[i].AllocationLimit ||
+			first[i].MetadataVerdict != second[i].MetadataVerdict ||
+			!equalQuantity(first[i].MetadataSize, second[i].MetadataSize) ||
+			!equalQuantity(first[i].MetadataUsedSize, second[i].MetadataUsedSize) ||
+			!equalQuantity(first[i].ChunkSize, second[i].ChunkSize) ||
+			!equalQuantity(first[i].MaxAddressableSize, second[i].MaxAddressableSize) ||
+			!equalTime(first[i].MetadataExtensionFailedAt, second[i].MetadataExtensionFailedAt) {
 			return true
 		}
 	}
@@ -2492,25 +2610,8 @@ func hasStatusPoolDiff(first, second []v1alpha1.LVMVolumeGroupThinPoolStatus) bo
 	return false
 }
 
-const thinPoolUsedSizeDiffPercent = 1
-
-func hasThinPoolUsedSizeDiff(candidate, published v1alpha1.LVMVolumeGroupThinPoolStatus) bool {
-	used, was := candidate.UsedSize.Value(), published.UsedSize.Value()
-	if used == was {
-		return false
-	}
-
-	actual := candidate.ActualSize.Value()
-	if actual <= 0 || used >= actual {
-		return true
-	}
-
-	delta := used - was
-	if delta < 0 {
-		delta = -delta
-	}
-
-	return delta*100 >= actual*thinPoolUsedSizeDiffPercent
+func equalTime(a, b *metav1.Time) bool {
+	return a == nil && b == nil || a != nil && b != nil && a.Equal(b)
 }
 
 func hasEmptyBlockDeviceSelector(lvg *v1alpha1.LVMVolumeGroup) bool {
@@ -2886,76 +2987,6 @@ func convertSpecThinPools(thinPools map[string]resource.Quantity) []v1alpha1.LVM
 	}
 
 	return result
-}
-
-func convertStatusThinPools(lvg v1alpha1.LVMVolumeGroup, thinPools []internal.LVMVGStatusThinPool) ([]v1alpha1.LVMVolumeGroupThinPoolStatus, error) {
-	tpLimits := make(map[string]string, len(lvg.Spec.ThinPools))
-	for _, tp := range lvg.Spec.ThinPools {
-		tpLimits[tp.Name] = tp.AllocationLimit
-	}
-
-	result := make([]v1alpha1.LVMVolumeGroupThinPoolStatus, 0, len(thinPools))
-	for _, tp := range thinPools {
-		limit := tpLimits[tp.Name]
-		if len(limit) == 0 {
-			limit = internal.AllocationLimitDefaultValue
-		}
-
-		freeSpace, err := utils.GetThinPoolAvailableSpace(tp.ActualSize, tp.AllocatedSize, limit)
-		if err != nil {
-			return nil, err
-		}
-
-		result = append(result, v1alpha1.LVMVolumeGroupThinPoolStatus{
-			Name:            tp.Name,
-			ActualSize:      tp.ActualSize,
-			AllocationLimit: limit,
-			AllocatedSize:   tp.AllocatedSize,
-			AvailableSpace:  freeSpace,
-			UsedSize:        tp.UsedSize,
-			Ready:           tp.Ready,
-			Message:         tp.Message,
-		})
-	}
-
-	return result, nil
-}
-
-// potentialStatusUnit is what status.thinPools[].potentialSize is rounded down
-// to. The potential follows the free space of the filesystem, which changes with
-// every write on the node; unrounded, it would rewrite the status on every pass.
-const potentialStatusUnit = int64(1) << 30
-
-// potentials is where the discoverer reads the potential sizes of OnDemand
-// thin pools from; nil when the agent has none.
-func (d *Discoverer) potentials() thinpoolalloc.PotentialSource {
-	if d.cfg.ThinPools == nil {
-		return nil
-	}
-	return d.cfg.ThinPools
-}
-
-// withPotentials sets potentialSize on the thin pools of vgName that grow with
-// an OnDemand file device and computes their availableSpace from it: rounded
-// down to potentialStatusUnit, and never below the pool's actual size.
-func withPotentials(pools []v1alpha1.LVMVolumeGroupThinPoolStatus, vgName string, src thinpoolalloc.PotentialSource) ([]v1alpha1.LVMVolumeGroupThinPoolStatus, error) {
-	if src == nil {
-		return pools, nil
-	}
-	for i := range pools {
-		potential, ok := src.PotentialDataBytes(vgName, pools[i].Name)
-		if !ok {
-			continue
-		}
-		potential = max(potential/potentialStatusUnit*potentialStatusUnit, pools[i].ActualSize.Value())
-		pools[i].PotentialSize = *resource.NewQuantity(potential, resource.BinarySI)
-		available, err := utils.GetThinPoolAvailableSpace(pools[i].PotentialSize, pools[i].AllocatedSize, pools[i].AllocationLimit)
-		if err != nil {
-			return nil, err
-		}
-		pools[i].AvailableSpace = available
-	}
-	return pools, nil
 }
 
 // importRefusalReason explains why a Volume Group whose owner tag names an existing

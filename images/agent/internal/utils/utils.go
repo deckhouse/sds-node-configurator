@@ -64,7 +64,7 @@ func HasManagedTag(tags string) bool {
 // exactly that, taking the whole DaemonSet into CrashLoopBackOff, and
 // spec.fileDevices widened the set of Volume Groups this is asked about: dropping
 // `loop` from LVMGlobalFilter made Volume Groups the agent never wrote tags for
-// visible to lvm.static.
+// visible to the agent's lvm.
 //
 // The key must match a whole tag name, not a prefix of one, so a tag that merely
 // starts with the same text is not read as the tag being asked for. The value is
@@ -138,6 +138,38 @@ func GetLLVRequestedSize(llv *v1alpha1.LVMLogicalVolume, lvg *v1alpha1.LVMVolume
 	}
 
 	return resource.Quantity{}, nil
+}
+
+// ThinPoolNotReadyReason returns why a thin volume of llv cannot be created or
+// extended now, or "" when nothing holds it back.
+//
+// A pool the agent reports as not ready (failed, not readable in time, with an
+// issue lvs reports) refuses lvcreate and lvextend, and running them anyway
+// only replaced the reason with the raw stderr of LVM and moved the volume to
+// Failed, while the volume recovers by itself once the pool does. The volume
+// waits instead, saying why, and is retried; nothing is run against LVM until
+// the pool is ready. Deletion does not go through here and is not held back.
+//
+// Both reconcilers that run lvextend on a thin volume ask it: the one of the
+// LVMLogicalVolume, before lvcreate and lvextend, and the extension of percent
+// volumes, before lvextend.
+func ThinPoolNotReadyReason(llv *v1alpha1.LVMLogicalVolume, lvg *v1alpha1.LVMVolumeGroup) string {
+	if llv.Spec.Type != internal.Thin || llv.Spec.Thin == nil {
+		return ""
+	}
+	for _, tp := range lvg.Status.ThinPools {
+		if tp.Name != llv.Spec.Thin.PoolName {
+			continue
+		}
+		if tp.Ready {
+			return ""
+		}
+		if tp.Message == "" {
+			return fmt.Sprintf("thin pool %s is not ready; waiting", tp.Name)
+		}
+		return fmt.Sprintf("thin pool %s is not ready: %s; waiting", tp.Name, tp.Message)
+	}
+	return ""
 }
 
 func LVGBelongsToNode(lvg *v1alpha1.LVMVolumeGroup, nodeName string) bool {

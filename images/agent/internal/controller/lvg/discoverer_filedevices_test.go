@@ -37,21 +37,24 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/mock_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
 func discovererWithMockedCommands(t *testing.T, mc *mock_utils.MockCommands) *Discoverer {
 	t.Helper()
 	cl := test_utils.NewFakeClient(&v1alpha1.LVMVolumeGroup{})
+	sdsCache := cache.New()
 	return NewDiscoverer(
 		cl,
 		UncachedReader{Reader: cl},
 		logger.NewNop(),
 		monitoring.GetMetrics(""),
-		cache.New(),
+		sdsCache,
 		mc,
 		nil,
 		DiscovererConfig{NodeName: "test_node"},
+		NewPoolStatusSource(sdsCache, &thinpoolusage.Store{}),
 	)
 }
 
@@ -394,7 +397,7 @@ func TestLVMVolumeGroupDiscoverReconcile_RefusesToRenameAFileBackedImport(t *tes
 	d := NewDiscoverer(cl, UncachedReader{Reader: cl}, log, metrics, sdsCache, mc, nil, DiscovererConfig{
 		NodeName:                node,
 		VolumeGroupScanInterval: time.Second,
-	})
+	}, NewPoolStatusSource(sdsCache, &thinpoolusage.Store{}))
 
 	// The candidate cannot be imported, so the loop requeues rather than
 	// inventing a name for it.
@@ -488,7 +491,7 @@ func TestLVMVolumeGroupDiscoverReconcile_KeepsStatusWhenALoopPVCannotBeRead(t *t
 	d := NewDiscoverer(cl, UncachedReader{Reader: cl}, logger.NewNop(), monitoring.GetMetrics(node), sdsCache, mc, nil, DiscovererConfig{
 		NodeName:                node,
 		VolumeGroupScanInterval: time.Second,
-	})
+	}, NewPoolStatusSource(sdsCache, &thinpoolusage.Store{}))
 
 	assert.True(t, d.LVMVolumeGroupDiscoverReconcile(context.Background()),
 		"an incomplete picture of the node must requeue rather than be written out")

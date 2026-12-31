@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -157,12 +158,8 @@ func (s *scheduler) prioritize(w http.ResponseWriter, r *http.Request) {
 
 	servingLog.Debug("starts to score the nodes for Pod")
 
-	replicatedPVCs := filterPVCsByProvisioner(managedPVCs, scUsedByPVCs, consts.SdsReplicatedVolumeProvisioner)
-	replicaLocations := buildReplicaLocations(ctx, servingLog, s.client, replicatedPVCs)
-
-	// One reading of every LocalStorageClass for the whole request, as in filter.
 	cl := withLocalStorageClassSnapshot(s.client)
-	scoredNodes, err := scoreNodes(ctx, servingLog, cl, s.cache, &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, replicaLocations, s.defaultDivisor)
+	scoredNodes, err := scoreNodes(ctx, servingLog, cl, s.replicas, s.cache, &nodeNames, managedPVCs, scUsedByPVCs, pvcRequests, s.defaultDivisor)
 	if err != nil {
 		servingLog.Error("unable to score nodes", logger.Err(err))
 		http.Error(w, "internal server error", http.StatusInternalServerError)
@@ -222,12 +219,12 @@ func scoreNodes(
 	ctx context.Context,
 	log logger.Logger,
 	cl client.Client,
+	replicas *volumeReplicaReader,
 	schedulerCache *cache.Cache,
 	nodeNames *[]string,
 	managedPVCs map[string]*corev1.PersistentVolumeClaim,
 	scUsedByPVCs map[string]*storagev1.StorageClass,
 	pvcRequests map[string]PVCRequest,
-	replicaLocations map[string][]string,
 	divisor float64,
 ) ([]HostPriority, error) {
 	// Separate PVCs by provisioner
@@ -262,6 +259,9 @@ func scoreNodes(
 	// reserves nothing, and both must score the same. This holds for every pool, the
 	// pools of an RSP included: an LVG can serve a local StorageClass and an RSP at once.
 	podReservationIDs := reservationIDs(localPVCs)
+
+	// Resolved once, before the nodes are scored, the same as in filter.
+	placements := resolveReplicatedPlacements(ctx, log, cl, replicas, replicatedPVCs, scUsedByPVCs, pvcRequests)
 
 	result := make([]HostPriority, 0, len(*nodeNames))
 	resultMtx := &sync.Mutex{}
@@ -307,73 +307,11 @@ func scoreNodes(
 			}
 
 			// === Score REPLICATED PVCs ===
-			if len(replicatedPVCs) > 0 {
-				for _, pvc := range replicatedPVCs {
-					pvcReq := pvcRequests[pvc.Name]
-					sc := scUsedByPVCs[*pvc.Spec.StorageClassName]
-
-					rsc, err := getReplicatedStorageClass(ctx, cl, sc.Name)
-					if err != nil {
-						log.Error(fmt.Sprintf("unable to get RSC for SC %s", sc.Name), logger.Err(err))
-						pvcCount++
-						continue
-					}
-
-					rspName := rscStoragePoolName(rsc)
-					rsp, err := getReplicatedStoragePool(ctx, cl, rspName)
-					if err != nil {
-						log.Error(fmt.Sprintf("unable to get RSP %s", rspName), logger.Err(err))
-						pvcCount++
-						continue
-					}
-
-					volumeAccess := rsc.Spec.VolumeAccess
-					if volumeAccess == "" {
-						volumeAccess = srv.VolumeAccessPreferablyLocal
-					}
-
-					// Use Spec.VolumeName, not Status.Phase, to detect binding:
-					// Status.Phase is updated by kube-controller-manager separately
-					// and lags behind binding, so a freshly bound (or freshly created)
-					// PVC may temporarily show an out-of-date phase here. See the
-					// rationale on extractRequestedSize.
-					//
-					// For Local, PreferablyLocal and EventuallyLocal a bound PVC with a diskful
-					// replica on the node counts in the replica score only and stays out of the
-					// space average; the growth delta of an expanded PVC is not charged to the
-					// replica node, as before. Counting it as 0% in the average made a node with
-					// a replica of one of several PVCs lose to a node without replicas.
-					if pvc.Spec.VolumeName != "" {
-						switch volumeAccess {
-						case srv.VolumeAccessLocal:
-							replicaTotalPVCs++
-							if nodeHasReplicaForPVC(nodeName, pvc.Name, replicaLocations) {
-								replicaHits++
-							} else {
-								pvcCount++
-							}
-							continue
-
-						case srv.VolumeAccessPreferablyLocal, srv.VolumeAccessEventuallyLocal:
-							replicaTotalPVCs++
-							if nodeHasReplicaForPVC(nodeName, pvc.Name, replicaLocations) {
-								replicaHits++
-								continue
-							}
-
-						case srv.VolumeAccessAny:
-							// no replica consideration
-						}
-					}
-
-					key, found := replicatedPoolKey(ctx, cl, nodeName, rsp)
-					if !found {
-						pvcCount++
-						continue
-					}
-					claims = append(claims, poolClaim{pvc: pvc.Name, key: key, size: pvcReq.RequestedSize})
-				}
-			}
+			replicatedClaims, unplaced, hits, total := scoreReplicatedPlacements(ctx, log, cl, schedulerCache, nodeName, placements, claims, podReservationIDs)
+			claims = append(claims, replicatedClaims...)
+			pvcCount += unplaced
+			replicaHits += hits
+			replicaTotalPVCs += total
 
 			totalPercent += scoreClaims(ctx, log, cl, schedulerCache, claims, podReservationIDs)
 			pvcCount += len(claims)
@@ -404,6 +342,79 @@ func scoreNodes(
 	log.Debug("goroutines work is done")
 
 	return result, nil
+}
+
+// scoreReplicatedPlacements returns the claims by which the Pod's replicated PVCs are scored on
+// the node, the number of PVCs that score 0, and the locality count: the PVCs whose replica nodes
+// are known under Local, PreferablyLocal or EventuallyLocal, and of them those with a replica on
+// the node.
+//
+// A PVC with a replica on the node counts in the locality score only and stays out of the space
+// average; the growth delta of an expanded PVC is not charged to the replica node. Counting it as
+// 0% in the average made a node with a replica of one of several PVCs lose to a node without
+// replicas. Under Local a node without a replica scores 0: filter does not let the Pod run there.
+//
+// The PVCs that claim space in filter are scored by the pool filter chose for them: the same
+// claims, in the same order, go through assignPools. The other PVCs are scored by the pool with
+// the most space left after them.
+func scoreReplicatedPlacements(
+	ctx context.Context,
+	log logger.Logger,
+	cl client.Client,
+	schedulerCache *cache.Cache,
+	nodeName string,
+	placements []replicatedPlacement,
+	fixed []poolClaim,
+	podReservationIDs []string,
+) (claims []poolClaim, unplaced, replicaHits, replicaTotal int) {
+	var claimRequests, scoreRequests []poolRequest
+	scored := make(map[string]bool, len(placements))
+	for i := range placements {
+		p := &placements[i]
+		if p.failure != "" {
+			unplaced++
+			continue
+		}
+		hit := false
+		if p.knowsReplicaNodes() && p.volumeAccess != srv.VolumeAccessAny {
+			replicaTotal++
+			if p.replicaNodes[nodeName] {
+				replicaHits++
+				hit = true
+			} else if p.volumeAccess == srv.VolumeAccessLocal {
+				unplaced++
+				continue
+			}
+		}
+		if hit && !p.claimsSpace() {
+			continue
+		}
+		candidates := p.candidatePools(ctx, cl, nodeName)
+		if len(candidates) == 0 {
+			if !hit {
+				unplaced++
+			}
+			continue
+		}
+		request := poolRequest{pvc: p.pvc.Name, candidates: candidates, size: p.size}
+		if p.claimsSpace() {
+			claimRequests = append(claimRequests, request)
+		} else {
+			scoreRequests = append(scoreRequests, request)
+		}
+		if !hit {
+			scored[p.pvc.Name] = true
+		}
+	}
+
+	claimed := assignPools(ctx, log, cl, schedulerCache, fixed, claimRequests, podReservationIDs)
+	others := assignPools(ctx, log, cl, schedulerCache, append(slices.Clone(fixed), claimed...), scoreRequests, podReservationIDs)
+	for _, c := range append(claimed, others...) {
+		if scored[c.pvc] {
+			claims = append(claims, c)
+		}
+	}
+	return claims, unplaced, replicaHits, replicaTotal
 }
 
 // scoreClaims sums, over the claims, the percent of the pool left free once the whole Pod is

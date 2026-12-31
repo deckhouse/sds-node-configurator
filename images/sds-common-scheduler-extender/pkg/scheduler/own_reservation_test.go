@@ -71,7 +71,7 @@ func TestOwnReservation_FilterRetryKeepsNode(t *testing.T) {
 			s, c, pvcs, scs, reqs := ownReservationSetup(t)
 			c.AddReservation(tc.reservationID, time.Minute, 10*oneGiB, pool)
 			nodeNames := []string{"node-1"}
-			res, err := filterNodes(context.Background(), log, s.client, c, &nodeNames, nodes, pvcs, scs, reqs)
+			res, err := filterNodes(context.Background(), log, s.client, s.replicas, c, &nodeNames, nodes, pvcs, scs, reqs)
 			require.NoError(t, err)
 			require.ElementsMatch(t, tc.wantNodes, *res.NodeNames)
 		})
@@ -86,7 +86,7 @@ func TestOwnReservation_ScoreSubtractsRequestOnce(t *testing.T) {
 	c.AddReservation("default/pvc", time.Minute, 10*oneGiB, []cache.StoragePoolKey{{LVGName: "lvg1"}})
 
 	nodeNames := []string{"node-1"}
-	scores, err := scoreNodes(context.Background(), log, s.client, c, &nodeNames, pvcs, scs, reqs, map[string][]string{}, 1.0)
+	scores, err := scoreNodes(context.Background(), log, s.client, testReplicaReader(), c, &nodeNames, pvcs, scs, reqs, 1.0)
 	require.NoError(t, err)
 	require.Len(t, scores, 1)
 	require.Equal(t, 2, scores[0].Score)

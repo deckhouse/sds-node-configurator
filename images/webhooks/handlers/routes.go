@@ -37,6 +37,8 @@ const (
 	// FileDevicesDirectoryEnv carries the module setting fileDevicesDirectory,
 	// the directory an LVMVolumeGroup fileDevices entry without one gets.
 	FileDevicesDirectoryEnv = "FILE_DEVICES_DIRECTORY"
+	LVGThinPoolsValidatorID = "LVGThinPoolsValidator"
+	LVGSetValidatorID       = "LVGSetValidator"
 )
 
 // Handlers builds the admission handlers. fileDevicesDirectory is the module
@@ -57,6 +59,14 @@ func Handlers(log logger.Logger, cl client.Reader, fileDevicesDirectory string) 
 	if err != nil {
 		return nil, fmt.Errorf("creating the LVMVolumeGroup validator: %w", err)
 	}
+	lvgThinPools, err := GetValidatingWebhookHandler(LVGThinPoolsValidate, LVGThinPoolsValidatorID, &cn.LVMVolumeGroup{}, kwhLog)
+	if err != nil {
+		return nil, fmt.Errorf("creating the LVMVolumeGroup thin pool validator: %w", err)
+	}
+	lvgSet, err := GetValidatingWebhookHandler(LVGSetValidate, LVGSetValidatorID, &cn.LVMVolumeGroupSet{}, kwhLog)
+	if err != nil {
+		return nil, fmt.Errorf("creating the LVMVolumeGroupSet validator: %w", err)
+	}
 	// Unstructured, not the typed object: see LVGDefaultFileDeviceDirectory.
 	lvgMutate, err := GetMutatingWebhookHandler(LVGDefaultFileDeviceDirectory(fileDevicesDirectory, log.Named("lvg-mutate")), LVGMutatorID, &unstructured.Unstructured{}, kwhLog)
 	if err != nil {
@@ -68,9 +78,11 @@ func Handlers(log logger.Logger, cl client.Reader, fileDevicesDirectory string) 
 		// defaults failurePolicy to Fail) is deleted, so in-flight requests would
 		// 404 and be denied without this route. The VWC is now replaced by a
 		// ValidatingAdmissionPolicy; this route can be dropped in a later release.
-		"/llvs-validate": llvs,
-		"/llv-validate":  llv,
-		"/lvg-validate":  lvg,
-		"/lvg-mutate":    lvgMutate,
+		"/llvs-validate":           llvs,
+		"/llv-validate":            llv,
+		"/lvg-validate":            lvg,
+		"/lvg-mutate":              lvgMutate,
+		"/lvg-thin-pools-validate": lvgThinPools,
+		"/lvgset-validate":         lvgSet,
 	}, nil
 }

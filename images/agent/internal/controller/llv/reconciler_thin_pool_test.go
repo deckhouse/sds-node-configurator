@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -30,6 +31,7 @@ import (
 	"go.uber.org/mock/gomock"
 	"k8s.io/apimachinery/pkg/api/resource"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/deckhouse/sds-common-lib/logger"
@@ -40,6 +42,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolalloc"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
@@ -50,12 +53,14 @@ const (
 )
 
 type fakeThinPool struct {
+	origins map[string]string
 	// tags replaces the tag of the LVMLogicalVolume with the name of the Logical Volume.
 	tags     map[string]string
 	mu       sync.Mutex
 	lvs      map[string]int64
 	poolSize int64
 	listErr  error
+	listed   []internal.LVData
 }
 
 func (p *fakeThinPool) allocated() int64 {
@@ -78,12 +83,14 @@ func (p *fakeThinPool) lv(name string) internal.LVData {
 		tags = utils.LLVTag(name)
 	}
 	return internal.LVData{
-		LVName:   name,
-		VGName:   racePoolVG,
-		PoolName: racePoolName,
-		LVAttr:   "Vwi-a-tz--",
-		LVSize:   *resource.NewQuantity(p.lvs[name], resource.BinarySI),
-		LvTags:   tags,
+		LVName:     name,
+		LVUuid:     "uuid-" + name,
+		OriginUUID: p.origins[name],
+		VGName:     racePoolVG,
+		PoolName:   racePoolName,
+		LVAttr:     "Vwi-a-tz--",
+		LVSize:     *resource.NewQuantity(p.lvs[name], resource.BinarySI),
+		LvTags:     tags,
 	}
 }
 
@@ -91,19 +98,28 @@ func (p *fakeThinPool) listing() []internal.LVData {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if p.listed != nil {
+		return p.listed
+	}
+
 	lvs := []internal.LVData{
 		{LVName: racePoolName, VGName: racePoolVG, LVAttr: "twi-aotz--", LVSize: *resource.NewQuantity(p.poolSize, resource.BinarySI)},
 		{LVName: "other-pool-lv", VGName: racePoolVG, PoolName: "other-pool", LVAttr: "Vwi-a-tz--", LVSize: resource.MustParse("10Gi")},
 		{LVName: "thick-lv", VGName: racePoolVG, LVAttr: "-wi-a-----", LVSize: resource.MustParse("10Gi")},
 	}
 	for name, size := range p.lvs {
+		tags, ok := p.tags[name]
+		if !ok {
+			tags = utils.LLVTag(name)
+		}
 		lvs = append(lvs, internal.LVData{
 			LVName:   name,
+			LVUuid:   "uuid-" + name,
 			VGName:   racePoolVG,
 			PoolName: racePoolName,
 			LVAttr:   "Vwi-a-tz--",
 			LVSize:   *resource.NewQuantity(size, resource.BinarySI),
-			LvTags:   utils.LLVTag(name),
+			LvTags:   tags,
 		})
 	}
 	return lvs
@@ -118,6 +134,7 @@ type thinPoolRaceEnv struct {
 	pool        *fakeThinPool
 	queued      int
 	consumeOnce sync.Once
+	cloneErr    error
 }
 
 func newThinPoolRaceEnv(t *testing.T, allocationLimit string, existing map[string]int64) *thinPoolRaceEnv {
@@ -128,7 +145,7 @@ func newThinPoolRaceEnv(t *testing.T, allocationLimit string, existing map[strin
 
 	mockCmds := mock_utils.NewMockCommands(ctrl)
 	cl := test_utils.NewFakeClient(&v1alpha1.LVMLogicalVolume{})
-	r := NewReconciler(cl, cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), mockCmds, nil, ReconcilerConfig{ThinPools: &thinpoolalloc.Locks{}})
+	r := NewReconciler(cl, cl, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), mockCmds, nil, ReconcilerConfig{ThinPools: &thinpoolalloc.Locks{}, PoolFigures: noFigures})
 
 	actualSize := resource.MustParse("1Gi")
 	pool := &fakeThinPool{lvs: map[string]int64{}, poolSize: actualSize.Value()}
@@ -156,6 +173,7 @@ func newThinPoolRaceEnv(t *testing.T, allocationLimit string, existing map[strin
 					AllocatedSize:   *resource.NewQuantity(pool.allocated(), resource.BinarySI),
 					AvailableSpace:  *available,
 					AllocationLimit: allocationLimit,
+					Ready:           true,
 				},
 			},
 		},
@@ -202,12 +220,23 @@ func (e *thinPoolRaceEnv) wireFakePool() {
 		AnyTimes()
 
 	e.mockCmds.EXPECT().
-		CreateThinLogicalVolumeFromSource(gomock.Any(), racePoolVG, gomock.Any(), gomock.Any()).
-		DoAndReturn(func(lvName, _, sourceName string, _ []string) (string, error) {
+		CreateThinLogicalVolumeFromSource(gomock.Any(), gomock.Any(), racePoolVG, gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, lvName, _, sourceName string, tags []string) (string, error) {
+			if e.cloneErr != nil {
+				return "lvcreate -s", e.cloneErr
+			}
 			e.waitForQueuedReconciles()
 			e.pool.mu.Lock()
 			defer e.pool.mu.Unlock()
 			e.pool.lvs[lvName] = e.pool.lvs[sourceName]
+			if e.pool.tags == nil {
+				e.pool.tags = make(map[string]string)
+			}
+			if e.pool.origins == nil {
+				e.pool.origins = make(map[string]string)
+			}
+			e.pool.tags[lvName] = strings.Join(tags, ",")
+			e.pool.origins[lvName] = "uuid-" + sourceName
 			return "lvcreate -s", nil
 		}).
 		AnyTimes()
@@ -224,8 +253,8 @@ func (e *thinPoolRaceEnv) wireFakePool() {
 		AnyTimes()
 
 	e.mockCmds.EXPECT().
-		GetVGLVs(racePoolVG).
-		DoAndReturn(func(string) ([]internal.LVData, string, bytes.Buffer, error) {
+		GetVGLogicalVolumes(gomock.Any(), racePoolVG).
+		DoAndReturn(func(context.Context, string) ([]internal.LVData, string, bytes.Buffer, error) {
 			if e.pool.listErr != nil {
 				return nil, "lvs", bytes.Buffer{}, e.pool.listErr
 			}
@@ -234,8 +263,8 @@ func (e *thinPoolRaceEnv) wireFakePool() {
 		AnyTimes()
 
 	e.mockCmds.EXPECT().
-		GetLV(racePoolVG, gomock.Any()).
-		DoAndReturn(func(_, lvName string) (internal.LVData, string, bytes.Buffer, error) {
+		GetLV(gomock.Any(), racePoolVG, gomock.Any()).
+		DoAndReturn(func(_ context.Context, _, lvName string) (internal.LVData, string, bytes.Buffer, error) {
 			return e.pool.lv(lvName), "lvs", bytes.Buffer{}, nil
 		}).
 		AnyTimes()
@@ -245,7 +274,7 @@ func (e *thinPoolRaceEnv) newLLV(ctx context.Context, t *testing.T, name, size s
 	t.Helper()
 
 	llv := &v1alpha1.LVMLogicalVolume{
-		ObjectMeta: v1.ObjectMeta{Name: name},
+		ObjectMeta: v1.ObjectMeta{Name: name, UID: types.UID("uid-" + name)},
 		Spec: v1alpha1.LVMLogicalVolumeSpec{
 			ActualLVNameOnTheNode: name,
 			Type:                  internal.Thin,
@@ -408,6 +437,7 @@ func TestReconcileLLVCreateFunc_HeldThinPoolLockDoesNotBlockThickOrOtherPools(t 
 		ActualSize:      resource.MustParse("100Gi"),
 		AvailableSpace:  resource.MustParse("100Gi"),
 		AllocationLimit: "100%",
+		Ready:           true,
 	})
 
 	unlock, err := env.r.thinPools.Lock(ctx, racePoolVG, racePoolName)
@@ -549,8 +579,227 @@ func TestReconcileLLVCreateFunc_FailedPoolListingCreatesNothing(t *testing.T) {
 	assert.Zero(t, env.r.thinPools.Len())
 }
 
+// The reconciler is not built without the thin pool locks the agent shares,
+// whatever else it is given: here it has the measurements of the pools, and
+// with the locks it builds.
 func TestNewReconcilerRequiresTheSharedThinPoolLocks(t *testing.T) {
+	figures := func() thinpoolusage.Pass { return thinpoolusage.Pass{} }
 	assert.Panics(t, func() {
-		NewReconciler(test_utils.NewFakeClient(), nil, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), nil, nil, ReconcilerConfig{})
+		NewReconciler(test_utils.NewFakeClient(), nil, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), nil, nil, ReconcilerConfig{PoolFigures: figures})
 	})
+	assert.NotPanics(t, func() {
+		NewReconciler(test_utils.NewFakeClient(), nil, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), nil, nil, ReconcilerConfig{PoolFigures: figures, ThinPools: &thinpoolalloc.Locks{}})
+	})
+}
+
+// Nor is it built without the measurements of the pools, which it judges the
+// space of a thin pool on: a reconciler without them would fail only on the
+// first thin volume, not when the agent starts. Here it has the locks, and
+// with the measurements it builds.
+func TestNewReconcilerRequiresThePoolMeasurements(t *testing.T) {
+	assert.Panics(t, func() {
+		NewReconciler(test_utils.NewFakeClient(), nil, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), nil, nil, ReconcilerConfig{ThinPools: &thinpoolalloc.Locks{}})
+	})
+	assert.NotPanics(t, func() {
+		NewReconciler(test_utils.NewFakeClient(), nil, logger.NewNop(), monitoring.GetMetrics(""), cache.New(), nil, nil, ReconcilerConfig{ThinPools: &thinpoolalloc.Locks{}, PoolFigures: func() thinpoolusage.Pass { return thinpoolusage.Pass{} }})
+	})
+}
+
+// Live LVM sizes still use the same occupied-size rule as pool publication.
+func TestThinPoolSpaceCountsMeasuredReadOnlyVolumes(t *testing.T) {
+	for _, tc := range []struct {
+		name, attr               string
+		measured, readable, fits bool
+	}{
+		{"measured_snapshot", "Vri-a-tz--", true, true, true},
+		{"writable", "Vwi-a-tz--", true, true, false},
+		{"inactive_snapshot", "Vri---tz--", true, true, false},
+		{"unmeasured_snapshot", "Vri-a-tz--", false, true, false},
+		{"unreadable_pool", "Vri-a-tz--", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newThinPoolRaceEnv(t, "100%", nil)
+			lv := internal.LVData{LVName: "snapshot", VGName: racePoolVG, PoolName: racePoolName, LVAttr: tc.attr, LVSize: resource.MustParse("900Mi")}
+			env.pool.listed = []internal.LVData{lv}
+			used := uint64(1 << 20)
+			pool := thinpoolusage.Pool{Active: true, Volumes: map[string]thinpoolusage.Volume{}}
+			if tc.measured {
+				pool.Volumes[lv.LVName] = thinpoolusage.Volume{LV: lv, UsedBytes: &used}
+			}
+			if !tc.readable {
+				pool.Error = "unreadable"
+			}
+			env.r.cfg.PoolFigures = func() thinpoolusage.Pass {
+				return thinpoolusage.Pass{Pools: map[thinpoolusage.PoolKey]thinpoolusage.Pool{{VG: racePoolVG, Pool: racePoolName}: pool}}
+			}
+			_, err := env.r.checkThinPoolSpace(context.Background(), env.lvg, racePoolName, "new", "", resource.MustParse("400Mi"))
+			if tc.fits {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "not enough space")
+			}
+		})
+	}
+}
+
+func TestThinPoolLockOutlastsACloneCommandDeadline(t *testing.T) {
+	ctx := context.Background()
+	env := newThinPoolRaceEnv(t, "100%", map[string]int64{"race-source": bytesOf("400Mi")})
+	source := env.newLLV(ctx, t, "race-source", "400Mi", nil)
+	ref := &v1alpha1.LVMLogicalVolumeSource{Kind: "LVMLogicalVolume", Name: source.Name}
+	first := env.newLLV(ctx, t, "first-clone", "400Mi", ref)
+	second := env.newLLV(ctx, t, "second-clone", "400Mi", ref)
+	done := make(chan struct{})
+	var finish sync.Once
+	t.Cleanup(func() { finish.Do(func() { close(done) }) })
+	env.r.commandDone = func(key string) <-chan struct{} {
+		if key == "lvcreate:"+racePoolVG+"/first-clone" {
+			return done
+		}
+		return nil
+	}
+	env.cloneErr = context.DeadlineExceeded
+	retry, err := env.r.reconcileLLVCreateFunc(ctx, first, env.lvg)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.True(t, retry, "the caller returns at its deadline")
+	assert.Equal(t, 1, env.r.thinPools.Refs(racePoolVG, racePoolName), "the pool stays locked until the detached process exits")
+	env.cloneErr = nil
+	waiting, cancel := context.WithCancel(ctx)
+	result := make(chan reconcileOutcome, 1)
+	go func() {
+		retry, err := env.r.reconcileLLVCreateFunc(waiting, second, env.lvg)
+		result <- reconcileOutcome{shouldRequeue: retry, err: err}
+	}()
+	var outcome reconcileOutcome
+	returned := false
+	select {
+	case outcome = <-result:
+		returned = true
+		t.Error("another clone was reconciled while the previous command could still allocate")
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	if !returned {
+		select {
+		case outcome = <-result:
+		case <-time.After(5 * time.Second):
+			t.Fatal("cancelled clone kept waiting for the pool lock")
+		}
+	}
+	assert.ErrorIs(t, outcome.err, context.Canceled)
+	assert.True(t, outcome.shouldRequeue)
+	// The abandoned command may have created its clone. Model its result before
+	// reporting its exit, as the process registry does after Wait.
+	env.pool.mu.Lock()
+	env.pool.lvs[first.Spec.ActualLVNameOnTheNode] = bytesOf("400Mi")
+	env.pool.mu.Unlock()
+	finish.Do(func() { close(done) })
+	require.Eventually(t, func() bool { return env.r.thinPools.Len() == 0 }, 5*time.Second, time.Millisecond)
+	assert.LessOrEqual(t, env.pool.allocated(), bytesOf("1Gi"))
+	retry, err = env.r.reconcileLLVCreateFunc(ctx, second, env.lvg)
+	require.ErrorContains(t, err, "not enough space")
+	require.True(t, retry)
+}
+
+func TestAbandonedCloneDoesNotExhaustWorkers(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	env := newThinPoolRaceEnv(t, "100%", map[string]int64{"race-source": bytesOf("400Mi")})
+	source := env.newLLV(ctx, t, "race-source", "400Mi", nil)
+	first := env.newLLV(ctx, t, "first", "400Mi", &v1alpha1.LVMLogicalVolumeSource{Kind: "LVMLogicalVolume", Name: source.Name})
+	done := make(chan struct{})
+	defer close(done)
+	env.r.commandDone = func(string) <-chan struct{} { return done }
+	env.cloneErr = context.DeadlineExceeded
+	_, err := env.r.reconcileLLVCreateFunc(ctx, first, env.lvg)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	// Every worker uses the controller's context, with no per-reconcile deadline.
+	n := env.r.MaxConcurrentReconciles()
+	returned := make(chan reconcileOutcome, n)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+	for i := 0; i < n; i++ {
+		obj := env.newLLV(ctx, t, fmt.Sprintf("waiting-%d", i), "4Mi", nil)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			retry, err := env.r.reconcileLLVCreateFunc(ctx, obj, env.lvg.DeepCopy())
+			returned <- reconcileOutcome{name: obj.Name, shouldRequeue: retry, err: err}
+		}()
+	}
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	for range n {
+		select {
+		case outcome := <-returned:
+			require.NoError(t, outcome.err)
+			require.True(t, outcome.shouldRequeue)
+			current := &v1alpha1.LVMLogicalVolume{}
+			require.NoError(t, env.cl.Get(ctx, client.ObjectKey{Name: outcome.name}, current))
+			require.Equal(t, v1alpha1.PhasePending, current.Status.Phase)
+			require.Equal(t, "thin pool "+racePoolName+" has an operation in progress; waiting", current.Status.Reason)
+		case <-deadline.C:
+			t.Errorf("all %d reconcile workers remain waiting behind an abandoned clone", n)
+			return
+		}
+	}
+	require.Equal(t, 1, env.r.thinPools.Refs(racePoolVG, racePoolName))
+	require.Equal(t, bytesOf("400Mi"), env.pool.allocated())
+}
+
+func TestBusyThinPoolPreservesPhaseOnExtension(t *testing.T) {
+	ctx := context.Background()
+	env := newThinPoolRaceEnv(t, "100%", nil)
+	volume := env.newLLV(ctx, t, "growing", "400Mi", nil)
+	volume.Status.Phase = v1alpha1.PhaseResizing
+	require.NoError(t, env.cl.Status().Update(ctx, volume))
+	unlock, err := env.r.thinPools.Lock(ctx, racePoolVG, racePoolName)
+	require.NoError(t, err)
+	defer unlock()
+	_, retry, err := env.r.extendLV(ctx, volume, env.lvg, resource.MustParse("4Mi"), resource.MustParse("400Mi"))
+	require.NoError(t, err)
+	require.True(t, retry)
+	current := &v1alpha1.LVMLogicalVolume{}
+	require.NoError(t, env.cl.Get(ctx, client.ObjectKeyFromObject(volume), current))
+	require.Equal(t, v1alpha1.PhaseResizing, current.Status.Phase)
+	require.Equal(t, "thin pool "+racePoolName+" has an operation in progress; waiting", current.Status.Reason)
+	require.Equal(t, 1, env.r.thinPools.Refs(racePoolVG, racePoolName))
+	require.Zero(t, env.pool.allocated())
+}
+
+func TestBusyThinPoolRepeatedUpdatePreservesStatus(t *testing.T) {
+	for _, phase := range []string{v1alpha1.PhaseCreated, v1alpha1.PhaseResizing, v1alpha1.PhaseFailed} {
+		t.Run(phase, func(t *testing.T) {
+			ctx := context.Background()
+			env := newThinPoolRaceEnv(t, "100%", map[string]int64{"growing": bytesOf("100Mi")})
+			volume := env.newLLV(ctx, t, "growing", "400Mi", nil)
+			volume.Status.Phase = phase
+			require.NoError(t, env.cl.Status().Update(ctx, volume))
+			env.r.sdsCache.StoreLVs([]internal.LVData{env.pool.lv("growing")}, bytes.Buffer{})
+			unlock, err := env.r.thinPools.Lock(ctx, racePoolVG, racePoolName)
+			require.NoError(t, err)
+			defer unlock()
+
+			for pass := 0; pass < 2; pass++ {
+				before := volume.ResourceVersion
+				retry, err := env.r.reconcileLLVUpdateFunc(ctx, volume, env.lvg)
+				require.NoError(t, err)
+				require.True(t, retry)
+				current := &v1alpha1.LVMLogicalVolume{}
+				require.NoError(t, env.cl.Get(ctx, client.ObjectKeyFromObject(volume), current))
+				t.Logf("pass %d: resourceVersion %s -> %s", pass+1, before, current.ResourceVersion)
+				if pass == 1 {
+					assert.Equal(t, before, current.ResourceVersion, "unchanged pool wait must not rewrite status")
+				}
+				assert.Equal(t, phase, current.Status.Phase, "waiting for the lock must preserve the phase")
+				assert.Equal(t, "thin pool "+racePoolName+" has an operation in progress; waiting", current.Status.Reason)
+				volume = current
+			}
+			require.Equal(t, bytesOf("100Mi"), env.pool.allocated(), "waiting must not grow the volume")
+			require.Equal(t, 1, env.r.thinPools.Refs(racePoolVG, racePoolName))
+		})
+	}
 }

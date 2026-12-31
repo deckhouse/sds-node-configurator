@@ -131,7 +131,7 @@ type LVMVolumeGroupTemplate struct {
 	ActualVGNameOnTheNode string `json:"actualVGNameOnTheNode"`
 	// Desired thin pool configuration in LVMVolumeGroups.
 	//
-	// > Note that the configuration will be common for every LVMVolumeGroup created by the set.
+	// > The set keeps the thin pools of its LVMVolumeGroups in line with this configuration while their nodes match `nodeSelector`; an LVMVolumeGroup whose node no longer matches it keeps the thin pools it has.
 	// +optional
 	// +kubebuilder:validation:MaxItems=256
 	// +crd-enricher:raw:items.properties.size.description="Desired thin pool size. Might be specified as a number or percentage of total Volume Group space.\n\n> Note that if you specify the percent size, the thin pool will be automatically extended when Volume Group is extended."

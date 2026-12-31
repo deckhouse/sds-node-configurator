@@ -61,6 +61,31 @@ func TestInitialFileBytes(t *testing.T) {
 	assert.Error(t, err, "a sizeLimit that cannot hold even the minimal pool")
 }
 
+func TestSnapshotCannotCreateOnDemandSpace(t *testing.T) {
+	p := Pool{Key: "a", Filesystem: "fs", DataBytes: 4 * gib, FileBytes: 4 * gib, LimitBytes: 20 * gib, AllocationLimitPercent: 100}
+	for _, free := range []int64{0, gib, 3*gib - mib, 12 * gib} {
+		fs := map[string]Filesystem{"fs": {AvailableBytes: free + gib, ReserveBytes: gib}}
+		for _, other := range []int64{0, 3 * gib, 20 * gib} {
+			q := p
+			q.Key, q.AllocatedBytes = "b", other
+			for _, limit := range []int64{100, 150, 200} {
+				p.AllocationLimitPercent = limit
+				var before int64
+				for _, charge := range []int64{0, mib, gib, 5 * gib} {
+					p.AllocatedBytes = 5*gib + charge
+					b := Plan([]Pool{p, q}, fs)[p.Key]
+					require.LessOrEqual(t, b.PotentialDataBytes, p.DataBytes+b.Growth)
+					left := b.PotentialDataBytes*limit/100 - p.AllocatedBytes
+					if charge == 0 {
+						before = left
+					}
+					require.LessOrEqual(t, left, before)
+				}
+			}
+		}
+	}
+}
+
 func TestPlan(t *testing.T) {
 	t.Run("promised data comes first, the rest is shared by need", func(t *testing.T) {
 		// Pool a has 14Gi of volumes on 4Gi of data at 100%: it is owed 10Gi.
@@ -86,8 +111,8 @@ func TestPlan(t *testing.T) {
 		pools := []Pool{{Key: "a", Filesystem: "fs1", DataBytes: 4 * gib, AllocatedBytes: 20 * gib, AllocationLimitPercent: 100, FileBytes: 4 * gib, LimitBytes: 100 * gib}}
 		got := Plan(pools, map[string]Filesystem{"fs1": {AvailableBytes: 12 * gib, ReserveBytes: 10 * gib}})
 		assert.Zero(t, got["a"].Share)
-		assert.Equal(t, 16*gib, got["a"].Obligation, "what is owed stays in the potential size: the volumes exist")
-		assert.Equal(t, 20*gib, got["a"].PotentialDataBytes)
+		assert.Equal(t, 16*gib, got["a"].Obligation, "the obligation survives the shortage")
+		assert.Equal(t, 6*gib, got["a"].PotentialDataBytes)
 		assert.Equal(t, 2*gib, got["a"].Growth, "but the file grows by no more than there is above the reserve")
 	})
 

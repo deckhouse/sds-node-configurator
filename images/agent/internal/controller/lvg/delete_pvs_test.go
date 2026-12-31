@@ -37,6 +37,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/cache"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/controller"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 )
 
 type deletePVsFixture struct {
@@ -151,7 +152,8 @@ func TestDeleteRetriesPVRemove(t *testing.T) {
 			})
 			if restart {
 				require.PanicsWithValue(t, "agent stopped", func() { f.reconcile(t) })
-				f.r = NewReconciler(f.r.cl, UncachedReader{Reader: f.r.cl}, f.r.log, f.r.metrics, cache.New(), f.mc, f.rec, f.r.cfg)
+				newCache := cache.New()
+				f.r = NewReconciler(f.r.cl, UncachedReader{Reader: f.r.cl}, f.r.log, f.r.metrics, newCache, f.mc, f.rec, f.r.cfg, NewPoolStatusSource(newCache, &thinpoolusage.Store{}))
 			} else {
 				f.mc.EXPECT().RemovePV(thinPoolTestVG, []string{"/dev/sdb"}).Return("pvremove", errors.New("device busy"))
 				f.mc.EXPECT().UdevadmTrigger(gomock.Any(), []string{"/dev/sdb"}).Return("udevadm", nil)
@@ -225,7 +227,7 @@ func TestDeleteRetriesVGRemoveWithoutInitialUUID(t *testing.T) {
 			require.Positive(t, f.reconcile(t).RequeueAfter)
 			require.Contains(t, f.condition(t).Message, "temporary vgremove failure")
 
-			d := NewDiscoverer(f.r.cl, UncachedReader{Reader: f.r.cl}, f.r.log, f.r.metrics, f.r.sdsCache, f.mc, nil, DiscovererConfig{NodeName: f.r.cfg.NodeName})
+			d := NewDiscoverer(f.r.cl, UncachedReader{Reader: f.r.cl}, f.r.log, f.r.metrics, f.r.sdsCache, f.mc, nil, DiscovererConfig{NodeName: f.r.cfg.NodeName}, NewPoolStatusSource(f.r.sdsCache, &thinpoolusage.Store{}))
 			current := f.stored(t)
 			lvgs := map[string]v1alpha1.LVMVolumeGroup{thinPoolTestVG: *current}
 			candidates, err := d.ReconcileUnhealthyLVMVolumeGroups(t.Context(), nil, lvgs)
@@ -233,7 +235,8 @@ func TestDeleteRetriesVGRemoveWithoutInitialUUID(t *testing.T) {
 			assert.Empty(t, candidates)
 			require.NoError(t, d.lvgCl.UpdateLVGConditionIfNeeded(t.Context(), current, v1.ConditionFalse, internal.TypeVGReady, "NoBlockDevices", "late scan"))
 
-			f.r = NewReconciler(f.r.cl, UncachedReader{Reader: f.r.cl}, f.r.log, f.r.metrics, cache.New(), f.mc, f.rec, f.r.cfg)
+			newCache := cache.New()
+			f.r = NewReconciler(f.r.cl, UncachedReader{Reader: f.r.cl}, f.r.log, f.r.metrics, newCache, f.mc, f.rec, f.r.cfg, NewPoolStatusSource(newCache, &thinpoolusage.Store{}))
 			f.r.sdsCache.StoreVGs(f.vgs, bytes.Buffer{})
 			f.r.sdsCache.StorePVs(f.pvs, bytes.Buffer{})
 			f.mc.EXPECT().RemoveVG(thinPoolTestVG).Do(func(string) { f.removeVG() }).Return("vgremove", nil)
@@ -257,7 +260,7 @@ func TestDeletePinsVGIdentityAcrossDiscovery(t *testing.T) {
 	})
 	assert.Contains(t, f.r.lostDiskSign(t.Context(), f.stored(t)), "disconnected")
 
-	d := NewDiscoverer(f.r.cl, UncachedReader{Reader: f.r.cl}, f.r.log, f.r.metrics, f.r.sdsCache, f.mc, nil, DiscovererConfig{NodeName: f.r.cfg.NodeName})
+	d := NewDiscoverer(f.r.cl, UncachedReader{Reader: f.r.cl}, f.r.log, f.r.metrics, f.r.sdsCache, f.mc, nil, DiscovererConfig{NodeName: f.r.cfg.NodeName}, NewPoolStatusSource(f.r.sdsCache, &thinpoolusage.Store{}))
 	lvgs := map[string]v1alpha1.LVMVolumeGroup{thinPoolTestVG: *f.stored(t)}
 	replacement := internal.LVMVolumeGroupCandidate{ActualVGNameOnTheNode: thinPoolTestVG, VGUUID: "replacement"}
 	candidates, err := d.ReconcileUnhealthyLVMVolumeGroups(t.Context(), []internal.LVMVolumeGroupCandidate{replacement}, lvgs)
@@ -444,7 +447,8 @@ func TestDeleteAfterOldControllerDropsVGRemoval(t *testing.T) {
 			require.Equal(t, phase, old.Status.ReleasingPhysicalVolumes[0].VGRemoval)
 			old.Status.ReleasingPhysicalVolumes[0].VGRemoval = ""
 			require.NoError(t, f.r.cl.Status().Update(t.Context(), old))
-			f.r = NewReconciler(f.r.cl, UncachedReader{Reader: f.r.cl}, f.r.log, f.r.metrics, cache.New(), f.mc, f.rec, f.r.cfg)
+			newCache := cache.New()
+			f.r = NewReconciler(f.r.cl, UncachedReader{Reader: f.r.cl}, f.r.log, f.r.metrics, newCache, f.mc, f.rec, f.r.cfg, NewPoolStatusSource(newCache, &thinpoolusage.Store{}))
 			f.mc.EXPECT().GetAllLVs(gomock.Any()).Return(nil, "lvs", bytes.Buffer{}, nil)
 			f.reconcile(t)
 			f.expectGivenUp(t, "leaves its label")

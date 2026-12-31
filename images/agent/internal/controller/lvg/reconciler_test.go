@@ -41,6 +41,7 @@ import (
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/mock_utils"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/monitoring"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/test_utils"
+	"github.com/deckhouse/sds-node-configurator/images/agent/internal/thinpoolusage"
 	"github.com/deckhouse/sds-node-configurator/images/agent/internal/utils"
 )
 
@@ -1047,58 +1048,6 @@ func TestLVMVolumeGroupWatcherCtrl(t *testing.T) {
 		})
 	})
 
-	t.Run("syncThinPoolsAllocationLimit", func(t *testing.T) {
-		r := setupReconciler()
-
-		const lvgName = "test"
-		lvg := &v1alpha1.LVMVolumeGroup{
-			ObjectMeta: v1.ObjectMeta{
-				Name: lvgName,
-			},
-			Spec: v1alpha1.LVMVolumeGroupSpec{
-				ThinPools: []v1alpha1.LVMVolumeGroupThinPoolSpec{
-					{
-						Name:            "first",
-						Size:            "1G",
-						AllocationLimit: "200%",
-					},
-				},
-			},
-			Status: v1alpha1.LVMVolumeGroupStatus{
-				ThinPools: []v1alpha1.LVMVolumeGroupThinPoolStatus{
-					{
-						Name:            "first",
-						AllocationLimit: "150%",
-					},
-				},
-			},
-		}
-
-		err := r.cl.Create(ctx, lvg)
-		if err != nil {
-			t.Error(err)
-		}
-
-		defer func() {
-			err = r.cl.Delete(ctx, lvg)
-			if err != nil {
-				t.Error(err)
-			}
-		}()
-
-		err = r.syncThinPoolsAllocationLimit(ctx, lvg)
-		if err != nil {
-			t.Error(err)
-		}
-
-		updatedLVG := &v1alpha1.LVMVolumeGroup{}
-		err = r.cl.Get(ctx, client.ObjectKey{
-			Name: lvgName,
-		}, updatedLVG)
-
-		assert.Equal(t, lvg.Spec.ThinPools[0].AllocationLimit, lvg.Status.ThinPools[0].AllocationLimit)
-	})
-
 	t.Run("addLVGFinalizerIfNotExist", func(t *testing.T) {
 		t.Run("not_exist_adds", func(t *testing.T) {
 			r := setupReconciler()
@@ -1648,15 +1597,17 @@ func TestLVMVolumeGroupWatcherCtrl(t *testing.T) {
 
 func setupReconciler() *Reconciler {
 	cl := test_utils.NewFakeClient(&v1alpha1.LVMVolumeGroup{}, &v1alpha1.LVMLogicalVolume{})
+	sdsCache := cache.New()
 	return NewReconciler(
 		cl,
 		UncachedReader{Reader: cl},
 		logger.NewNop(),
 		monitoring.GetMetrics(""),
-		cache.New(),
+		sdsCache,
 		utils.NewCommands(),
 		nil,
-		ReconcilerConfig{NodeName: "test_node", CmdDeadlineDuration: 30 * time.Second})
+		ReconcilerConfig{NodeName: "test_node", CmdDeadlineDuration: 30 * time.Second},
+		NewPoolStatusSource(sdsCache, &thinpoolusage.Store{}))
 }
 
 // countVGSizeByFileDevices must sum spec.fileDevices capacity so the
@@ -1938,15 +1889,17 @@ func TestValidateFileDevice(t *testing.T) {
 func reconcilerWithMockedCommands(t *testing.T, mc *mock_utils.MockCommands) *Reconciler {
 	t.Helper()
 	cl := test_utils.NewFakeClient(&v1alpha1.LVMVolumeGroup{}, &v1alpha1.LVMLogicalVolume{})
+	sdsCache := cache.New()
 	return NewReconciler(
 		cl,
 		UncachedReader{Reader: cl},
 		logger.NewNop(),
 		monitoring.GetMetrics(""),
-		cache.New(),
+		sdsCache,
 		mc,
 		nil,
 		ReconcilerConfig{NodeName: "test_node", CmdDeadlineDuration: 30 * time.Second},
+		NewPoolStatusSource(sdsCache, &thinpoolusage.Store{}),
 	)
 }
 
@@ -2389,7 +2342,7 @@ func TestExtendFileDevicesIfNeeded_FallsBackToTheCacheWhenLVMIsUnreadable(t *tes
 	assert.NoError(t, r.extendFileDevicesIfNeeded(ctx, lvg, vg, nil, fileDeviceIssues{}))
 }
 
-// lvm.static has no udev integration, so an already-attached managed loop
+// The agent's lvm has no udev integration, so an already-attached managed loop
 // PV is frequently reported under a /dev/disk/by-id (or /dev/block/MAJ:MIN)
 // alias rather than /dev/loopN. provisionFileDevices always returns the
 // canonical /dev/loopN, so a literal name match would miss it and wrongly
@@ -2703,12 +2656,12 @@ func TestExtendFileDevicesIfNeeded_DoesNotRollBackLoopThatBecamePV(t *testing.T)
 // combined "append a fileDevices entry + grow thin-pools" edit is validated
 // against the pre-extend VG size and wrongly rejected.
 //
-// Two thin-pools are used on purpose: with a single pool, a request that
-// exceeds the VG size is silently accepted as a "100% of VG" pool, so the
-// missing-capacity bug would not surface. With two pools, the too-small VG
-// size pushes the first pool into the full-VG branch and produces a rejection
-// ("requests size of full VG space, but there are any other thin-pools"),
-// which the fix avoids.
+// The capacity shows in the check of a pool larger than the group: the group
+// is measured by its devices, the requested size of every file device among
+// them, but never below the VG with the devices being added. The VG of the
+// test holds 1G while its file device asks for 5G, so a pool of 5.5G fits only
+// when the 5G of a new entry are added to the 1G, and an entry already in
+// status, counted again, would let it pass.
 func TestValidateLVGForUpdateFunc_CountsNewFileDeviceSpaceForThinPools(t *testing.T) {
 	const vgName = "test-vg-file"
 
@@ -2721,8 +2674,7 @@ func TestValidateLVGForUpdateFunc_CountsNewFileDeviceSpaceForThinPools(t *testin
 					{Name: "d5g", Directory: "/data", Size: resource.MustParse("5G")},
 				},
 				ThinPools: []v1alpha1.LVMVolumeGroupThinPoolSpec{
-					{Name: "tp1", Size: "2G"},
-					{Name: "tp2", Size: "2G"},
+					{Name: "tp1", Size: "5500M"},
 				},
 			},
 			Status: status,
@@ -2732,7 +2684,7 @@ func TestValidateLVGForUpdateFunc_CountsNewFileDeviceSpaceForThinPools(t *testin
 	t.Run("new_file_device_capacity_is_counted", func(t *testing.T) {
 		r := setupReconciler()
 		// VG currently holds 1G; the 5G file device is new (absent from status),
-		// so newTotalVGSize = 1G + 5G = 6G and both 2G pools fit.
+		// so newTotalVGSize = 1G + 5G = 6G and the 5.5G pool fits.
 		vgs := []internal.VGData{{VGName: vgName, VGSize: resource.MustParse("1G"), VGFree: resource.MustParse("1G")}}
 		r.sdsCache.StoreVGs(vgs, bytes.Buffer{})
 		r.sdsCache.StorePVs(nil, bytes.Buffer{})
@@ -2745,7 +2697,8 @@ func TestValidateLVGForUpdateFunc_CountsNewFileDeviceSpaceForThinPools(t *testin
 		r := setupReconciler()
 		// The same 5G file device is already in status (already part of the 1G
 		// VG for the purpose of the test), so it is NOT added again:
-		// newTotalVGSize stays 1G and the two 2G pools no longer fit.
+		// newTotalVGSize stays 1G, the group measured by its devices is 5G, and
+		// the 5.5G pool no longer fits.
 		existingPath := utils.BuildFileDevicePath("/data", "vg-file", "d5g")
 		status := v1alpha1.LVMVolumeGroupStatus{
 			Nodes: []v1alpha1.LVMVolumeGroupNode{{
@@ -2767,8 +2720,8 @@ func TestValidateLVGForUpdateFunc_CountsNewFileDeviceSpaceForThinPools(t *testin
 		// resolved (/data -> /mnt/disk1/data), so status FilePath differs from
 		// BuildFileDevicePath in its directory but shares the basename. The
 		// existing device must still be recognized (basename match) and NOT
-		// counted as new — so newTotalVGSize stays 1G and the two 2G pools no
-		// longer fit, exactly like the same-path case above. A full-path compare
+		// counted as new — so newTotalVGSize stays 1G and the 5.5G pool no
+		// longer fits, exactly like the same-path case above. A full-path compare
 		// would miss it, inflate the VG size, and wrongly pass validation.
 		specPath := utils.BuildFileDevicePath("/data", "vg-file", "d5g")
 		canonicalStatusPath := "/mnt/disk1" + specPath // /mnt/disk1/data/sds-...img
