@@ -301,7 +301,8 @@ func scoreNodes(
 							pvcCount++
 							continue
 						}
-						claims = append(claims, poolClaim{pvc: pvc.Name, key: storagePoolKeyFromSCLVG(*commonLVG, pvcReq.DeviceType), size: pvcReq.sizeOn(nodeName)})
+						claims = append(claims, poolClaim{pvc: pvc.Name, key: storagePoolKeyFromSCLVG(*commonLVG, pvcReq.DeviceType),
+							size: pvcReq.sizeOn(nodeName), existingVolume: pvc.Spec.VolumeName != "" || pvcReq.ExistingOn[nodeName]})
 					}
 				}
 			}
@@ -396,7 +397,7 @@ func scoreReplicatedPlacements(
 			}
 			continue
 		}
-		request := poolRequest{pvc: p.pvc.Name, candidates: candidates, size: p.size}
+		request := poolRequest{pvc: p.pvc.Name, candidates: candidates, size: p.size, existingVolume: p.bound && p.replicaNodes[nodeName]}
 		if p.claimsSpace() {
 			claimRequests = append(claimRequests, request)
 		} else {
@@ -433,20 +434,21 @@ func scoreClaims(
 		podClaims[c.key] += c.size
 	}
 
-	// The space of a pool is the same for every claim on it.
-	spaces := make(map[cache.StoragePoolKey]*LVGSpaceInfo, len(podClaims))
+	// A pool may be eligible for an existing volume and not for a new one.
+	spaces := make(map[poolCheck]*LVGSpaceInfo, len(podClaims))
 	var total int64
 	for _, c := range claims {
-		spaceInfo, read := spaces[c.key]
+		check := poolCheck{key: c.key, existingVolume: c.existingVolume}
+		spaceInfo, read := spaces[check]
 		if !read {
-			info, err := getAvailableSpace(ctx, cl, schedulerCache, c.key, podReservationIDs...)
+			info, err := getAvailableSpaceForVolume(ctx, cl, schedulerCache, check, podReservationIDs...)
 			if err != nil {
 				log.Error(fmt.Sprintf("unable to get available space for %s", c.key.String()), logger.Err(err))
 			} else {
 				spaceInfo = &info
 				log.Trace(fmt.Sprintf("pool %s available space: %s, total size: %s", c.key.String(), resource.NewQuantity(info.AvailableSpace, resource.BinarySI), resource.NewQuantity(info.TotalSize, resource.BinarySI)))
 			}
-			spaces[c.key] = spaceInfo
+			spaces[check] = spaceInfo
 		}
 		if spaceInfo == nil {
 			continue

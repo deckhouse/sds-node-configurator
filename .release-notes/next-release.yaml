@@ -38,6 +38,7 @@ new_features:
   - "`D8SdsNodeConfiguratorAgentUnavailableWithPoolsAtRisk` and `D8SdsNodeConfiguratorAgentAndControllerUnavailableWithPoolsAtRisk` fire after one minute if the last known metadata usage was at least 90% or the verdict was `CriticalNotExtendable`."
 
 improvements:
+  - "The scheduler extender excludes thin pools with `metadataVerdict: CriticalNotExtendable` when placing new volumes or replicas. Pods can still use existing volumes."
   - "Pools share space in `spec.thinPools` order, reserving metadata first: absolute sizes grow in full or wait, percentage sizes may grow partially. A shortage alone keeps `VGConfigurationApplied=True` and freeing space triggers a retry."
   - "`ThinPoolAddressLimit` on `VGConfigurationApplied` indicates that further growth requires a new pool and data migration. The API warns when raising `allocationLimit` would require more metadata than LVM supports."
   - "Snapshot admission checks measured source usage, allocation capacity including `OnDemand`, and free metadata. Once the node is known, the agent retries temporary shortages in `Pending` without a time limit."

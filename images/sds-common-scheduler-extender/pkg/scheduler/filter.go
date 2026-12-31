@@ -430,7 +430,8 @@ func filterNodeForLocalPVCs(
 		if size == 0 {
 			continue
 		}
-		claims = append(claims, poolClaim{pvc: pvc.Name, key: storagePoolKeyFromSCLVG(*commonLVG, pvcReq.DeviceType), size: size})
+		claims = append(claims, poolClaim{pvc: pvc.Name, key: storagePoolKeyFromSCLVG(*commonLVG, pvcReq.DeviceType),
+			size: size, existingVolume: pvc.Spec.VolumeName != ""})
 	}
 
 	return true, "", claims
@@ -459,9 +460,13 @@ func checkPodClaims(
 	slices.SortFunc(claims, func(a, b poolClaim) int { return strings.Compare(a.pvc, b.pvc) })
 
 	podClaims := make(map[cache.StoragePoolKey]int64, len(claims))
+	newVolumes := make(map[cache.StoragePoolKey]bool, len(claims))
 	undisclosed := make(map[cache.StoragePoolKey]bool, len(claims))
 	for _, c := range claims {
 		podClaims[c.key] += c.size
+		if !c.existingVolume && c.size > 0 {
+			newVolumes[c.key] = true
+		}
 		if c.sourceInAnotherNamespace {
 			undisclosed[c.key] = true
 		}
@@ -480,7 +485,8 @@ func checkPodClaims(
 			continue
 		}
 
-		spaceInfo, err := getAvailableSpace(ctx, cl, schedulerCache, c.key, podReservationIDs...)
+		spaceInfo, err := getAvailableSpaceForVolume(ctx, cl, schedulerCache,
+			poolCheck{key: c.key, existingVolume: !newVolumes[c.key]}, podReservationIDs...)
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to check space for %s", c.key.String()), logger.Err(err))
 			if undisclosed[c.key] {

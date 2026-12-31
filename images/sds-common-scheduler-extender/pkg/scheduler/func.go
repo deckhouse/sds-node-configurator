@@ -101,7 +101,18 @@ func isLVGSchedulable(lvg *snc.LVMVolumeGroup) (bool, string) {
 
 // --- Available space helpers (combine informer cache + reservation cache) ---
 
-// getAvailableSpace computes available space for a storage pool using
+// getAvailableSpace computes available space for a new volume.
+func getAvailableSpace(ctx context.Context, cl client.Client, reservationCache *cache.Cache, key cache.StoragePoolKey, ownReservationIDs ...string) (LVGSpaceInfo, error) {
+	return getAvailableSpaceForVolume(ctx, cl, reservationCache, poolCheck{key: key}, ownReservationIDs...)
+}
+
+// poolCheck distinguishes a new volume or replica from one that already uses the pool.
+type poolCheck struct {
+	key            cache.StoragePoolKey
+	existingVolume bool
+}
+
+// getAvailableSpaceForVolume computes available space for a storage pool using
 // min(llvBased, vgFreeBased) - reserved.
 //
 // ownReservationIDs are the reservations of the volumes being checked, none if the request has
@@ -112,13 +123,14 @@ func isLVGSchedulable(lvg *snc.LVMVolumeGroup) (bool, string) {
 // immediately when new LLV CRs appear, avoiding the VGFree staleness race.
 // VGFree serves as a safety net before calibration and when manual LVs are
 // created after the last calibration.
-func getAvailableSpace(
+func getAvailableSpaceForVolume(
 	ctx context.Context,
 	cl client.Client,
 	reservationCache *cache.Cache,
-	key cache.StoragePoolKey,
+	check poolCheck,
 	ownReservationIDs ...string,
 ) (LVGSpaceInfo, error) {
+	key := check.key
 	lvg := &snc.LVMVolumeGroup{}
 	if err := cl.Get(ctx, client.ObjectKey{Name: key.LVGName}, lvg); err != nil {
 		return LVGSpaceInfo{}, fmt.Errorf("unable to get LVG %s: %w", key.LVGName, err)
@@ -144,6 +156,14 @@ func getAvailableSpace(
 		// no one, Pods and the replicas of sds-replicated-volume alike.
 		if !tp.Ready {
 			return LVGSpaceInfo{}, fmt.Errorf("thin pool %s in LVMVolumeGroup %s is not ready: %s", key.ThinPoolName, key.LVGName, tp.Message)
+		}
+		if !check.existingVolume && tp.MetadataVerdict == snc.ThinPoolMetadataVerdictCriticalNotExtendable {
+			nodeName := lvg.Spec.Local.NodeName
+			if len(lvg.Status.Nodes) > 0 {
+				nodeName = lvg.Status.Nodes[0].Name
+			}
+			return LVGSpaceInfo{}, fmt.Errorf("thin pool %s in LVMVolumeGroup %s on node %s has metadata verdict %s; free metadata space or resolve the cause preventing metadata extension",
+				key.ThinPoolName, key.LVGName, nodeName, tp.MetadataVerdict)
 		}
 		totalCapacity = tp.AllocatedSize.Value() + tp.AvailableSpace.Value()
 		reportedFree = tp.AvailableSpace.Value()
@@ -173,9 +193,10 @@ func getAvailableSpace(
 
 // poolClaim is the space a PVC of the Pod asks of a pool on a node.
 type poolClaim struct {
-	pvc  string
-	key  cache.StoragePoolKey
-	size int64
+	pvc            string
+	key            cache.StoragePoolKey
+	size           int64
+	existingVolume bool
 	// sourceInAnotherNamespace is a claim of a PVC whose data source lies in another
 	// namespace: the reasons on its pool do not describe the pool (see checkPodClaims).
 	sourceInAnotherNamespace bool

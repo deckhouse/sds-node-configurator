@@ -363,9 +363,10 @@ func resolveReplicatedPlacements(
 
 // poolRequest is a PVC that asks for space in one of its candidate pools on a node.
 type poolRequest struct {
-	pvc        string
-	candidates []cache.StoragePoolKey
-	size       int64
+	pvc            string
+	candidates     []cache.StoragePoolKey
+	size           int64
+	existingVolume bool
 	// sourceInAnotherNamespace is carried to the claim, see poolClaim.
 	sourceInAnotherNamespace bool
 }
@@ -396,7 +397,7 @@ func assignPools(
 		available int64
 		read      bool
 	}
-	spaces := make(map[cache.StoragePoolKey]space)
+	spaces := make(map[poolCheck]space)
 	claims := make([]poolClaim, 0, len(requests))
 	for _, r := range requests {
 		if len(r.candidates) == 0 {
@@ -404,15 +405,16 @@ func assignPools(
 		}
 		best, bestLeft, bestRead := r.candidates[0], int64(0), false
 		for _, key := range r.candidates {
-			sp, seen := spaces[key]
+			check := poolCheck{key: key, existingVolume: r.existingVolume}
+			sp, seen := spaces[check]
 			if !seen {
-				info, err := getAvailableSpace(ctx, cl, schedulerCache, key, podReservationIDs...)
+				info, err := getAvailableSpaceForVolume(ctx, cl, schedulerCache, check, podReservationIDs...)
 				if err != nil {
 					log.Debug(fmt.Sprintf("pool %s is not a candidate for PVC %s: %v", key.String(), r.pvc, err))
 				} else {
 					sp = space{available: info.AvailableSpace, read: true}
 				}
-				spaces[key] = sp
+				spaces[check] = sp
 			}
 			if !sp.read {
 				continue
@@ -422,7 +424,8 @@ func assignPools(
 			}
 		}
 		claimed[best] += r.size
-		claims = append(claims, poolClaim{pvc: r.pvc, key: best, size: r.size, sourceInAnotherNamespace: r.sourceInAnotherNamespace})
+		claims = append(claims, poolClaim{pvc: r.pvc, key: best, size: r.size, existingVolume: r.existingVolume,
+			sourceInAnotherNamespace: r.sourceInAnotherNamespace})
 	}
 	return claims
 }
@@ -498,7 +501,8 @@ func filterNodeForReplicatedPVCs(
 		}
 		// On every node, not only on those holding the source data: otherwise the reasons would
 		// tell the node holding the data from the others.
-		requests = append(requests, poolRequest{pvc: p.pvc.Name, candidates: candidates, size: p.size, sourceInAnotherNamespace: p.sourceInAnotherNamespace})
+		requests = append(requests, poolRequest{pvc: p.pvc.Name, candidates: candidates, size: p.size,
+			existingVolume: p.bound && p.replicaNodes[nodeName], sourceInAnotherNamespace: p.sourceInAnotherNamespace})
 	}
 
 	claims := assignPools(ctx, log, cl, schedulerCache, fixed, requests, podReservationIDs)
