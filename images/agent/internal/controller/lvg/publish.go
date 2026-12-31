@@ -1486,7 +1486,7 @@ func (p *FiguresPublisher) Publish(ctx context.Context, pass thinpoolusage.Pass)
 			vg, ok := byVG[fresh.Spec.ActualVGNameOnTheNode]
 			// Partial discovery publishes health only, preserving the last
 			// complete figures and topology until all PVs return.
-			if !ok || utils.IsVGPartial(vg.VGAttr) {
+			if !ok || utils.IsVGPartial(vg.VGAttr) || fileGroupMismatch(fresh, vg.VGUUID) {
 				return
 			}
 			opts := p.Source.options(pass, p.Log)

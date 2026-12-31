@@ -788,7 +788,10 @@ func (d *Discoverer) ReconcileUnhealthyLVMVolumeGroups(
 			missingVGMessage := ""
 			missingPools := make(map[string]string)
 			candidate, exist := candidateMap[lvg.Spec.ActualVGNameOnTheNode]
-			if !exist {
+			if fileGroupMismatch(&lvg, candidate.VGUUID) && !utils.VGTakenBack(&lvg, vgs) {
+				missingVGMessage = fileGroupMessage(&lvg, candidate.VGUUID)
+				scanMessage = missingVGMessage
+			} else if !exist {
 				log.Warn(fmt.Sprintf("the LVMVolumeGroup %s misses its VG %s", lvg.Name, lvg.Spec.ActualVGNameOnTheNode))
 				missingVGMessage = fmt.Sprintf("Unable to find VG %s (it should be created with special tag %s)", lvg.Spec.ActualVGNameOnTheNode, internal.LVMTags[0])
 				if utils.VGTakenBack(&lvg, vgs) {
@@ -877,7 +880,9 @@ func (d *Discoverer) ReconcileUnhealthyLVMVolumeGroups(
 					return nil, err
 				}
 
-				log.Warn(fmt.Sprintf("the LVMVolumeGroup %s and its data object will be removed from the reconcile due to unhealthy states", lvg.Name))
+				if !fileGroupMismatch(&lvg, candidate.VGUUID) {
+					log.Warn(fmt.Sprintf("the LVMVolumeGroup %s and its data object will be removed from the reconcile due to unhealthy states", lvg.Name))
+				}
 				// Keyed off the resource, not off the candidate. In the branch above
 				// that reports a missing Volume Group the candidate is the zero value
 				// the map lookup returned, so this used to record the empty string —
@@ -892,7 +897,9 @@ func (d *Discoverer) ReconcileUnhealthyLVMVolumeGroups(
 
 	for _, lvg := range lvgs {
 		if _, shouldSkip := vgNamesToSkip[lvg.Spec.ActualVGNameOnTheNode]; shouldSkip {
-			log.Warn(fmt.Sprintf("remove the LVMVolumeGroup %s from the reconcile", lvg.Name))
+			if !fileGroupMismatch(&lvg, candidateMap[lvg.Spec.ActualVGNameOnTheNode].VGUUID) {
+				log.Warn(fmt.Sprintf("remove the LVMVolumeGroup %s from the reconcile", lvg.Name))
+			}
 			delete(lvgs, lvg.Spec.ActualVGNameOnTheNode)
 		}
 	}
@@ -1439,6 +1446,10 @@ func (d *Discoverer) UpdateLVMVolumeGroupByCandidate(
 	// The versioned status update protects concurrent condition and number writers.
 	// Reads use the manager client: no irreversible action depends on an absence.
 	updated, err := d.lvgCl.UpdateLVGStatusIfCurrent(ctx, lvg, func(fresh *v1alpha1.LVMVolumeGroup) {
+		// A conflict retry can see the first UUID recorded after candidate selection.
+		if fileGroupMismatch(fresh, candidate.VGUUID) {
+			return
+		}
 		fresh.Status.AllocatedSize = candidate.AllocatedSize
 		// Once a PV is confirmed removed, a missing pool must not keep
 		// the size of its predecessor across a recreation on a smaller VG.
@@ -1533,6 +1544,9 @@ func (d *Discoverer) UpdateLVMVolumeGroupByCandidate(
 // decides against the newly read rows rather than the previous attempt's rows.
 func (d *Discoverer) updateVGReadyForCandidate(ctx context.Context, lvg *v1alpha1.LVMVolumeGroup, candidate internal.LVMVolumeGroupCandidate) error {
 	_, err := d.lvgCl.UpdateLVGStatusIfCurrent(ctx, lvg, func(fresh *v1alpha1.LVMVolumeGroup) {
+		if fileGroupMismatch(fresh, candidate.VGUUID) {
+			return
+		}
 		status, reason, message := vgReadyForPublishedStatus(candidate)
 		published := make(map[string]struct{}, len(fresh.Status.ThinPools))
 		for _, pool := range fresh.Status.ThinPools {

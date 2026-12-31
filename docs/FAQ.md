@@ -1361,6 +1361,23 @@ It is not an error condition — those entries keep working — but while it is 
 
 After a node reboot, the agent automatically re-establishes loop device mappings before activating Volume Groups. The backing file path is stored in `status.nodes[].fileDevices[].filePath`.
 
+If the filesystem containing `directory` did not mount, the directory may look empty. Once `status.vgUUID` is recorded, the agent waits for that Volume Group. It does not create replacement files, a new group or empty pools, or adopt a group with the same name and a different UUID.
+
+1. Check `d8 k describe lvg <name>` for the node, expected UUID and file paths. On that node, use `findmnt -T <directory>` to verify the mounted filesystem. If a different group has the same name, stop and contact support before changing either group.
+1. Mount the original filesystem at the original path and verify that the backing files are there. The agent reattaches the files on its next attempt. After a short outage, the wait is usually less than a minute. By default, the retry interval doubles from 5 seconds up to 5 minutes.
+1. To request an earlier retry for this group, run `d8 k label lvg <name> storage.deckhouse.io/update-trigger=true` once. The agent removes the label when it starts checking the group.
+1. Wait for `Ready=True` and verify the original `status.vgUUID` and the volumes. A volume can stay `Created` while its group is missing.
+
+**What if an older agent already recorded the replacement UUID?** The upgraded agent keeps the recorded UUID, even when the original file returns. Stop consumers and provisioning. Save the resource manifests with status and preserve **both** sets of files: new volumes may have been written to the replacement. Do not delete the LVMVolumeGroup or clear `status.vgUUID`.
+
+With support, compare the pre-incident UUIDs in the volumes and snapshots with `vg_uuid`, `lv_uuid`, tags and the actual backing files on the node. Resolve any writes to the replacement separately. Once only the verified original group is visible, a cluster administrator can restore its UUID directly in the LVMVolumeGroup **status subresource**. Use a JSON Patch that tests the object's UID, resource version and current replacement UUID before replacing `/status/vgUUID` with the verified original value in the same request. Check the rediscovered devices, pools and data before resuming I/O. If the original cannot be identified, keep both copies and leave the group unavailable.
+
+**If the files are permanently lost**, stop consumers and automatic recreation of resources, including by an LVMVolumeGroupSet. Account for all volumes and snapshots and verify your backups. Deleting the group can erase any remaining files. For a placed snapshot on a live node, [contact support before proceeding](#deleting-volumes-on-a-lost-node): removing the group cannot release the snapshot.
+
+1. Delete the obsolete LVMVolumeGroup and wait for it to disappear. Remaining LVMLogicalVolume resources alone do not block this when the group and files are gone.
+1. Delete the old volumes through their owner (for example, their PVCs). Wait for the LVMLogicalVolumes to disappear **before reusing the group name**. With the node and group name recorded, the agent can release them after a successful scan finds no group or signs of a disconnected disk. This skips `volumeCleanup`.
+1. Verify the mount, create the LVMVolumeGroup again from its spec, recreate the volumes and restore data from backup. The new group has a new UUID.
+
 ### Deletion
 
 When an LVMVolumeGroup with file-backed devices is deleted, the agent detaches the loop devices and removes the backing files.

@@ -309,9 +309,11 @@ func (r *Reconciler) ShouldReconcileCreate(obj *v1alpha1.LVMVolumeGroup) bool {
 func (r *Reconciler) Reconcile(ctx context.Context, request controller.ReconcileRequest[*v1alpha1.LVMVolumeGroup]) (result controller.Result, err error) {
 	log := r.log.Named("reconcile")
 
-	log.Info(fmt.Sprintf("reconciler starts to reconcile the request %s", request.Object.Name))
-
 	lvg := request.Object
+	applied := conditions.Get(lvg.Status.Conditions, internal.TypeVGConfigurationApplied)
+	if !recordedFileGroup(lvg) || applied == nil || applied.Reason != reasonVGNotFound {
+		log.Info(fmt.Sprintf("reconciler starts to reconcile the request %s", request.Object.Name))
+	}
 
 	belongs := checkIfLVGBelongsToNode(lvg, r.cfg.NodeName)
 	if !belongs || lvg.DeletionTimestamp != nil {
@@ -477,6 +479,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, request controller.Reconcile
 	if vgs, _ := r.sdsCache.GetVGs(); utils.VGTakenBack(lvg, vgs) {
 		after, err := r.retryValidation(ctx, lvg, validationFailure{message: utils.VGTakenBackMessage(lvg)})
 		return controller.Result{RequeueAfter: after}, err
+	}
+
+	if len(lvg.Spec.FileDevices) > 0 {
+		if after, err := r.waitForFileGroup(ctx, lvg); after > 0 || err != nil {
+			return controller.Result{RequeueAfter: after}, err
+		}
 	}
 
 	// blockDeviceSelector is optional: a file-only LVMVolumeGroup (only
@@ -889,13 +897,17 @@ func (r *Reconciler) reconcileLVGUpdateFunc(
 	if !found {
 		err := fmt.Errorf("VG %s not found", lvg.Spec.ActualVGNameOnTheNode)
 		log.Error(fmt.Sprintf("unable to reconcile the LVMVolumeGroup %s", lvg.Name), logger.Err(err))
-		err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, "VGNotFound", err.Error())
+		err = r.lvgCl.UpdateLVGConditionIfNeeded(ctx, lvg, v1.ConditionFalse, internal.TypeVGConfigurationApplied, reasonVGNotFound, err.Error())
 		if err != nil {
 			log.Error(fmt.Sprintf("unable to add a condition %s to the LVMVolumeGroup %s", internal.TypeVGConfigurationApplied, lvg.Name), logger.Err(err))
 		}
 		return r.requeueInterval(), err
 	}
 	log.Debug(fmt.Sprintf("VG %s found for the LVMVolumeGroup %s", vg.VGName, lvg.Name))
+
+	if fileGroupMismatch(lvg, vg.VGUUID) {
+		return r.requeueInterval(), nil
+	}
 
 	// A resource that has never been described — status.vgUuid is written by the
 	// discoverer alone — over a Volume Group that already exists is an adoption: the
@@ -1335,6 +1347,17 @@ func (r *Reconciler) reconcileLVGCreateFunc(
 	r.resetNoProgressRetries(lvg.Name)
 	log.Debug(fmt.Sprintf("successfully validated the LVMVolumeGroup %s", lvg.Name))
 
+	// Discovery may have published the first UUID during validation, or
+	// the scanner may have dropped the group since waitForFileGroup.
+	if len(lvg.Spec.FileDevices) > 0 {
+		fresh := &v1alpha1.LVMVolumeGroup{}
+		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(lvg), fresh); err != nil {
+			return r.requeueInterval(), err
+		}
+		if fresh.UID != lvg.UID || fresh.Generation != lvg.Generation || fresh.DeletionTimestamp != nil || fresh.Status.VGUuid != "" {
+			return r.requeueInterval(), nil
+		}
+	}
 	log.Debug(fmt.Sprintf("tries to create VG for the LVMVolumeGroup %s", lvg.Name))
 	err := r.createVGComplex(ctx, lvg, blockDevices)
 	if err != nil {
@@ -1578,6 +1601,10 @@ func (r *Reconciler) shouldLVGWatcherReconcileUpdateEvent(oldLVG, newLVG *v1alph
 
 	if !reflect.DeepEqual(oldLVG.Spec, newLVG.Spec) {
 		log.Debug(fmt.Sprintf("update event should be reconciled as the LVMVolumeGroup %s configuration has been changed", newLVG.Name))
+		return true
+	}
+
+	if recordedFileGroup(newLVG) && (newLVG.Status.VGUuid != oldLVG.Status.VGUuid || vgScanFailed(oldLVG) != vgScanFailed(newLVG)) {
 		return true
 	}
 

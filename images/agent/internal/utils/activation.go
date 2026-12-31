@@ -236,6 +236,14 @@ func RunWithTimeout[T any](ctx context.Context, timeout time.Duration, fn func(c
 // provisionFileDevices on its next pass, so a transient losetup failure
 // recovers without a pod restart.
 func ReattachFileDevices(ctx context.Context, log logger.Logger, commands Commands, cmdTimeout time.Duration, lvgs []LVGWithFileDevices) error {
+	_, err := ReattachFileDevicesWithReport(ctx, log, commands, cmdTimeout, lvgs)
+	return err
+}
+
+// ReattachFileDevicesWithReport also returns paths for which no loop was
+// found and setup failed. A failed lookup alone tells us nothing about the loop.
+func ReattachFileDevicesWithReport(ctx context.Context, log logger.Logger, commands Commands, cmdTimeout time.Duration, lvgs []LVGWithFileDevices) ([]string, error) {
+	var unattached []string
 	var failures []error
 	for _, item := range lvgs {
 		for _, fd := range item.FileDevices {
@@ -243,7 +251,7 @@ func ReattachFileDevices(ctx context.Context, log logger.Logger, commands Comman
 				continue
 			}
 			if err := ctx.Err(); err != nil {
-				return errors.Join(append(failures, fmt.Errorf("aborted: %w", err))...)
+				return unattached, errors.Join(append(failures, fmt.Errorf("aborted: %w", err))...)
 			}
 
 			type findResult struct {
@@ -275,6 +283,7 @@ func ReattachFileDevices(ctx context.Context, log logger.Logger, commands Comman
 			})
 			log.Debug(setupRes.cmd)
 			if err != nil {
+				unattached = append(unattached, fd.FilePath)
 				failures = append(failures, fmt.Errorf("LVG %s: setup loop for %s: %w", item.LVGName, fd.FilePath, err))
 				log.Error(fmt.Sprintf("unable to reattach %s", fd.FilePath), logger.Err(err))
 				continue
@@ -283,10 +292,7 @@ func ReattachFileDevices(ctx context.Context, log logger.Logger, commands Comman
 			log.Info(fmt.Sprintf("reattached %s → %s (LVG %s)", fd.FilePath, setupRes.loopDev, item.LVGName))
 		}
 	}
-	if len(failures) > 0 {
-		return errors.Join(failures...)
-	}
-	return nil
+	return unattached, errors.Join(failures...)
 }
 
 // EnableLoopDirectIO turns direct I/O on for a freshly attached loop device and
