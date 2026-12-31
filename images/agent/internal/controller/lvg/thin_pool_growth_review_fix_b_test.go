@@ -66,13 +66,13 @@ func TestReviewPhysicalBudgetPreservesReadOnlyCharges(t *testing.T) {
 			lvs := []internal.LVData{
 				{VGName: "vg", VGUuid: "uuid", LVName: "a", LVAttr: "twi-a-tz--", LVSize: resource.MustParse("1Ti"), ChunkSize: resource.MustParse("128Ki"), MetadataLv: "[a_tmeta]"},
 				{VGName: "vg", VGUuid: "uuid", LVName: "[a_tmeta]", LVSize: resource.MustParse("128Mi")},
-				{VGName: "vg", VGUuid: "uuid", LVName: "snapshot", PoolName: "a", LVAttr: "Vri-a-tz--", LVSize: resource.MustParse("10Ti")},
+				{VGName: "vg", VGUuid: "uuid", LVName: "snapshot", LVUuid: "snapshot-uuid", PoolName: "a", LVAttr: "Vri-a-tz--", LVSize: resource.MustParse("10Ti")},
 			}
 			pass := thinpoolusage.Pass{}
 			want := 5632 * queueMi
 			if measured {
 				used := 64 * queueMi
-				pass.Pools = map[thinpoolusage.PoolKey]thinpoolusage.Pool{{VG: "vg", Pool: "a"}: {Active: true, Volumes: map[string]thinpoolusage.Volume{"snapshot": {UsedBytes: &used}}}}
+				pass.Pools = map[thinpoolusage.PoolKey]thinpoolusage.Pool{{VG: "vg", Pool: "a"}: {Active: true, Volumes: map[string]thinpoolusage.Volume{"snapshot": {LV: lvs[2], UsedBytes: &used}}}}
 				want = 1536 * queueMi
 			}
 			specs := []v1alpha1.LVMVolumeGroupThinPoolSpec{{Name: "a", Size: "2Ti", AllocationLimit: "100%"}}

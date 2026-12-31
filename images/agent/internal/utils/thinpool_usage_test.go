@@ -44,7 +44,7 @@ func TestOnDemandSnapshotCharge(t *testing.T) {
 		{"vg_name":"vg","lv_name":"tp","lv_attr":"twi-aotz--","lv_size":"4294967296","chunk_size":"65536","data_percent":"25.00","metadata_percent":"0.00"},
 		{"vg_name":"vg","lv_name":"[tp_tmeta]","lv_size":"16777216"},
 		{"vg_name":"vg","lv_name":"source","lv_size":"5368709120","pool_lv":"tp","lv_attr":"Vwi-a-tz--","data_percent":"0.00"},
-		{"vg_name":"vg","lv_name":"snapshot","lv_size":"5368709120","pool_lv":"tp","lv_attr":"Vri-a-tz-k","data_percent":"0.00"}
+		{"vg_name":"vg","lv_name":"snapshot","lv_uuid":"snap-uuid","lv_size":"5368709120","pool_lv":"tp","lv_attr":"Vri-a-tz-k","data_percent":"0.00"}
 	]}]}`)
 	allocated, _, err := parsePoolVolumes(out, "tp")
 	require.NoError(t, err)

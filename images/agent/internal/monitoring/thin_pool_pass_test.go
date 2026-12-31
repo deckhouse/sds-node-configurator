@@ -80,7 +80,7 @@ func measuredPass(dataUsed, metadataUsed, volumeUsed uint64) thinpoolusage.Pass 
 		Status: thinpoolusage.PoolStatus{DataUsedBytes: dataUsed, DataTotalBytes: 1000, MetadataUsedBytes: metadataUsed, MetadataTotalBytes: 100, Mode: "rw",
 			DataPercent: printedPercent[[2]uint64{dataUsed, 1000}], MetadataPercent: printedPercent[[2]uint64{metadataUsed, 100}]},
 		Volumes: map[string]thinpoolusage.Volume{
-			"lv":       {LV: internal.LVData{LVSize: resource.MustParse("400")}, UsedBytes: &volumeUsed, Percent: printedPercent[[2]uint64{volumeUsed, 400}]},
+			"lv":       {LV: internal.LVData{LVUuid: "original-thin", LVSize: resource.MustParse("400")}, UsedBytes: &volumeUsed, Percent: printedPercent[[2]uint64{volumeUsed, 400}]},
 			"inactive": {LV: internal.LVData{LVSize: resource.MustParse("400")}},
 		},
 	}}}
@@ -94,7 +94,7 @@ func TestOccupancyFollowsThePassWithoutScans(t *testing.T) {
 	vgs := []internal.VGData{{VGName: "vg", VGSize: resource.MustParse("10Ki"), VGFree: resource.MustParse("1Ki")}}
 	lvs := []internal.LVData{
 		{VGName: "vg", LVName: "tp", LVAttr: "twi-aotz--", LVSize: resource.MustParse("1000"), DataPercent: "10.00", MetadataPercent: "10.00"},
-		{VGName: "vg", LVName: "lv", PoolName: "tp", LVAttr: "Vwi-aotz--", LVSize: resource.MustParse("400"), DataPercent: "25.00"},
+		{VGName: "vg", LVName: "lv", LVUuid: "original-thin", PoolName: "tp", LVAttr: "Vwi-aotz--", LVSize: resource.MustParse("400"), DataPercent: "25.00"},
 		{VGName: "vg", LVName: "thick", LVAttr: "-wi-ao----", LVSize: resource.MustParse("200")},
 	}
 	require.Empty(t, m.UpdateLVMMetrics(vgs, lvs, map[string]struct{}{"vg": {}}))
@@ -116,6 +116,46 @@ func TestOccupancyFollowsThePassWithoutScans(t *testing.T) {
 	require.Empty(t, m.UpdateLVMMetrics(vgs, lvs, map[string]struct{}{"vg": {}}))
 	require.Equal(t, float64(500), series(t, t.Name(), occupancy...)["lvm_thin_pool_used_bytes/vg/tp"], "a scan does not overwrite the pass")
 	require.Equal(t, float64(300), series(t, t.Name(), occupancy...)["lvm_logical_volume_used_bytes/vg/lv"], "a scan does not overwrite the pass")
+}
+
+func TestThinPoolPassPreservesSeriesOfReplacementThickLV(t *testing.T) {
+	node := t.Name()
+	m := GetMetrics(node)
+	managed := map[string]struct{}{"vg": {}}
+	key := thinpoolusage.PoolKey{VG: "vg", Pool: "tp"}
+	pass := measuredPass(100, 10, 100)
+	thin := internal.LVData{
+		VGName: "vg", LVName: "lv", LVUuid: "original-thin", PoolName: "tp",
+		LVAttr: "Vwi-aotz--", LVSize: resource.MustParse("400"), DataPercent: "25.00",
+	}
+	volume := pass.Pools[key].Volumes["lv"]
+	volume.LV = thin
+	pass.Pools[key].Volumes["lv"] = volume
+	require.Empty(t, m.UpdateLVMMetrics(nil, []internal.LVData{thin}, managed))
+	m.UpdateThinPoolPass(pass, nil)
+
+	thick := internal.LVData{
+		VGName: "vg", LVName: "lv", LVUuid: "replacement-thick",
+		LVAttr: "-wi-ao----", LVSize: resource.MustParse("200"),
+	}
+	require.Empty(t, m.UpdateLVMMetrics(nil, []internal.LVData{thick}, managed))
+	want := map[string]float64{
+		"lvm_logical_volume_used_bytes/vg/lv": 200, "lvm_logical_volume_used_percent/vg/lv": 100,
+	}
+	for _, test := range []struct {
+		name string
+		pass thinpoolusage.Pass
+	}{
+		{"older thin pass", pass},
+		{"thin volume gone", thinpoolusage.Pass{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			m.UpdateThinPoolPass(test.pass, nil)
+			require.Equal(t, want, series(t, node, "lvm_logical_volume_used_bytes", "lvm_logical_volume_used_percent"))
+		})
+	}
+	require.Empty(t, m.UpdateLVMMetrics(nil, nil, managed))
+	require.Empty(t, series(t, node, "lvm_logical_volume_used_bytes", "lvm_logical_volume_used_percent"), "removing the thick LV retires its own series")
 }
 
 // A thin volume whose size is not a multiple of the chunk of its pool has its

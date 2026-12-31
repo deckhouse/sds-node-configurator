@@ -1297,12 +1297,12 @@ type FiguresPublisher struct {
 }
 
 // VolumeUsageWriter writes the occupied sizes of the LVMLogicalVolumes of the
-// node's thin pools. As a publisher it only takes the pass and the node's
-// logical volumes and returns, so the number of volumes and the speed of the
-// API server never decide whether a pass completes, and so readiness; Start
-// writes them. It keeps only the newest pass offered to it: a pass that
-// arrives while it writes replaces the one still waiting, so a slow API server
-// delays the figures of volumes but never queues passes up.
+// node's thin pools. As a publisher it only takes the pass and returns, so
+// the number of volumes and the speed of the API server never decide whether
+// a pass completes, and so readiness. Start writes the usage with the latest
+// LV identities in the cache. While it writes, a new pass replaces the one
+// still waiting, so a slow API server delays usage updates without building
+// up a queue.
 type VolumeUsageWriter struct {
 	Client  client.Client
 	Cache   *cache.Cache
@@ -1315,8 +1315,6 @@ type VolumeUsageWriter struct {
 
 type volumeUsage struct {
 	pass thinpoolusage.Pass
-	lvs  []internal.LVData
-	vgs  []internal.VGData
 	// failed reports a failed write to the sampler of the pass, which takes
 	// the pass again (thinpoolusage.FailureReporter).
 	failed func()
@@ -1328,9 +1326,8 @@ func NewVolumeUsageWriter(cl client.Client, c *cache.Cache, node string, log log
 
 // Publish hands the pass to Start and never fails the pass.
 func (w *VolumeUsageWriter) Publish(ctx context.Context, pass thinpoolusage.Pass) error {
-	lvs, vgs := w.Cache.PoolSnapshot()
 	w.mu.Lock()
-	w.pending = &volumeUsage{pass: pass, lvs: lvs, vgs: vgs, failed: thinpoolusage.FailureReporter(ctx)}
+	w.pending = &volumeUsage{pass: pass, failed: thinpoolusage.FailureReporter(ctx)}
 	w.mu.Unlock()
 	select {
 	case w.wake <- struct{}{}:
@@ -1372,11 +1369,12 @@ func (w *VolumeUsageWriter) writePending(ctx context.Context) (err error) {
 			u.failed()
 		}
 	}()
-	own, err := w.ownGroups(ctx, u.vgs)
+	vgs, _ := w.Cache.GetVGs()
+	own, err := w.ownGroups(ctx, vgs)
 	if own == nil {
 		return err
 	}
-	return errors.Join(err, writeVolumeUsage(ctx, w.Client, u.pass, own, u.lvs))
+	return errors.Join(err, writeVolumeUsage(ctx, w.Client, u.pass, own, w.Cache))
 }
 
 // ownGroups returns the LVMVolumeGroups whose volumes this node may write:
@@ -1550,14 +1548,10 @@ func (p *FiguresPublisher) Publish(ctx context.Context, pass thinpoolusage.Pass)
 // writeVolumeUsage writes the occupied size of every thin LVMLogicalVolume in a
 // group of own, measured by pass; a volume without a measurement loses it. A
 // volume whose write fails does not keep the others from theirs.
-func writeVolumeUsage(ctx context.Context, cl client.Client, pass thinpoolusage.Pass, own map[string]v1alpha1.LVMVolumeGroup, lvs []internal.LVData) error {
+func writeVolumeUsage(ctx context.Context, cl client.Client, pass thinpoolusage.Pass, own map[string]v1alpha1.LVMVolumeGroup, volumesCache *cache.Cache) error {
 	var volumes v1alpha1.LVMLogicalVolumeList
 	if err := cl.List(ctx, &volumes); err != nil {
 		return err
-	}
-	byLV := map[string]internal.LVData{}
-	for _, lv := range lvs {
-		byLV[lv.VGName+"/"+lv.LVName] = lv
 	}
 	var errs []error
 	for _, volume := range volumes.Items {
@@ -1573,7 +1567,8 @@ func writeVolumeUsage(ctx context.Context, cl client.Client, pass thinpoolusage.
 			}
 			var desired *resource.Quantity
 			if fresh.Spec.Type == internal.Thin {
-				if lv, ok := byLV[group.Spec.ActualVGNameOnTheNode+"/"+fresh.Spec.ActualLVNameOnTheNode]; ok {
+				if observation := volumesCache.LVSnapshot(group.Spec.ActualVGNameOnTheNode, fresh.Spec.ActualLVNameOnTheNode); observation != nil && observation.Exist {
+					lv := observation.Data
 					if used := utils.MeasuredVolume(pass, lv); used != nil {
 						declared, err := quantityBytes(lv.LVSize)
 						if err != nil {

@@ -724,18 +724,18 @@ func (s *scanner) fillTheCache(ctx context.Context, log logger.Logger, cache *ca
 	cache.StoreDeviceScan(devices, devErr, len(s.unknownDevices) > 0)
 	cache.StorePVs(pvs, pvsErr)
 	cache.StoreVGsReadAt(vgs, vgsErr, vgsReadAt)
-	cache.StoreLVsReadAt(lvs, lvsErr, lvsReadAt)
-	utils.ConfirmLVMRead(started)
-	log.Debug("successfully filled the cache")
-	cache.PrintTheCache(log)
 
-	// Update LVM metrics only for VGs managed by LVMVolumeGroup resources
+	// Publish LV identities before storing the scan wakes the measurement pass.
 	managedVGs := cache.GetManagedVGs()
 	if errs := metrics.UpdateLVMMetrics(vgs, lvs, managedVGs); len(errs) > 0 {
 		for _, err := range errs {
 			log.Warn(fmt.Sprintf("metrics update error: %v", err))
 		}
 	}
+	cache.StoreLVsReadAt(lvs, lvsErr, lvsReadAt)
+	utils.ConfirmLVMRead(started)
+	log.Debug("successfully filled the cache")
+	cache.PrintTheCache(log)
 
 	if s.volumes != nil {
 		scan := s.volumes.newScan(vgs, lvs)

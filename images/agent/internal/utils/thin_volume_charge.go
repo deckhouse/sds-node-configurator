@@ -29,7 +29,7 @@ func MeasuredVolume(pass thinpoolusage.Pass, lv internal.LVData) *uint64 {
 		return nil
 	}
 	v := pool.Volumes[lv.LVName]
-	if v.LV.LVUuid != "" && v.LV.LVUuid != lv.LVUuid {
+	if v.LV.LVUuid == "" || v.LV.LVUuid != lv.LVUuid || v.LV.VGUuid != lv.VGUuid {
 		return nil
 	}
 	return v.UsedBytes

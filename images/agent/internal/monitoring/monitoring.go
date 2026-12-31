@@ -526,6 +526,11 @@ func init() {
 	metrics.Registry.MustRegister(foreignLoopUdevEventsSkippedTotal)
 }
 
+type scannedVolume struct {
+	thin bool
+	uuid string
+}
+
 type Metrics struct {
 	node string
 	c    clock.Clock
@@ -534,15 +539,15 @@ type Metrics struct {
 	mu                sync.Mutex
 	previousVGs       map[string]bool
 	previousThinPools map[string]bool
-	previousLVs       map[string]bool
+	previousLVs       map[[2]string]scannedVolume
 	previousLVGVGs    map[string]bool
 	previousLVGTPs    map[string]bool
 	previousFileDevs  map[string]bool
 	previousFileDirs  map[string]bool
 	// Series of the last measurement pass, apart from the LVM scan's.
-	scanVolumes          map[string]bool
+	scanVolumes          map[[2]string]string
 	passPools            map[string]bool
-	passVolumes          map[string]bool
+	passVolumes          map[[2]string]string
 	passStopped          map[thinpoolusage.PoolKey]bool
 	previousUnreferenced map[VolumeLocation]VolumeTotals
 	previousSizeLimits   map[[2]string]bool
@@ -561,7 +566,6 @@ func GetMetrics(nodeName string) *Metrics {
 		c:                 clock.RealClock{},
 		previousVGs:       make(map[string]bool),
 		previousThinPools: make(map[string]bool),
-		previousLVs:       make(map[string]bool),
 		previousLVGVGs:    make(map[string]bool),
 		previousLVGTPs:    make(map[string]bool),
 		previousFileDevs:  make(map[string]bool),
@@ -869,9 +873,9 @@ func (m *Metrics) UpdateLVMMetrics(vgs []internal.VGData, lvs []internal.LVData,
 	// Update metrics for thin pools and logical volumes
 	currentThinPools := make(map[string]bool)
 	if m.passVolumes == nil {
-		m.scanVolumes = map[string]bool{}
+		m.scanVolumes = map[[2]string]string{}
 	}
-	currentLVs := make(map[string]bool)
+	currentLVs := make(map[[2]string]scannedVolume)
 
 	for _, lv := range lvs {
 		// Skip LVs that belong to VGs not managed by LVMVolumeGroup resources
@@ -945,17 +949,29 @@ func (m *Metrics) UpdateLVMMetrics(vgs []internal.VGData, lvs []internal.LVData,
 			}
 		} else {
 			// Process regular logical volumes (both thick and thin)
-			currentLVs[lvKey] = true
+			key := [2]string{lv.VGName, lv.LVName}
+			thin := isThinVolume(lv)
+			currentLVs[key] = scannedVolume{thin: thin, uuid: lv.LVUuid}
 
 			// Update size metric
 			sizeBytes := float64(lv.LVSize.Value())
 			m.LVMLogicalVolumeSizeBytes(lv.VGName, lv.LVName).Set(sizeBytes)
 
-			if isThinVolume(lv) {
+			if thin {
 				if m.passVolumes != nil {
+					// The labels may now name a different LV. Clear occupancy
+					// until the pass measures the LV the scan just saw.
+					if uuid, measured := m.passVolumes[key]; !measured || uuid == "" || uuid != lv.LVUuid {
+						lvmLogicalVolumeUsedBytes.DeleteLabelValues(m.node, lv.VGName, lv.LVName)
+						lvmLogicalVolumeUsedPercent.DeleteLabelValues(m.node, lv.VGName, lv.LVName)
+						delete(m.passVolumes, key)
+					}
 					continue
 				}
-				m.scanVolumes[lv.VGName+"\x00"+lv.LVName] = true
+				m.scanVolumes[key] = lv.LVUuid
+			} else {
+				// The scan now owns occupancy at these labels.
+				delete(m.passVolumes, key)
 			}
 			var usedBytes float64
 			var usedPercent float64
@@ -972,7 +988,7 @@ func (m *Metrics) UpdateLVMMetrics(vgs []internal.VGData, lvs []internal.LVData,
 					usedBytes = sizeBytes * dataPercent / 100.0
 					usedKnown = true
 				}
-			case !isThinVolume(lv):
+			case !thin:
 				// Thick volume - 100% of allocated size is used
 				usedBytes = sizeBytes
 				usedPercent = 100.0
@@ -1007,13 +1023,11 @@ func (m *Metrics) UpdateLVMMetrics(vgs []internal.VGData, lvs []internal.LVData,
 
 	// Remove stale LV metrics
 	for key := range m.previousLVs {
-		if !currentLVs[key] {
-			parts := strings.SplitN(key, ":", 3)
-			if len(parts) == 3 {
-				lvmLogicalVolumeSizeBytes.DeleteLabelValues(parts[0], parts[1], parts[2])
-				lvmLogicalVolumeUsedBytes.DeleteLabelValues(parts[0], parts[1], parts[2])
-				lvmLogicalVolumeUsedPercent.DeleteLabelValues(parts[0], parts[1], parts[2])
-			}
+		if _, ok := currentLVs[key]; !ok {
+			lvmLogicalVolumeSizeBytes.DeleteLabelValues(m.node, key[0], key[1])
+			lvmLogicalVolumeUsedBytes.DeleteLabelValues(m.node, key[0], key[1])
+			lvmLogicalVolumeUsedPercent.DeleteLabelValues(m.node, key[0], key[1])
+			delete(m.passVolumes, key)
 		}
 	}
 	m.previousLVs = currentLVs
@@ -1442,7 +1456,8 @@ func (m *Metrics) UpdateThinPoolPass(pass thinpoolusage.Pass, recorded map[thinp
 		m.passVolumes = m.scanVolumes
 		m.scanVolumes = nil
 	}
-	pools, volumes := map[string]bool{}, map[string]bool{}
+	pools := map[string]bool{}
+	volumes := map[[2]string]string{}
 	for key, pool := range pass.Pools {
 		read := pool.Active && (pool.Error == "" || pool.Status.NeedsCheck)
 		for _, cause := range writeStoppedCauses {
@@ -1470,9 +1485,10 @@ func (m *Metrics) UpdateThinPoolPass(pass thinpoolusage.Pass, recorded map[thinp
 			// Held at the last measurement, the pool's and its volumes'.
 			if m.passPools[key.VG+"\x00"+key.Pool] {
 				pools[key.VG+"\x00"+key.Pool] = true
-				for name := range pool.Volumes {
-					if m.passVolumes[key.VG+"\x00"+name] {
-						volumes[key.VG+"\x00"+name] = true
+				for name, volume := range pool.Volumes {
+					lvKey := [2]string{key.VG, name}
+					if uuid := m.passVolumes[lvKey]; uuid != "" && uuid == volume.LV.LVUuid {
+						volumes[lvKey] = uuid
 					}
 				}
 				continue
@@ -1494,7 +1510,11 @@ func (m *Metrics) UpdateThinPoolPass(pass thinpoolusage.Pass, recorded map[thinp
 			if volume.UsedBytes == nil {
 				continue
 			}
-			volumes[key.VG+"\x00"+name] = true
+			lvKey := [2]string{key.VG, name}
+			if scanned, ok := m.previousLVs[lvKey]; ok && (!scanned.thin || scanned.uuid != volume.LV.LVUuid) {
+				continue
+			}
+			volumes[lvKey] = volume.LV.LVUuid
 			// The kernel counts the last chunk of the volume whole, past its
 			// end when its size is not a multiple of the chunk; that part is
 			// the pool's, and the bytes of the volume stop at its size. The
@@ -1517,10 +1537,9 @@ func (m *Metrics) UpdateThinPoolPass(pass thinpoolusage.Pass, recorded map[thinp
 		}
 	}
 	for key := range m.passVolumes {
-		if !volumes[key] {
-			vg, lv, _ := strings.Cut(key, "\x00")
-			lvmLogicalVolumeUsedBytes.DeleteLabelValues(m.node, vg, lv)
-			lvmLogicalVolumeUsedPercent.DeleteLabelValues(m.node, vg, lv)
+		if _, ok := volumes[key]; !ok {
+			lvmLogicalVolumeUsedBytes.DeleteLabelValues(m.node, key[0], key[1])
+			lvmLogicalVolumeUsedPercent.DeleteLabelValues(m.node, key[0], key[1])
 		}
 	}
 	for key := range m.passStopped {

@@ -619,7 +619,7 @@ func TestThinPoolSpaceCountsMeasuredReadOnlyVolumes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newThinPoolRaceEnv(t, "100%", nil)
-			lv := internal.LVData{LVName: "snapshot", VGName: racePoolVG, PoolName: racePoolName, LVAttr: tc.attr, LVSize: resource.MustParse("900Mi")}
+			lv := internal.LVData{LVName: "snapshot", LVUuid: "snapshot-uuid", VGName: racePoolVG, PoolName: racePoolName, LVAttr: tc.attr, LVSize: resource.MustParse("900Mi")}
 			env.pool.listed = []internal.LVData{lv}
 			used := uint64(1 << 20)
 			pool := thinpoolusage.Pool{Active: true, Volumes: map[string]thinpoolusage.Volume{}}

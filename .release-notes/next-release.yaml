@@ -47,6 +47,7 @@ improvements:
   - "The agent checks multipath devices every minute and keeps known devices without working paths excluded during status read failures. `sds_node_configurator_lvm_info` reports the LVM version in use."
 
 fixes:
+  - "Recreated thin volumes no longer inherit usage measurements from the old volume. When a thin volume is replaced by a thick one of the same name, the thick volume keeps its usage metrics."
   - "If the filesystem containing `fileDevices` is unavailable after a reboot, the agent waits for the recorded Volume Group UUID instead of creating an empty group. It retries attachment when the files return."
   - "When releasing an empty disk, the agent now checks LVM JSON reports for duplicate physical volumes. A duplicate keeps the disk in the group. If detected after the disk has left the group, it cancels label removal permanently for that release."
   - "`OnDemand` now counts measured read-only snapshots by occupied space and excludes unfunded allocations from `potentialSize`. Check `availableSpace` after upgrading: requests that previously fit only on paper may be refused."

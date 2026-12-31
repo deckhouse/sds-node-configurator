@@ -421,8 +421,8 @@ func publicationFixture(t *testing.T) ([]internal.LVData, internal.VGData, thinp
 	const fixture = `{"report":[{"lv":[
  {"vg_name":"one","vg_uuid":"1","lv_name":"pool","lv_attr":"twi-a-tz--","lv_size":"1099511627776","chunk_size":"524288","metadata_lv":"[pool_tmeta]","lv_tags":"` + foreignPoolTag + `=Capacity","data_percent":"12.5"},
  {"vg_name":"one","vg_uuid":"1","lv_name":"[pool_tmeta]","lv_attr":"ewi-a-----","lv_size":"134217728"},
- {"vg_name":"one","vg_uuid":"1","lv_name":"snapshot","pool_lv":"pool","lv_attr":"Vri-a-tz--","lv_size":"1073741824"},
- {"vg_name":"one","vg_uuid":"1","lv_name":"writable","pool_lv":"pool","lv_attr":"Vwi-a-tz--","lv_size":"1073741824"}
+ {"vg_name":"one","vg_uuid":"1","lv_name":"snapshot","lv_uuid":"snap-uuid","pool_lv":"pool","lv_attr":"Vri-a-tz--","lv_size":"1073741824"},
+ {"vg_name":"one","vg_uuid":"1","lv_name":"writable","lv_uuid":"writable-uuid","pool_lv":"pool","lv_attr":"Vwi-a-tz--","lv_size":"1073741824"}
  ]}]}`
 	if err := json.Unmarshal([]byte(fixture), &report); err != nil {
 		t.Fatal(err)
@@ -459,7 +459,7 @@ func TestPoolStatusPublication(t *testing.T) {
 			t.Fatalf("actual chunk status %+v", status)
 		}
 	})
-	for _, branch := range []string{"writable", "inactive", "unreadable", "unmeasured", "empty"} {
+	for _, branch := range []string{"writable", "inactive", "unreadable", "unmeasured", "empty", "recreated", "missing UUID"} {
 		t.Run("protected charge "+branch, func(t *testing.T) {
 			lvs, vg, p := publicationFixture(t)
 			pool := p.Pools[key]
@@ -474,6 +474,10 @@ func TestPoolStatusPublication(t *testing.T) {
 				pool.Error = "read timed out"
 			case "unmeasured":
 				v.UsedBytes = nil
+			case "recreated":
+				lvs[2].LVUuid = "replacement"
+			case "missing UUID":
+				v.LV.LVUuid = ""
 			case "empty":
 				zero := uint64(0)
 				v.UsedBytes = &zero
@@ -485,6 +489,7 @@ func TestPoolStatusPublication(t *testing.T) {
 			if status.AllocatedSize.Value() != expected {
 				t.Fatalf("allocation %d want %d", status.AllocatedSize.Value(), expected)
 			}
+			require.Equal(t, 3*int64(1<<39)-expected, status.AvailableSpace.Value())
 		})
 	}
 	t.Run("unknown clears only measurements and appends causes", func(t *testing.T) {
@@ -744,7 +749,7 @@ func TestFiguresPublisherWritesAndIsolation(t *testing.T) {
 	t.Logf("first pass 2 writes, unchanged 0, reordering 0, metadata-only change 1; fresh reads %d", cl.reads)
 }
 func TestFiguresPublisherVolumeBranches(t *testing.T) {
-	for _, branch := range []string{"zero", "round-up", "cap", "past-end", "past-end-large-chunk", "inactive", "pool-inactive", "unreadable", "unmeasured", "thick", "missing"} {
+	for _, branch := range []string{"zero", "round-up", "cap", "past-end", "past-end-large-chunk", "inactive", "pool-inactive", "unreadable", "unmeasured", "thick", "missing", "recreated", "missing UUID"} {
 		t.Run(branch, func(t *testing.T) {
 			p, cl, pass, lvs := newPublication(t)
 			key := thinpoolusage.PoolKey{VG: "one", Pool: "pool"}
@@ -816,6 +821,10 @@ func TestFiguresPublisherVolumeBranches(t *testing.T) {
 				}
 			case "missing":
 				lvs = lvs[:2]
+			case "recreated":
+				lvs[2].LVUuid = "replacement"
+			case "missing UUID":
+				volume.LV.LVUuid = ""
 			}
 			pool.Volumes["snapshot"] = volume
 			pass.Pools[key] = pool
@@ -831,6 +840,44 @@ func TestFiguresPublisherVolumeBranches(t *testing.T) {
 		})
 	}
 }
+
+func TestQueuedVolumeUsageRejectsRecreatedLV(t *testing.T) {
+	p, cl, pass, lvs := newPublication(t)
+	w := NewVolumeUsageWriter(cl, p.Source.Cache, p.Node, p.Log)
+	require.NoError(t, w.Publish(t.Context(), pass))
+
+	lvs[2].LVUuid = "replacement"
+	p.Source.Cache.StoreLVs(lvs, bytes.Buffer{})
+	require.NoError(t, w.writePending(t.Context()))
+	got := &v1alpha1.LVMLogicalVolume{}
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKey{Name: "snapshot"}, got))
+	require.Nil(t, got.Status.UsedSize)
+}
+
+func TestGrowthMetadataChargeRequiresLVIdentity(t *testing.T) {
+	lvs, _, pass := publicationFixture(t)
+	key := thinpoolusage.PoolKey{VG: "one", Pool: "pool"}
+	limit := big.NewRat(1, 1)
+	const target, chunk = 8 << 30, 128 << 10
+	lvs[2].LVSize = resource.MustParse("8Gi")
+	lvs[3].LVSize = resource.MustParse("8Gi")
+	full := thinpool.ClampMetadata(thinpool.RequiredMetadata(target, chunk, big.NewRat(2, 1)))
+	for _, measuredUUID := range []string{"snap-uuid", "replaced", ""} {
+		t.Run("measured UUID="+measuredUUID, func(t *testing.T) {
+			volume := pass.Pools[key].Volumes["snapshot"]
+			volume.LV.LVUuid = measuredUUID
+			pass.Pools[key].Volumes["snapshot"] = volume
+			got, err := growthMetadataRequired(key.VG, key.Pool, target, chunk, limit, lvs, pass)
+			require.NoError(t, err)
+			if measuredUUID == lvs[2].LVUuid {
+				require.Less(t, got, full)
+			} else {
+				require.Equal(t, full, got)
+			}
+		})
+	}
+}
+
 func TestFiguresPublisherRetriesAndNotFound(t *testing.T) {
 	p, cl, pass, _ := newPublication(t)
 	cl.conflict = true

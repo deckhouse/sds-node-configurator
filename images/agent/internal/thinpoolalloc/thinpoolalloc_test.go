@@ -246,7 +246,7 @@ func TestLockGivesUpAfterLockWait(t *testing.T) {
 
 func TestCheckSpaceChargesWriteProtectedVolumesAtTheirMeasuredSize(t *testing.T) {
 	used := uint64(100 << 20)
-	snapshot := internal.LVData{LVName: "snap", VGName: "vg", PoolName: "pool", LVAttr: "Vri-a-tz-k", LVSize: resource.MustParse("800Mi")}
+	snapshot := internal.LVData{LVName: "snap", LVUuid: "snap-uuid", VGName: "vg", PoolName: "pool", LVAttr: "Vri-a-tz-k", LVSize: resource.MustParse("800Mi")}
 	pass := thinpoolusage.Pass{Pools: map[thinpoolusage.PoolKey]thinpoolusage.Pool{
 		{VG: "vg", Pool: "pool"}: {Active: true, Volumes: map[string]thinpoolusage.Volume{"snap": {LV: snapshot, UsedBytes: &used}}},
 	}}
