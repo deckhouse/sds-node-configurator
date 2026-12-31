@@ -1520,6 +1520,10 @@ Creation progress remains available through the snapshot's `Ready` condition and
 
 The pool is recorded in `status.actualThinPoolNameOnTheNode`. For older snapshots, the agent fills the field while the snapshot's own Logical Volume is visible; if it is not visible, the field remains empty. Presence checks do not require the original source volume to remain in Kubernetes.
 
+### How do I find the name of a snapshot's Logical Volume on the node?
+
+On the `LVMLogicalVolumeSnapshot`, use `spec.actualSnapshotNameOnTheNode`. If it is omitted or empty, use `metadata.name`. The field `status.actualLVNameOnTheNode` names the source Logical Volume.
+
 ### What should I check when upgrading with existing snapshots?
 
 - Before upgrading, [verify ownership](#verify-snapshot-ownership) of legacy `Created` snapshots, especially if names were reused. Older agents could adopt an existing volume by name. The module has tagged snapshot names since v0.4.5.

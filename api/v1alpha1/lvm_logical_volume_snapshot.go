@@ -82,8 +82,8 @@ func (llvs *LVMLogicalVolumeSnapshot) ActualSnapshotNameOnTheNode() string {
 // +k8s:deepcopy-gen=true
 // +kubebuilder:validation:XValidation:rule="(has(self.actualSnapshotNameOnTheNode) ? self.actualSnapshotNameOnTheNode : \"\") == (has(oldSelf.actualSnapshotNameOnTheNode) ? oldSelf.actualSnapshotNameOnTheNode : \"\")",message="actualSnapshotNameOnTheNode is immutable from creation; omitted and empty values are equivalent."
 type LVMLogicalVolumeSnapshotSpec struct {
-	// Name of the volume snapshot on the node.
-	// Optional: if omitted or empty, the agent uses the LLVS object name
+	// Name of the snapshot's own LVM logical volume on the node.
+	// Optional: if omitted or empty, the agent uses the LVMLogicalVolumeSnapshot object name
 	// (`metadata.name`). The value is fixed at creation, including when omitted:
 	// it cannot be added, removed or changed later. Omitted and empty are equivalent.
 	// The name the agent uses, this field or `metadata.name`, must be a valid LVM logical volume name: up to 127 characters from a-z, A-Z, 0-9, +, _, . and -, not starting with a hyphen or with snapshot or pvmove, not `.` or `..`, and not containing a suffix LVM reserves for its internal volumes, such as _tdata or _tmeta.
@@ -135,7 +135,9 @@ type LVMLogicalVolumeSnapshotStatus struct {
 	// pools in `status.reason`.
 	// +optional
 	ActualThinPoolNameOnTheNode string `json:"actualThinPoolNameOnTheNode,omitempty"`
-	// Name of the volume the snapshot is created from.
+	// Name of the source LVM logical volume on the node. For the snapshot's own
+	// volume name, use `spec.actualSnapshotNameOnTheNode`, or `metadata.name`
+	// if that field is omitted or empty.
 	// +optional
 	ActualLVNameOnTheNode string `json:"actualLVNameOnTheNode"`
 	// The LVMLogicalVolume object the snapshot is taken of: its kind, name and UID.
