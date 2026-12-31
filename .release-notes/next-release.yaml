@@ -25,6 +25,7 @@ breaking:
   - "Set `spec.thin.poolName` to the snapshot's `status.actualThinPoolNameOnTheNode`. The webhook rejects a different pool if known; otherwise the agent reports a mismatch as `Failed`."
 
 new_features:
+  - "The Thin Pool Capacity & Oversubscription dashboard in Storage shows physical size, allocation limits, headroom, and metadata usage for LVM thin pools."
   - "`LVMVolumeGroup.status.thinPools[]` reports `metadataSize`, `metadataUsedSize`, `metadataVerdict` and the time of the first unresolved extension failure, `metadataExtensionFailedAt`. Check `message` for the cause of a shortfall."
   - "`chunkSize` and `maxAddressableSize` show the actual chunk and pool size limit. LVM chooses the chunk for new pools; existing and adopted pools retain theirs."
   - "`LVMLogicalVolume.status.usedSize` is a rounded-up estimate of occupied space. An absent value means no measurement has been published; zero means measured empty."

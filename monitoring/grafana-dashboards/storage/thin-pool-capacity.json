@@ -1,0 +1,897 @@
+{
+  "title": "Thin Pool Capacity & Oversubscription",
+  "uid": "sds-node-configurator-thin-pools",
+  "description": "LVM thin pool capacity, allocation limits, and metadata for the selected pools.",
+  "tags": [
+    "storage",
+    "lvm",
+    "sds-node-configurator"
+  ],
+  "schemaVersion": 39,
+  "id": null,
+  "editable": true,
+  "graphTooltip": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "timezone": "",
+  "annotations": {
+    "list": []
+  },
+  "links": [],
+  "templating": {
+    "list": [
+      {
+        "name": "ds_prometheus",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "refresh": 1,
+        "options": [],
+        "current": {
+          "text": "default",
+          "value": "default",
+          "selected": false
+        }
+      },
+      {
+        "name": "node",
+        "label": "Node",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "$ds_prometheus"
+        },
+        "definition": "label_values(sds_node_configurator_lvg_thin_pool_actual_size_bytes, node)",
+        "query": {
+          "query": "label_values(sds_node_configurator_lvg_thin_pool_actual_size_bytes, node)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "options": []
+      },
+      {
+        "name": "vg",
+        "label": "Volume group",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "$ds_prometheus"
+        },
+        "definition": "label_values(sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\"}, volume_group)",
+        "query": {
+          "query": "label_values(sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\"}, volume_group)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "options": []
+      },
+      {
+        "name": "pool",
+        "label": "Thin pool",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "$ds_prometheus"
+        },
+        "definition": "label_values(sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\"}, thin_pool)",
+        "query": {
+          "query": "label_values(sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\"}, thin_pool)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "options": []
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Physical size",
+      "description": "Physical data capacity reported for the selected pools. For OnDemand pools, this is the current size.",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 4,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$ds_prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0)",
+          "instant": true,
+          "range": false,
+          "legendFormat": "Physical size"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No data",
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "none",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Used on disk",
+      "description": "Data already written in the selected pools. Pools without a measurement do not contribute to this total.",
+      "gridPos": {
+        "x": 4,
+        "y": 0,
+        "w": 3,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$ds_prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(group by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})\n  * on (node, volume_group, thin_pool) group_left\n  max by (node, volume_group, thin_pool) (sds_node_configurator_lvm_thin_pool_used_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}))",
+          "instant": true,
+          "range": false,
+          "legendFormat": "Used on disk"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No data",
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "none",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Allocated to volumes",
+      "description": "Total space charged to the selected pools for their thin volumes and snapshots.",
+      "gridPos": {
+        "x": 7,
+        "y": 0,
+        "w": 3,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$ds_prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_allocated_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})\n  and on (node, lvg_name, volume_group, thin_pool) (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0))",
+          "instant": true,
+          "range": false,
+          "legendFormat": "Allocated to volumes"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No data",
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "none",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Allocation limit",
+      "description": "Maximum allocation at the current physical sizes, including overprovisioning. Future OnDemand growth is excluded.",
+      "gridPos": {
+        "x": 10,
+        "y": 0,
+        "w": 4,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$ds_prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_allocation_limit_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0)",
+          "instant": true,
+          "range": false,
+          "legendFormat": "Allocation limit"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No data",
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "none",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Allocation headroom",
+      "description": "Sum of the remaining allocation budget of each selected pool at its current size. An over-limit pool has no headroom.",
+      "gridPos": {
+        "x": 14,
+        "y": 0,
+        "w": 4,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$ds_prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(clamp_min((max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_allocation_limit_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0) - (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_allocated_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})\n  and on (node, lvg_name, volume_group, thin_pool) (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0)), 0))",
+          "instant": true,
+          "range": false,
+          "legendFormat": "Allocation headroom"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No data",
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "none",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Allocation limit used",
+      "description": "Total allocated divided by total allocation limit, for selected pools with both values.",
+      "gridPos": {
+        "x": 18,
+        "y": 0,
+        "w": 3,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$ds_prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100 * sum((max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_allocated_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})\n  and on (node, lvg_name, volume_group, thin_pool) (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0)) and on (node, lvg_name, volume_group, thin_pool) (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_allocation_limit_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0))\n  / sum((max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_allocation_limit_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0) and on (node, lvg_name, volume_group, thin_pool) (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_allocated_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})\n  and on (node, lvg_name, volume_group, thin_pool) (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0)))",
+          "instant": true,
+          "range": false,
+          "legendFormat": "Allocation limit used"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No data",
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "none",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Pools without usage data",
+      "description": "Selected pools reported by the agent without a current or previously recorded usage measurement. Pools not reported at all cannot be counted.",
+      "gridPos": {
+        "x": 21,
+        "y": 0,
+        "w": 3,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$ds_prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "count(group by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) unless on (node, lvg_name, volume_group, thin_pool) (group by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})\n  * on (node, volume_group, thin_pool) group_left\n  max by (node, volume_group, thin_pool) (sds_node_configurator_lvm_thin_pool_used_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})))\n  or 0 * count(group by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}))",
+          "instant": true,
+          "range": false,
+          "legendFormat": "Pools without usage data"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No data",
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "none",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 8,
+      "type": "table",
+      "title": "Thin pool capacity by node",
+      "description": "Current physical size, allocation, and metadata for each reported pool. No data means the figure is unavailable. LVG readiness is the condition of the LVMVolumeGroup.",
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 24,
+        "h": 10
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$ds_prometheus"
+      },
+      "targets": [
+        {
+          "refId": "Pool",
+          "expr": "group by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "Size",
+          "expr": "max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "Used",
+          "expr": "group by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})\n  * on (node, volume_group, thin_pool) group_left\n  max by (node, volume_group, thin_pool) (sds_node_configurator_lvm_thin_pool_used_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "Allocated",
+          "expr": "max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_allocated_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})\n  and on (node, lvg_name, volume_group, thin_pool) (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0)",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "Limit",
+          "expr": "max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_allocation_limit_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "Headroom",
+          "expr": "clamp_min((max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_allocation_limit_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0) - (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_allocated_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})\n  and on (node, lvg_name, volume_group, thin_pool) (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0)), 0)",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "LimitUsed",
+          "expr": "100 * (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_allocated_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})\n  and on (node, lvg_name, volume_group, thin_pool) (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0)) / (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_allocation_limit_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0)",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "MetadataUsed",
+          "expr": "group by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})\n  * on (node, volume_group, thin_pool) group_left\n  max by (node, volume_group, thin_pool) (sds_node_configurator_lvm_thin_pool_metadata_used_percent{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "MetadataDeficit",
+          "expr": "group by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})\n  * on (node, volume_group, thin_pool) group_left\n  max by (node, volume_group, thin_pool) (sds_node_configurator_thin_pool_metadata_deficit_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "GroupReady",
+          "expr": "group by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})\n  * on (node, lvg_name) group_left\n  min by (node, lvg_name) (label_replace(sds_node_configurator_lvm_volume_group_ready{node=~\"$node\"}, \"lvg_name\", \"$1\", \"lvm_volume_group\", \"(.+)\"))",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No data",
+          "unit": "bytes"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Allocation limit used"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Metadata used"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "LVG readiness"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "text": "Not ready",
+                        "color": "red",
+                        "index": 0
+                      },
+                      "1": {
+                        "text": "Ready",
+                        "color": "green",
+                        "index": 1
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Node",
+            "desc": false
+          }
+        ]
+      },
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Value #Pool": true,
+              "Value": true
+            },
+            "indexByName": {
+              "node": 0,
+              "lvg_name": 1,
+              "volume_group": 2,
+              "thin_pool": 3,
+              "Value #Size": 4,
+              "Value #Used": 5,
+              "Value #Allocated": 6,
+              "Value #Limit": 7,
+              "Value #Headroom": 8,
+              "Value #LimitUsed": 9,
+              "Value #MetadataUsed": 10,
+              "Value #MetadataDeficit": 11,
+              "Value #GroupReady": 12
+            },
+            "renameByName": {
+              "node": "Node",
+              "lvg_name": "LVMVolumeGroup",
+              "volume_group": "Volume group",
+              "thin_pool": "Thin pool",
+              "Value #Size": "Physical size",
+              "Value #Used": "Used on disk",
+              "Value #Allocated": "Allocated",
+              "Value #Limit": "Allocation limit",
+              "Value #Headroom": "Allocation headroom",
+              "Value #LimitUsed": "Allocation limit used",
+              "Value #MetadataUsed": "Metadata used",
+              "Value #MetadataDeficit": "Metadata deficit",
+              "Value #GroupReady": "LVG readiness"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Thin pool capacity over time",
+      "description": "Compare space used on disk and allocated to volumes against the current physical size and allocation limit. Select a pool to see its trends.",
+      "gridPos": {
+        "x": 0,
+        "y": 15,
+        "w": 16,
+        "h": 10
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$ds_prometheus"
+      },
+      "targets": [
+        {
+          "refId": "Used",
+          "expr": "group by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})\n  * on (node, volume_group, thin_pool) group_left\n  max by (node, volume_group, thin_pool) (sds_node_configurator_lvm_thin_pool_used_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})",
+          "instant": false,
+          "range": true,
+          "legendFormat": "Used: {{node}} / {{volume_group}} / {{thin_pool}}"
+        },
+        {
+          "refId": "Allocated",
+          "expr": "max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_allocated_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})\n  and on (node, lvg_name, volume_group, thin_pool) (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0)",
+          "instant": false,
+          "range": true,
+          "legendFormat": "Allocated: {{node}} / {{volume_group}} / {{thin_pool}}"
+        },
+        {
+          "refId": "Size",
+          "expr": "max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0",
+          "instant": false,
+          "range": true,
+          "legendFormat": "Physical size: {{node}} / {{volume_group}} / {{thin_pool}}"
+        },
+        {
+          "refId": "Limit",
+          "expr": "max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_allocation_limit_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0",
+          "instant": false,
+          "range": true,
+          "legendFormat": "Allocation limit: {{node}} / {{volume_group}} / {{thin_pool}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No data",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "spanNulls": false,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "bytes",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^(Physical size|Allocation limit):"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    8,
+                    4
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 10,
+      "type": "bargauge",
+      "title": "Top 10 pools by allocation limit used",
+      "description": "Pools ranked by allocated space as a percentage of their current allocation limit. Values above 100% are over the limit.",
+      "gridPos": {
+        "x": 16,
+        "y": 15,
+        "w": 8,
+        "h": 10
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$ds_prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "topk(10, 100 * (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_allocated_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})\n  and on (node, lvg_name, volume_group, thin_pool) (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0)) / (max by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_allocation_limit_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0))",
+          "instant": true,
+          "range": false,
+          "legendFormat": "{{node}} / {{volume_group}} / {{thin_pool}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No data",
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 90
+              },
+              {
+                "color": "red",
+                "value": 100
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "displayMode": "basic",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Thin pool metadata usage",
+      "description": "Percentage of the usable metadata capacity occupied. The agent can hold the last known measurement when it cannot read the pool.",
+      "gridPos": {
+        "x": 0,
+        "y": 25,
+        "w": 12,
+        "h": 9
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$ds_prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "group by (node, lvg_name, volume_group, thin_pool) (sds_node_configurator_lvg_thin_pool_actual_size_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})\n  * on (node, volume_group, thin_pool) group_left\n  max by (node, volume_group, thin_pool) (sds_node_configurator_lvm_thin_pool_metadata_used_percent{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"})",
+          "instant": false,
+          "range": true,
+          "legendFormat": "{{node}} / {{volume_group}} / {{thin_pool}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No data",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "spanNulls": false,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 80
+              },
+              {
+                "color": "red",
+                "value": 95
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Thin pool metadata deficit",
+      "description": "Positive metadata deficits only, grouped by the reason they remain. The capacity table distinguishes a zero deficit from a missing budget.",
+      "gridPos": {
+        "x": 12,
+        "y": 25,
+        "w": 12,
+        "h": 9
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$ds_prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (node, volume_group, thin_pool, reason) (sds_node_configurator_thin_pool_metadata_deficit_bytes{node=~\"$node\",volume_group=~\"$vg\",thin_pool=~\"$pool\"}) > 0",
+          "instant": false,
+          "range": true,
+          "legendFormat": "{{node}} / {{volume_group}} / {{thin_pool}} ({{reason}})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No data",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "spanNulls": false,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "bytes",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    }
+  ]
+}

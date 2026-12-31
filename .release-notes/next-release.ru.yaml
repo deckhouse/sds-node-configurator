@@ -25,6 +25,7 @@ breaking:
   - "Укажите в `spec.thin.poolName` значение `status.actualThinPoolNameOnTheNode` снимка. Если пул снимка известен, вебхук отклоняет запрос на другой пул; если несовпадение обнаружит агент, том перейдёт в `Failed`."
 
 new_features:
+  - "Дашборд Thin Pool Capacity & Oversubscription в папке Storage показывает физический размер тонких пулов LVM, лимит выделения, запас до него и заполнение метаданных."
   - "В `LVMVolumeGroup.status.thinPools[]` появились `metadataSize`, `metadataUsedSize`, `metadataVerdict` и время первой неустранённой ошибки расширения `metadataExtensionFailedAt`. Причину нехватки места смотрите в `message`."
   - "`chunkSize` и `maxAddressableSize` показывают фактический размер чанка и предельный размер пула. Для новых пулов чанк выбирает LVM, у существующих и принятых под управление пулов он сохраняется."
   - "`LVMLogicalVolume.status.usedSize` показывает оценку занятого места с округлением вверх. Если поле отсутствует, замер ещё не опубликован; ноль означает, что при замере том был пуст."

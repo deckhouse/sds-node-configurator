@@ -28,6 +28,14 @@ The `sds-node-configurator` module manages block devices and LVM on Kubernetes c
 
 - Creation/expansion/deletion of LVM Volume Groups on the node according to [LVMVolumeGroup](./cr.html#lvmvolumegroup) resource settings. To see examples, refer to [Working with LVMVolumeGroup resources](./resources.html#working-with-lvmvolumegroup-resources).
 
+## Thin pool monitoring
+
+Open **Storage → Thin Pool Capacity & Oversubscription** in Grafana. If the `observability` module is enabled, the dashboard is also available under **System → System management → Monitoring → Dashboards** in the Deckhouse web UI.
+
+Use the **Node**, **Volume group**, and **Thin pool** filters to narrow the cluster totals, the capacity table, and the charts. **Used on disk** is data actually written; **Allocated** is space charged to thin volumes and snapshots. **Allocation headroom** is the remaining budget under the allocation limit at the current physical size. For an OnDemand pool, see `LVMVolumeGroup.status.thinPools[].potentialSize` for possible growth.
+
+The totals include the reported figures only. **Pools without usage data** counts reported pools with no occupancy measurement; a pool with no series from the agent may be absent from the table. The agent can hold the last known occupancy if a pool becomes unreadable. **LVG readiness** is the readiness of the group; for an individual pool, check `LVMVolumeGroup.status.thinPools[].ready`.
+
 ## Documentation
 
 - [Working with resources](./resources.html): Practical examples of creating, modifying and deleting [BlockDevice](./cr.html#blockdevice) and [LVMVolumeGroup](./cr.html#lvmvolumegroup) resources.
