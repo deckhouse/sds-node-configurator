@@ -41,8 +41,9 @@ spec:
                     poolName:
                       description: |
                         Имя тонкого пула. При восстановлении из LVMLogicalVolumeSnapshot укажите пул
-                        снимка (`status.actualThinPoolNameOnTheNode`). При несовпадении пулов агент
-                        переводит LVMLogicalVolume в `Failed`.
+                        снимка (`status.actualThinPoolNameOnTheNode`). Если пул снимка известен и не
+                        совпадает с запрошенным, вебхук отклоняет создание. Если несовпадение обнаружит
+                        агент, он переводит LVMLogicalVolume в `Failed` и указывает оба пула в `status.reason`.
                 thick:
                   properties:
                     contiguous:

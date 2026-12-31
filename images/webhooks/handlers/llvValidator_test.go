@@ -48,9 +48,17 @@ func thinPoolObjects() []client.Object {
 	lvg := testLVG("vg", "worker-1", "vg-data")
 	lvg.Spec.ThinPools = []cn.LVMVolumeGroupThinPoolSpec{{Name: "pool-a"}, {Name: "pool-b"}}
 	lvg.Status.ThinPools = []cn.LVMVolumeGroupThinPoolStatus{{Name: "pool-a"}, {Name: "pool-b"}, {Name: "manual"}}
+	thin := testLLV("thin", "pool-a", "", "")
+	thin.UID = "current-volume"
+	staleSource := placedLLVS("stale-source-snap", "thin", "")
+	staleSource.Status.SourceRef = &cn.LVMLogicalVolumeSnapshotSourceRef{Kind: llvSourceKindLLV, Name: "thin", UID: "original-volume"}
+	differentAddress := placedLLVS("different-address-snap", "thin", "")
+	differentAddress.Status.ActualLVNameOnTheNode = "original-lv"
 	return []client.Object{
 		lvg,
-		testLLV("thin", "pool-a", "", ""), testLLV("thick", "", "", ""), testLLV("outside", "manual", "", ""),
+		thin, testLLV("thick", "", "", ""), testLLV("outside", "manual", "", ""),
+		testLLV("legacy-restore", "pool-a", llvSourceKindLLVS, "older-snap"),
+		testLLVS("legacy-restore-snap", "legacy-restore"), staleSource, differentAddress,
 		testLLVS("thin-snap", "thin"), testLLVS("outside-snap", "outside"), testLLVS("sourceless-snap", "absent"),
 		placedLLVS("placed-snap", "absent", "pool-a"), placedLLVS("placed-outside-snap", "absent", "manual"),
 		placedLLVS("moved-snap", "outside", "pool-a"), placedLLVS("moved-outside-snap", "thin", "manual"),
@@ -81,6 +89,7 @@ func TestLLVValidate(t *testing.T) {
 	const (
 		llvKind, llvsKind = "LVMLogicalVolume", "LVMLogicalVolumeSnapshot"
 		outsideSpec       = "the thin pool manual is not in spec.thinPools of the LVMVolumeGroup vg"
+		poolMismatch      = "set spec.thin.poolName to pool-a"
 	)
 	otherGroup := testLLV("plain", "manual", "", "")
 	otherGroup.Spec.LVMVolumeGroupName = "absent"
@@ -98,11 +107,15 @@ func TestLLVValidate(t *testing.T) {
 		{name: "a clone of a volume outside the spec", op: model.OperationCreate, llv: testLLV("clone", "manual", llvKind, "outside"), wantMessage: outsideSpec},
 		{name: "a source that does not exist", op: model.OperationCreate, llv: testLLV("clone", "pool-b", llvKind, "absent")},
 		{name: "a volume restored from a snapshot", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "thin-snap")},
-		{name: "a volume restored from a snapshot outside the spec", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "outside-snap"), wantMessage: "the source LVMLogicalVolumeSnapshot outside-snap: the source LVMLogicalVolume outside: " + outsideSpec},
+		{name: "a snapshot with the pool known from its source volume", op: model.OperationCreate, llv: testLLV("restored", "pool-b", llvsKind, "thin-snap"), wantMessage: poolMismatch},
+		{name: "a volume restored from a snapshot outside the spec", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "outside-snap"), wantMessage: outsideSpec},
 		{name: "a volume restored from a snapshot without its volume", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "sourceless-snap")},
+		{name: "a source volume reused under the same name", op: model.OperationCreate, llv: testLLV("restored", "pool-b", llvsKind, "stale-source-snap")},
+		{name: "a source volume under a different LVM name", op: model.OperationCreate, llv: testLLV("restored", "pool-b", llvsKind, "different-address-snap")},
+		{name: "a legacy restored source volume whose spec may name the wrong pool", op: model.OperationCreate, llv: testLLV("restored", "pool-b", llvsKind, "legacy-restore-snap")},
 		{name: "a snapshot without its volume, in a recorded pool of the spec", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "placed-snap")},
-		{name: "a snapshot in another pool of the spec than the restored volume names", op: model.OperationCreate, llv: testLLV("restored", "pool-b", llvsKind, "placed-snap")},
-		{name: "a snapshot without its volume, in a recorded pool outside the spec", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "placed-outside-snap"), wantMessage: "the source LVMLogicalVolumeSnapshot placed-outside-snap: " + outsideSpec},
+		{name: "a snapshot in another pool of the spec than the restored volume names", op: model.OperationCreate, llv: testLLV("restored", "pool-b", llvsKind, "placed-snap"), wantMessage: poolMismatch},
+		{name: "a snapshot without its volume, in a recorded pool outside the spec", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "placed-outside-snap"), wantMessage: outsideSpec},
 		{name: "the recorded pool is believed over the spec of the source", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "moved-snap")},
 		{name: "the recorded pool outside the spec is believed over the spec of the source", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "moved-outside-snap"), wantMessage: outsideSpec},
 		{name: "a snapshot that does not exist", op: model.OperationCreate, llv: testLLV("restored", "pool-a", llvsKind, "absent")},
@@ -113,6 +126,8 @@ func TestLLVValidate(t *testing.T) {
 		{name: "an API server that does not answer", op: model.OperationCreate, llv: testLLV("plain", "manual", "", ""), getFails: true},
 		{name: "an update of an existing clone", op: model.OperationUpdate, llv: testLLV("clone", "pool-b", llvKind, "thin")},
 		{name: "an update of an existing volume outside the spec", op: model.OperationUpdate, llv: testLLV("outside", "manual", "", "")},
+		{name: "an update of an existing restore in another pool", op: model.OperationUpdate, llv: testLLV("restored", "pool-b", llvsKind, "placed-snap")},
+		{name: "deletion of an existing restore in another pool", op: model.OperationDelete, llv: testLLV("restored", "pool-b", llvsKind, "placed-snap")},
 	}
 
 	for _, tt := range tests {
@@ -129,6 +144,9 @@ func TestLLVValidate(t *testing.T) {
 			}
 			if got.Valid != (tt.wantMessage == "") || !strings.Contains(got.Message, tt.wantMessage) {
 				t.Fatalf("want a message with %q, got valid=%t message=%q", tt.wantMessage, got.Valid, got.Message)
+			}
+			if tt.wantMessage == poolMismatch && (!strings.Contains(got.Message, "spec.thin.poolName is pool-b") || !strings.Contains(got.Message, tt.llv.Spec.Source.Name)) {
+				t.Fatalf("the refusal must name the requested pool and source snapshot: %q", got.Message)
 			}
 		})
 	}

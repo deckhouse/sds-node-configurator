@@ -22,6 +22,7 @@ import (
 
 	"github.com/slok/kubewebhook/v2/pkg/model"
 	kwhvalidating "github.com/slok/kubewebhook/v2/pkg/webhook/validating"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -35,8 +36,8 @@ const (
 )
 
 // LLVValidate rejects a thin volume in a thin pool outside spec.thinPools of its
-// LVMVolumeGroup, and a clone of an LVMLogicalVolume that names another thin pool
-// than its source: LVM creates the clone in the pool of the source.
+// LVMVolumeGroup, and a clone or restore that names a different thin pool than
+// its source: LVM creates the volume in the pool of the source.
 //
 // The fields are immutable, so only CREATE is checked, and the volumes that are
 // already in such a pool can still be changed and deleted. An object that cannot
@@ -51,10 +52,10 @@ func LLVValidate(cl client.Reader, log logger.Logger) func(context.Context, *mod
 
 		problem := cloneProblem(ctx, cl, log, llv)
 		if problem == "" {
-			problem = thinPoolProblem(ctx, cl, log, llv.Spec.LVMVolumeGroupName, llv.Spec.Thin.PoolName)
+			problem = restoreProblem(ctx, cl, log, llv)
 		}
 		if problem == "" {
-			problem = restoreProblem(ctx, cl, log, llv)
+			problem = thinPoolProblem(ctx, cl, log, llv.Spec.LVMVolumeGroupName, llv.Spec.Thin.PoolName)
 		}
 		return &kwhvalidating.ValidatorResult{Valid: problem == "", Message: problem}, nil
 	}
@@ -80,14 +81,8 @@ func cloneProblem(ctx context.Context, cl client.Reader, log logger.Logger, llv 
 	return ""
 }
 
-// restoreProblem checks the pool of the snapshot: LVM restores a volume there,
-// whatever spec.thin.poolName says. A different pool in the spec is let through:
-// sds-local-volume puts the pool of the class there, and such volumes are restored.
-//
-// Until the agent records the pool, it is the one of the volume the snapshot was
-// taken from. When that volume is deleted as well, the pool is unknown and the
-// request is let through: the node may be away for long, and refusing would break
-// restores from the pools that are in the spec. The alert reports the volume.
+// restoreProblem compares the requested pool with the snapshot's pool when it
+// can be determined. If the pool is unknown, the agent checks the volume in LVM.
 func restoreProblem(ctx context.Context, cl client.Reader, log logger.Logger, llv *cn.LVMLogicalVolume) string {
 	if llv.Spec.Source == nil || llv.Spec.Source.Kind != llvSourceKindLLVS {
 		return ""
@@ -98,15 +93,64 @@ func restoreProblem(ctx context.Context, cl client.Reader, log logger.Logger, ll
 		log.Warn("unable to read the source LVMLogicalVolumeSnapshot, its thin pool is not checked", "llv", llv.Name, "sourceLLVS", llv.Spec.Source.Name, "error", err.Error())
 		return ""
 	}
-	var problem string
+	var pool string
+	lvgName := llv.Spec.LVMVolumeGroupName
 	if snapshot.Status != nil && snapshot.Status.ActualThinPoolNameOnTheNode != "" {
 		// The agent restores only within the Volume Group of the snapshot.
-		problem = thinPoolProblem(ctx, cl, log, llv.Spec.LVMVolumeGroupName, snapshot.Status.ActualThinPoolNameOnTheNode)
+		pool = snapshot.Status.ActualThinPoolNameOnTheNode
 	} else {
-		problem = volumeThinPoolProblem(ctx, cl, log, snapshot.Spec.LVMLogicalVolumeName)
+		origin := snapshotOrigin(ctx, cl, log, snapshot)
+		if origin == nil {
+			return ""
+		}
+		pool, lvgName = origin.Spec.Thin.PoolName, origin.Spec.LVMVolumeGroupName
 	}
-	if problem != "" {
-		return fmt.Sprintf("the source LVMLogicalVolumeSnapshot %s: %s", snapshot.Name, problem)
+	requested := llv.Spec.Thin.PoolName
+	if pool == "" || (pool == requested && lvgName == llv.Spec.LVMVolumeGroupName) {
+		return ""
 	}
-	return ""
+
+	outside := thinPoolProblem(ctx, cl, log, lvgName, pool)
+	if pool == requested {
+		if outside == "" {
+			return ""
+		}
+		return fmt.Sprintf("the source LVMLogicalVolumeSnapshot %s: %s", snapshot.Name, outside)
+	}
+	problem := fmt.Sprintf("spec.thin.poolName is %s, but the source LVMLogicalVolumeSnapshot %s is in thin pool %s; set spec.thin.poolName to %s",
+		requested, snapshot.Name, pool, pool)
+	if outside != "" {
+		problem += "; " + outside
+	}
+	return problem
+}
+
+func snapshotOrigin(ctx context.Context, cl client.Reader, log logger.Logger, snapshot *cn.LVMLogicalVolumeSnapshot) *cn.LVMLogicalVolume {
+	origin := &cn.LVMLogicalVolume{}
+	if err := cl.Get(ctx, client.ObjectKey{Name: snapshot.Spec.LVMLogicalVolumeName}, origin); err != nil {
+		if !apierrors.IsNotFound(err) {
+			log.Warn("unable to read the LVMLogicalVolume, its thin pool is not checked", "llv", snapshot.Spec.LVMLogicalVolumeName, "error", err.Error())
+		}
+		return nil
+	}
+	// Older restores could use a different physical pool than the spec names.
+	if origin.Spec.Thin == nil || (origin.Spec.Source != nil && origin.Spec.Source.Kind == llvSourceKindLLVS) {
+		return nil
+	}
+	if status := snapshot.Status; status != nil {
+		if status.SourceRef != nil && (status.SourceRef.Kind != llvSourceKindLLV || status.SourceRef.Name != origin.Name || status.SourceRef.UID != origin.UID) {
+			return nil
+		}
+		if status.ActualLVNameOnTheNode != "" && status.ActualLVNameOnTheNode != origin.Spec.ActualLVNameOnTheNode {
+			return nil
+		}
+		if status.NodeName != "" || status.ActualVGNameOnTheNode != "" {
+			location := origin.Status
+			if location == nil || (status.NodeName != "" && status.NodeName != location.NodeName) ||
+				(status.ActualVGNameOnTheNode != "" && status.ActualVGNameOnTheNode != location.ActualVGNameOnTheNode) {
+				return nil
+			}
+		}
+	}
+	return origin
 }

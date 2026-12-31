@@ -121,7 +121,9 @@ type LVMLogicalVolumeSpec struct {
 type LVMLogicalVolumeThinSpec struct {
 	// Name of the thin pool. When restoring from an LVMLogicalVolumeSnapshot,
 	// specify the snapshot's pool (`status.actualThinPoolNameOnTheNode`).
-	// If the pools differ, the agent sets this LVMLogicalVolume to `Failed`.
+	// If the snapshot's pool is known and differs, the validating webhook rejects
+	// creation. If the mismatch is discovered after admission, the agent sets
+	// this LVMLogicalVolume to `Failed` and names both pools in `status.reason`.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:Pattern=`^.*$`
 	PoolName string `json:"poolName"`

@@ -21,7 +21,8 @@ breaking:
   - "The scheduler excludes pools with `ready=false` from new Pod and replica placement, even in a `Ready` group. Volume creation and expansion wait for pool recovery; deletion and thick volumes are unaffected."
   - "`allocatedSize` counts active, measured read-only thin volumes by rounded-up usage and other volumes by declared size. Only this pool's volumes count, so `availableSpace` can increase without adding disks."
   - "A snapshot fails with `metadataVerdict: CriticalNotExtendable` or if its metadata needs cannot be met. `Failed` is final: check `status.reason`, fix the cause and request a new snapshot."
-  - "Restores require a `Created` snapshot with a matching UID tag and `status.lvUUID`. Set `spec.thin.poolName` to the snapshot's `status.actualThinPoolNameOnTheNode`; a different pool results in `Failed`."
+  - "Restores require a `Created` snapshot with a matching UID tag and `status.lvUUID`."
+  - "Set `spec.thin.poolName` to the snapshot's `status.actualThinPoolNameOnTheNode`. The webhook rejects a different pool if known; otherwise the agent reports a mismatch as `Failed`."
 
 new_features:
   - "`LVMVolumeGroup.status.thinPools[]` reports `metadataSize`, `metadataUsedSize`, `metadataVerdict` and the time of the first unresolved extension failure, `metadataExtensionFailedAt`. Check `message` for the cause of a shortfall."

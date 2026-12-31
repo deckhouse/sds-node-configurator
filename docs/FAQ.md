@@ -669,9 +669,9 @@ Set `spec.thin.poolName` of the new LVMLogicalVolume to the snapshot's pool. Che
 d8 k get llvs %llvs-name% -o jsonpath='{.status.actualThinPoolNameOnTheNode}'
 ```
 
-Even when both pools are in `spec.thinPools`, the API can accept the resource and the restore can still fail. The agent checks the snapshot volume in LVM. If the pools differ, it creates no volume, sets the LVMLogicalVolume to `Failed` and names both pools in `status.reason`. The pool name is immutable. Submit a new LVMLogicalVolume with the correct pool.
+If the snapshot's pool is known and differs from the requested pool, the validating webhook rejects creation and names both pools, even if both are in `spec.thinPools`. For PVC restores, choose a StorageClass that selects the snapshot's pool in its LVMVolumeGroup.
 
-For older snapshots the field can be empty until the agent sees the snapshot volume. The webhook checks the source volume's pool when known. If the source is gone as well, it can check only the requested pool. Wait for the agent to report the snapshot's pool and verify that it is in `spec.thinPools`.
+For older snapshots the field can be empty until the agent sees the snapshot volume. The webhook then uses the original volume's pool if it can determine it. Otherwise the agent checks the snapshot volume in LVM. If it finds a mismatch, it creates no volume, sets the LVMLogicalVolume to `Failed` and names both pools in `status.reason`. The pool name is immutable. Submit a new LVMLogicalVolume with the correct pool and verify that the pool is in `spec.thinPools`.
 
 An older version may have restored a volume in a different pool from the one requested. On reconciliation the agent reports `Failed` and does not extend that volume. Its data remains on disk. Deleting the resource can still delete the tagged volume and its data.
 

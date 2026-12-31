@@ -129,8 +129,10 @@ type LVMLogicalVolumeSnapshotStatus struct {
 	// created before this field existed, the agent fills it in while the snapshot's
 	// volume is visible on the node; otherwise it remains empty.
 	// To restore this snapshot, set the new LVMLogicalVolume's `spec.thin.poolName`
-	// to the snapshot's pool. If it differs, the agent sets the volume's phase
-	// to `Failed` and names both pools in `status.reason`.
+	// to the snapshot's pool. The validating webhook rejects a different pool
+	// when the snapshot's pool is known. If the agent discovers the mismatch
+	// after admission, it sets the volume's phase to `Failed` and names both
+	// pools in `status.reason`.
 	// +optional
 	ActualThinPoolNameOnTheNode string `json:"actualThinPoolNameOnTheNode,omitempty"`
 	// Name of the volume the snapshot is created from.

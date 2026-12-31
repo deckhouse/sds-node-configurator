@@ -50,22 +50,3 @@ func thinPoolProblem(ctx context.Context, cl client.Reader, log logger.Logger, l
 	return fmt.Sprintf("the thin pool %s is not in spec.thinPools of the LVMVolumeGroup %s: the module does not extend such a pool, so new volumes are not created in it; "+
 		"if the pool exists on the node, add it to spec.thinPools with a size not less than the current one", pool, lvgName)
 }
-
-// volumeThinPoolProblem is thinPoolProblem for the thin pool of an existing
-// volume, which is also the pool of its snapshots.
-func volumeThinPoolProblem(ctx context.Context, cl client.Reader, log logger.Logger, llvName string) string {
-	llv := &cn.LVMLogicalVolume{}
-	if err := cl.Get(ctx, client.ObjectKey{Name: llvName}, llv); err != nil {
-		if !apierrors.IsNotFound(err) {
-			log.Warn("unable to read the LVMLogicalVolume, its thin pool is not checked", "llv", llvName, "error", err.Error())
-		}
-		return ""
-	}
-	if llv.Spec.Thin == nil {
-		return ""
-	}
-	if problem := thinPoolProblem(ctx, cl, log, llv.Spec.LVMVolumeGroupName, llv.Spec.Thin.PoolName); problem != "" {
-		return fmt.Sprintf("the source LVMLogicalVolume %s: %s", llvName, problem)
-	}
-	return ""
-}
